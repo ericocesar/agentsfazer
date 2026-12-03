@@ -4,14 +4,9 @@ import { AppError, NotFoundError } from "@/lib/errors";
 import { instanceIdentity } from "@/lib/instance";
 import { assertSafeOutboundUrl } from "@/lib/ssrf";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
-import { tryResolveVaultSecret } from "@/modules/vault/service";
+import { resolveSigningSecret } from "@/modules/vault/service";
 import { OUTBOUND_ENVELOPE_VERSION } from "./events";
-import {
-  DELIVERY_HEADER,
-  SIGNATURE_HEADER,
-  signOutbound,
-  TIMESTAMP_HEADER,
-} from "./signing";
+import { outboundHeaders } from "./signing";
 
 // On-demand "send a sample payload" for a subscription (the Test button). Unlike a real emit, this
 // is SYNCHRONOUS: it POSTs a clearly-marked test envelope to the subscription's URL through the SAME
@@ -32,6 +27,10 @@ export interface WebhookTestResult {
   error: string | null;
   // Whether the payload was HMAC-signed (true only when the subscription has a resolvable secretRef).
   signed: boolean;
+  // Set when the sample went out UNSIGNED although a secret is configured: the sentence naming which
+  // of the two credential problems it is. Null on the two quiet cases (it signed, or no secret is
+  // configured), so a subscription that never wanted signing gets no warning.
+  warning: string | null;
 }
 
 function errMsg(err: unknown): string {
@@ -80,47 +79,45 @@ export async function sendWebhookTest(
   try {
     await assertSafeOutboundUrl(sub.url);
   } catch (err) {
-    return { ok: false, status: null, error: errMsg(err), signed: false };
+    return {
+      ok: false,
+      status: null,
+      error: errMsg(err),
+      signed: false,
+      warning: null,
+    };
   }
 
-  // Resolve the signing secret if one is configured. A configured-but-unresolvable secret is a real
-  // problem the operator must fix (a live delivery would be rejected by a signature-verifying
-  // receiver), so we surface it instead of silently sending unsigned.
+  // THE PROBE MIRRORS THE WORKER. A configured-but-unresolvable secret still sends, unsigned,
+  // as the worker does, and reports `signed: false` with the sentence naming the credential problem:
+  // a probe that takes a different path from the real send misreports the endpoint.
   let secret: string | null = null;
-  if (sub.secretRef) {
-    const ref = sub.secretRef;
-    try {
-      secret = await runScopedOn(base, ctx, (db) =>
-        tryResolveVaultSecret<string>(db, ref),
-      );
-    } catch (err) {
-      return {
-        ok: false,
-        status: null,
-        error: `secret resolution failed: ${errMsg(err)}`,
-        signed: false,
-      };
-    }
-    if (!secret) {
-      return {
-        ok: false,
-        status: null,
-        error: `secret "${ref}" not found in the vault`,
-        signed: false,
-      };
-    }
+  let warning: string | null = null;
+  try {
+    const resolved = await runScopedOn(base, ctx, (db) =>
+      resolveSigningSecret(db, sub.secretRef),
+    );
+    secret = resolved.secret;
+    warning = resolved.unsignedReason;
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      error: `secret resolution failed: ${errMsg(err)}`,
+      signed: false,
+      warning: null,
+    };
   }
 
   const rawBody = JSON.stringify(buildTestEnvelope(tenantId, sub.events));
   const ts = Math.floor(Date.now() / 1000);
-  const headers: Record<string, string> = {
-    "content-type": "application/json",
-    [DELIVERY_HEADER]: "test",
-  };
-  if (secret) {
-    headers[SIGNATURE_HEADER] = signOutbound(secret, ts, rawBody);
-    headers[TIMESTAMP_HEADER] = String(ts);
-  }
+  const headers = outboundHeaders({
+    contentType: "application/json",
+    deliveryId: "test",
+    timestampSeconds: ts,
+    rawBody,
+    secret,
+  });
 
   try {
     const res = await fetch(sub.url, {
@@ -136,6 +133,7 @@ export async function sendWebhookTest(
       status: res.status,
       error: ok ? null : `non-2xx response: ${res.status}`,
       signed: Boolean(secret),
+      warning,
     };
   } catch (err) {
     return {
@@ -143,6 +141,7 @@ export async function sendWebhookTest(
       status: null,
       error: `request failed: ${errMsg(err)}`,
       signed: Boolean(secret),
+      warning,
     };
   }
 }

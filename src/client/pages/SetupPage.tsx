@@ -3,9 +3,19 @@ import { useTranslation } from "react-i18next";
 import { Navigate, useNavigate, useSearchParams } from "react-router";
 import { BrandFooter, Button, Input, Logo } from "@/client/components";
 import { useAuth } from "@/client/contexts/AuthContext";
+import { useFieldRefusal } from "@/client/hooks/useFieldRefusal";
 import { setActiveTenantId } from "@/client/lib/activeTenant";
 import { api } from "@/client/lib/api";
-import type { ApiErrorPayload } from "@/client/lib/types";
+
+// The keys the setup body carries. `email` is the one that refuses in practice: an address that
+// already has an account answers 400 "Email already in use" and names it.
+const SETUP_FIELDS = ["email", "password", "name", "companyName"] as const;
+
+// `token` only where enforcement is on. The box is drawn behind `setupTokenRequired`, but a token
+// captured from `?token=` is SENT either way, so the route can refuse it (the schema caps it at 256)
+// on a screen with no control for it. Declaring it there would place the sentence on nothing and
+// leave the button looking dead.
+const SETUP_FIELDS_WITH_TOKEN = [...SETUP_FIELDS, "token"] as const;
 
 // biome-ignore lint/plugin/require-page-container: auth page renders its own centered layout outside <Layout>, so <PageContainer> does not apply
 export function SetupPage() {
@@ -21,6 +31,20 @@ export function SetupPage() {
   const [token, setToken] = useState(() => searchParams.get("token") ?? "");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const refusal = useFieldRefusal(
+    setupTokenRequired ? SETUP_FIELDS_WITH_TOKEN : SETUP_FIELDS,
+  );
+  // What the inputs hold right now, in the server's vocabulary, and what the write sends. Above the
+  // early return below, because a hook after a conditional return is not called on every render.
+  const current = {
+    email,
+    password,
+    name: name.trim() || undefined,
+    companyName: company.trim() || undefined,
+    token: token || undefined,
+  };
+  const currentRef = useRef(current);
+  currentRef.current = current;
   const inFlightRef = useRef(false);
 
   // NOTE: Drop the token from the URL once captured so it does not linger in
@@ -50,13 +74,8 @@ export function SetupPage() {
     setLoading(true);
 
     try {
-      const { data, error: apiError } = await api.api.auth.setup.post({
-        email,
-        password,
-        name: name.trim() || undefined,
-        companyName: company.trim() || undefined,
-        token: token || undefined,
-      });
+      const sent = { ...current };
+      const { data, error: apiError } = await api.api.auth.setup.post(sent);
 
       if (apiError) {
         // NOTE: 409 means setup was already completed (another replica, a
@@ -71,12 +90,17 @@ export function SetupPage() {
           return;
         }
         setError(
-          (apiError.value as ApiErrorPayload)?.error ||
+          refusal.capture(
+            apiError,
             t("setup.failed", "Setup failed"),
+            sent,
+            currentRef.current,
+          ) ?? "",
         );
         return;
       }
 
+      refusal.clear();
       if (data?.user) {
         // NOTE: Seed the active-tenant selector synchronously from the just-created tenant BEFORE
         // login()/navigate, so the SUPER_ADMIN's first dashboard paint targets a real tenant
@@ -96,7 +120,7 @@ export function SetupPage() {
   };
 
   return (
-    <div className="flex min-h-dvh flex-col items-center justify-center bg-bg-primary p-4">
+    <div className="bg-bg-primary flex min-h-dvh flex-col items-center justify-center p-4">
       <div className="w-full max-w-md">
         <div className="mb-12 text-center">
           <Logo className="mx-auto h-10" />
@@ -104,13 +128,13 @@ export function SetupPage() {
 
         <form
           onSubmit={handleSubmit}
-          className="space-y-4 rounded-2xl border border-border bg-bg-secondary p-8"
+          className="border-border bg-bg-secondary space-y-4 rounded-2xl border p-8"
         >
           <div className="mb-2 text-center">
-            <h1 className="font-semibold text-2xl text-text-primary">
+            <h1 className="text-text-primary text-2xl font-semibold">
               {t("setup.title", "Create the admin account")}
             </h1>
-            <p className="mt-1 text-sm text-text-secondary">
+            <p className="text-text-secondary mt-1 text-sm">
               {t(
                 "setup.subtitle",
                 "This is the first run. Create the initial administrator account to finish setup.",
@@ -119,7 +143,7 @@ export function SetupPage() {
           </div>
 
           {error && (
-            <div className="rounded-lg border border-error bg-error-soft px-4 py-2 text-error text-sm">
+            <div className="border-error bg-error-soft text-error rounded-lg border px-4 py-2 text-sm">
               {error}
             </div>
           )}
@@ -127,7 +151,7 @@ export function SetupPage() {
           <div>
             <label
               htmlFor="company"
-              className="mb-1 block font-medium text-sm text-text-primary"
+              className="text-text-primary mb-1 block text-sm font-medium"
             >
               {t("setup.companyLabel", "Company name")}
             </label>
@@ -138,6 +162,10 @@ export function SetupPage() {
               onChange={(e) => setCompany(e.target.value)}
               disabled={loading}
               placeholder={t("setup.companyPlaceholder", "Your company")}
+              error={!!refusal.at("companyName", current.companyName)}
+              errorMessage={
+                refusal.at("companyName", current.companyName) ?? undefined
+              }
               helperText={t(
                 "setup.companyHint",
                 "Names your workspace. You can change it later.",
@@ -148,7 +176,7 @@ export function SetupPage() {
           <div>
             <label
               htmlFor="email"
-              className="mb-1 block font-medium text-sm text-text-primary"
+              className="text-text-primary mb-1 block text-sm font-medium"
             >
               {t("auth.email", "Email")}
             </label>
@@ -160,13 +188,15 @@ export function SetupPage() {
               required
               disabled={loading}
               placeholder={t("auth.emailPlaceholder", "you@example.com")}
+              error={!!refusal.at("email", current.email)}
+              errorMessage={refusal.at("email", current.email) ?? undefined}
             />
           </div>
 
           <div>
             <label
               htmlFor="name"
-              className="mb-1 block font-medium text-sm text-text-primary"
+              className="text-text-primary mb-1 block text-sm font-medium"
             >
               {t("common.name", "Name")}
             </label>
@@ -177,13 +207,15 @@ export function SetupPage() {
               onChange={(e) => setName(e.target.value)}
               disabled={loading}
               placeholder={t("setup.namePlaceholder", "Optional")}
+              error={!!refusal.at("name", current.name)}
+              errorMessage={refusal.at("name", current.name) ?? undefined}
             />
           </div>
 
           <div>
             <label
               htmlFor="password"
-              className="mb-1 block font-medium text-sm text-text-primary"
+              className="text-text-primary mb-1 block text-sm font-medium"
             >
               {t("auth.password", "Password")}
             </label>
@@ -191,12 +223,17 @@ export function SetupPage() {
               id="password"
               type="password"
               showPasswordToggle
+              autoComplete="new-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               required
               minLength={8}
               disabled={loading}
               placeholder="••••••••"
+              error={!!refusal.at("password", current.password)}
+              errorMessage={
+                refusal.at("password", current.password) ?? undefined
+              }
               helperText={t(
                 "auth.passwordMinLength",
                 "Must be at least 8 characters",
@@ -207,7 +244,7 @@ export function SetupPage() {
           <div>
             <label
               htmlFor="confirmPassword"
-              className="mb-1 block font-medium text-sm text-text-primary"
+              className="text-text-primary mb-1 block text-sm font-medium"
             >
               {t("auth.confirmPassword", "Confirm Password")}
             </label>
@@ -215,6 +252,7 @@ export function SetupPage() {
               id="confirmPassword"
               type="password"
               showPasswordToggle
+              autoComplete="new-password"
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
               required
@@ -228,18 +266,21 @@ export function SetupPage() {
             <div>
               <label
                 htmlFor="token"
-                className="mb-1 block font-medium text-sm text-text-primary"
+                className="text-text-primary mb-1 block text-sm font-medium"
               >
                 {t("setup.tokenLabel", "Setup token")}
               </label>
               <Input
                 id="token"
-                type="password"
-                showPasswordToggle
+                type="text"
+                secret
+                spellCheck={false}
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
                 required
                 disabled={loading}
+                error={!!refusal.at("token", current.token)}
+                errorMessage={refusal.at("token", current.token) ?? undefined}
                 helperText={t(
                   "setup.tokenHint",
                   "Printed in the server log on first start.",

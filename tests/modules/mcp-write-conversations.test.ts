@@ -5,9 +5,9 @@ import { encryptJson } from "@/api/lib/crypto";
 import type { VerifiedToken } from "@/modules/mcp/oauth/tokens";
 import {
   conversationHandoff,
-  conversationReply,
   conversationStatus,
 } from "@/modules/mcp/write-conversations";
+import { dbProbeFailed } from "@/tests/db-gate";
 import { seedChatwootInstance } from "../utils/chatwoot";
 
 // Conversation-control write tools: gate is DB-free; dry-run previews + tenant fencing read the DB
@@ -27,10 +27,12 @@ function principal(over: Partial<VerifiedToken>): VerifiedToken {
 }
 
 describe("MCP conversation-control gate (no DB)", () => {
-  test("conversation_reply without mcp:write → insufficient_scope", async () => {
-    const r = await conversationReply(principal({ scopes: ["mcp:read"] }), {
+  // NOTE: A mesma afirmação de sempre, noutra tool: conversation_status é a cobertura deste portão neste
+  // arquivo.
+  test("conversation_status without mcp:write → insufficient_scope", async () => {
+    const r = await conversationStatus(principal({ scopes: ["mcp:read"] }), {
       conversation_id: "1",
-      content: "hi",
+      status: "open",
     });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error).toContain("insufficient_scope");
@@ -62,8 +64,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -117,20 +119,6 @@ describe.skipIf(!dbUp)("MCP conversation-control tools (DB)", () => {
     await appDb.$disconnect();
   });
 
-  test("conversation_reply dry-run previews the exact text (no send)", async () => {
-    const r = await conversationReply(
-      principal({ tenantId: tenantA }),
-      { conversation_id: String(convA), content: "Olá, tudo bem?" },
-      { base: appDb },
-    );
-    expect(r.ok).toBe(true);
-    if (r.ok) {
-      expect(r.data.dryRun).toBe(true);
-      expect(r.data.content).toBe("Olá, tudo bem?");
-      expect(r.data.private).toBe(false);
-    }
-  });
-
   test("conversation_status dry-run previews current → new", async () => {
     const r = await conversationStatus(
       principal({ tenantId: tenantA }),
@@ -158,10 +146,12 @@ describe.skipIf(!dbUp)("MCP conversation-control tools (DB)", () => {
     }
   });
 
-  test("conversation_reply cross-tenant → not found", async () => {
-    const r = await conversationReply(
+  // NOTE: Idem: a cerca entre tenants numa APLICAÇÃO de verdade (dry_run false). `status` também escreve no
+  // Chatwoot.
+  test("conversation_status cross-tenant → not found", async () => {
+    const r = await conversationStatus(
       principal({ tenantId: tenantB }),
-      { conversation_id: String(convA), content: "evil", dry_run: false },
+      { conversation_id: String(convA), status: "resolved", dry_run: false },
       { base: appDb },
     );
     expect(r.ok).toBe(false);

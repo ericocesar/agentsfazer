@@ -2,6 +2,7 @@ import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Button,
+  HelpPopover,
   Modal,
   type ModalController,
   Switch,
@@ -14,10 +15,13 @@ import {
 export function ExportAgentModal({
   modal,
   anyDirty,
+  saving,
   onExport,
 }: {
   modal: ModalController;
   anyDirty: boolean;
+  // A save of the editor's is running: exporting now would read, or write, beside it.
+  saving: boolean;
   onExport: (opts: {
     includeComponents: boolean;
     includeDocuments: boolean;
@@ -58,6 +62,7 @@ export function ExportAgentModal({
       modal={modal}
       size="md"
       title={t("editor.exportModalTitle", "Export agent")}
+      busy={busy}
       footer={
         <div className="flex flex-wrap items-center justify-end gap-2">
           <Button
@@ -73,15 +78,20 @@ export function ExportAgentModal({
                 variant="secondary"
                 onClick={() => run(false)}
                 loading={busy}
+                disabled={saving}
               >
                 {t("editor.exportSaved", "Export saved version")}
               </Button>
-              <Button onClick={() => run(true)} loading={busy}>
+              <Button
+                onClick={() => run(true)}
+                loading={busy}
+                disabled={saving}
+              >
                 {t("editor.saveAndExport", "Save and export")}
               </Button>
             </>
           ) : (
-            <Button onClick={() => run(false)} loading={busy}>
+            <Button onClick={() => run(false)} loading={busy} disabled={saving}>
               {t("editor.export", "Export")}
             </Button>
           )}
@@ -90,20 +100,24 @@ export function ExportAgentModal({
     >
       <div className="flex flex-col gap-4">
         <div className="flex items-start justify-between gap-3">
-          <div className="flex flex-col">
+          <div className="flex items-center gap-1.5">
             <label
               htmlFor={switchId}
               data-clickable="true"
-              className="font-medium text-sm text-text-primary"
+              className="text-text-primary text-sm font-medium"
             >
               {t("editor.exportIncludeComponents", "Include full components")}
             </label>
-            <span className="text-text-muted text-xs">
-              {t(
-                "editor.exportIncludeComponentsHint",
-                "Bundle the full HTTP tools, MCP servers and integrations this agent uses (knowledge bases are included as metadata: their settings, not their documents; see the next option). Credentials are never included in the file; they stay referenced by name. With this off, the export only references components by name.",
+            <HelpPopover
+              content={t(
+                "editor.exportIncludeComponentsHelp",
+                "This option controls whether the file contains copies of the components used by the agent.\n\nWhen on, it includes HTTP tools, MCP servers, integrations, and knowledge base settings. When off, it stores only their names.\n\nAPI keys are never included, and documents depend on the next option.",
               )}
-            </span>
+              label={t(
+                "editor.exportIncludeComponents",
+                "Include full components",
+              )}
+            />
           </div>
           <Switch
             id={switchId}
@@ -115,23 +129,27 @@ export function ExportAgentModal({
           />
         </div>
         <div className="flex items-start justify-between gap-3">
-          <div className="flex flex-col">
+          <div className="flex items-center gap-1.5">
             <label
               htmlFor={documentsSwitchId}
               data-clickable="true"
-              className="font-medium text-sm text-text-primary"
+              className="text-text-primary text-sm font-medium"
             >
               {t(
                 "editor.exportIncludeDocuments",
                 "Include knowledge base documents",
               )}
             </label>
-            <span className="text-text-muted text-xs">
-              {t(
-                "editor.exportIncludeDocumentsHint",
-                "Bundle the full text of every document in this agent's knowledge bases so the import can re-index them. The file will then contain that text, so treat it as sensitive. Off by default; requires full components.",
+            <HelpPopover
+              content={t(
+                "editor.exportIncludeDocumentsHelp",
+                "This option adds the full text of knowledge base documents to the file.\n\nThis lets the import make those documents searchable by the agent again.\n\nThe file will contain that information and must be treated as sensitive. This option is off by default and requires the components option.",
               )}
-            </span>
+              label={t(
+                "editor.exportIncludeDocuments",
+                "Include knowledge base documents",
+              )}
+            />
           </div>
           <Switch
             id={documentsSwitchId}
@@ -141,7 +159,7 @@ export function ExportAgentModal({
           />
         </div>
         {anyDirty && (
-          <p className="rounded-lg border border-warning bg-warning-soft px-3 py-2 text-text-primary text-xs">
+          <p className="border-warning bg-warning-soft text-text-primary rounded-lg border px-3 py-2 text-xs">
             {t(
               "editor.exportUnsavedNote",
               "You have unsaved changes. Save first to export the current version, or export the last saved one.",

@@ -126,12 +126,22 @@ export async function loadKanbanContext(
   now: number = Date.now(),
 ): Promise<KanbanContext | null> {
   // The conversation payload may embed the card under `kanban_task` (old fork) or `card` (bChat).
-  const raw = (await client.kanbanTaskForConversation(
-    conversationId,
-  )) as Record<string, unknown> | null;
+  let raw = (await client.kanbanTaskForConversation(conversationId)) as Record<
+    string,
+    unknown
+  > | null;
   if (raw == null) return null;
   const cardId = Number(raw.id);
   if (!Number.isInteger(cardId) || cardId <= 0) return null;
+  // A payload carrying only `{id}` leaves the card to the task endpoint, which applies the access
+  // rules; the full card always carries `stage_id`/`funnel_id` (bChat), null included.
+  if (!("stage_id" in raw) && !("funnel_id" in raw) && !("board_id" in raw)) {
+    raw = (await client.getKanbanTask(cardId)) as Record<
+      string,
+      unknown
+    > | null;
+    if (raw == null) return null;
+  }
   // bChat card uses stage_id (not board_step_id) and references funnel via stage's funnel_id.
   // The embedded card may carry stage + funnel info as nested objects or flat ids.
   const stageId = Number(raw.stage_id ?? raw.board_step_id);

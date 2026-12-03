@@ -1,19 +1,20 @@
 import { randomBytes } from "node:crypto";
 import { Elysia, t } from "elysia";
 import type { UserRole } from "@/../generated/prisma/client";
-import logger from "@/api/lib/logger";
 import { doc, errors, OAuthErrorResponse } from "@/api/lib/openapi";
 import basePrisma from "@/api/lib/prisma";
+import { requireSession } from "@/api/lib/step-up";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import config from "@/config";
-import { ForbiddenError, NotFoundError, UnauthorizedError } from "@/lib/errors";
+import { ConflictError, NotFoundError, UnauthorizedError } from "@/lib/errors";
 import {
-  asSuperAdmin,
+  asPrincipalOn,
   roleAtLeast,
   runScoped,
   type TenantContext,
 } from "@/lib/tenancy";
-import { recordAudit } from "@/modules/audit/service";
+import { roleIn } from "@/lib/tenancy/role-in";
+import { auditMutationOn } from "@/modules/audit/service";
 import {
   consumePendingAuthorization,
   createPendingAuthorization,
@@ -83,45 +84,16 @@ function authorizeRedirect(
   return url.toString();
 }
 
-// Best-effort audit of a consent decision; a failure here never blocks the user flow. SUPER_ADMIN
-// writes via the audited fleet path (any tenantId, incl. null); a tenant user writes scoped to their
-// tenant (the pending's tenantId always equals their own).
-async function auditConsentDecision(
-  user: { id: bigint; role: UserRole },
-  tenantId: bigint | null,
-  action: string,
-  clientId: string,
-  scopes: string[],
-): Promise<void> {
-  const entry = {
-    actorId: user.id,
-    actorType: "user" as const,
-    action,
-    target: `client:${clientId}`,
-    after: { scopes },
-  };
-  try {
-    if (user.role === "SUPER_ADMIN") {
-      await asSuperAdmin((db) => recordAudit(db, tenantId, entry));
-    } else if (tenantId !== null) {
-      await runScoped({ tenantId, userId: user.id, role: user.role }, (db) =>
-        recordAudit(db, tenantId, entry),
-      );
-    }
-  } catch (err) {
-    logger.warn({ err }, "MCP consent audit failed");
-  }
-}
-
 export const mcpOAuthController = new Elysia({
   prefix: "/v1/mcp/oauth",
   tags: ["MCP"],
 })
   .use(tenancyPlugin)
-  // RFC 7591 Dynamic Client Registration. CLOSED by default (MCP_DCR_ENABLED): a disabled server
-  // returns 404 (no signal that the route exists). When open, it registers a PUBLIC PKCE client
-  // (token_endpoint_auth_method "none"); redirect_uris pass the strict allowlist; requested scopes
-  // are intersected with MCP_SCOPES (the effective grant is still role-gated at /authorize).
+  // NOTE: RFC 7591 Dynamic Client Registration. OPEN by default (every supported MCP client self-registers
+  // and none has a fallback); MCP_DCR_ENABLED=false closes it and the route then returns 404 (no
+  // signal that it exists). It registers a PUBLIC PKCE client (token_endpoint_auth_method "none");
+  // redirect_uris pass the strict allowlist; requested scopes are intersected with MCP_SCOPES (the
+  // effective grant is still role-gated at /authorize).
   .post(
     "/register",
     async ({ body, set }) => {
@@ -167,11 +139,15 @@ export const mcpOAuthController = new Elysia({
       detail: {
         ...doc(
           "Register an MCP OAuth client",
-          "RFC 7591 Dynamic Client Registration for a public PKCE client. Disabled by default (returns 404 with no signal the route exists); when enabled, registers the redirect URIs (strict allowlist) and intersects scopes with the supported set.",
+          "RFC 7591 Dynamic Client Registration for a public PKCE client. Enabled by default: registers the redirect URIs (strict allowlist) and intersects scopes with the supported set. With MCP_DCR_ENABLED=false it returns 404, with no signal the route exists.",
         ),
         security: [],
       },
-      response: { 400: OAuthErrorResponse, 404: OAuthErrorResponse },
+      response: {
+        400: OAuthErrorResponse,
+        404: OAuthErrorResponse,
+        ...errors(422),
+      },
       body: t.Object({
         redirect_uris: t.Array(
           t.String({ minLength: 1, description: "An allowed redirect URI." }),
@@ -207,9 +183,25 @@ export const mcpOAuthController = new Elysia({
   )
   .get(
     "/authorize",
-    async ({ tenantContext, query, set }) => {
+    async ({ tenantContext, query, set, request }) => {
       const ctx: TenantContext | null = tenantContext;
-      if (!ctx?.userId) throw new ForbiddenError();
+      // NOTE: reached by a browser navigation, so an anonymous visitor gets the login screen rather
+      // than 401/403 JSON while the MCP client waits for a callback (`redirect` is our own path, and
+      // LoginPage honors only single-leading-slash local paths). The client and redirect_uri checks
+      // stay below this gate so an anonymous caller cannot probe what is registered; the only
+      // redirect it can get is this local /login one.
+      if (!ctx?.userId) {
+        const here = new URL(request.url);
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: `/login?redirect=${encodeURIComponent(`${here.pathname}${here.search}`)}`,
+          },
+        });
+      }
+      // NOTE: a Bearer API key is an authenticated principal here too, and would mint a code (a
+      // first-party client skips consent) whose grant outlives the key.
+      requireSession(ctx);
 
       const client = await basePrisma.mcpOAuthClient.findUnique({
         where: { clientId: query.client_id },
@@ -295,10 +287,18 @@ export const mcpOAuthController = new Elysia({
     {
       detail: doc(
         "Authorization endpoint",
-        "OAuth 2.1 authorization endpoint, behind the app session. For the scopes the logged-in principal may hold and a redirect_uri in the client's exact allowlist, it either redirects to the consent screen (default) or, when the client is first-party or a sufficient prior approval exists, mints a single-use code and 302-redirects back with code + state + iss. An invalid client/redirect is rejected with 400 (never redirected) to prevent open redirects.",
+        "OAuth 2.1 authorization endpoint, behind the app session. An anonymous visitor is 302-redirected to the login screen with this URL as the return destination (it is opened by a browser, so an API 401 would dead-end the flow); the client and redirect_uri are only validated after that, on the authenticated pass, so an anonymous request carrying a bogus client_id also lands on the login screen rather than a 400. Once authenticated, for the scopes the principal may hold and a redirect_uri in the client's exact allowlist, it either redirects to the consent screen (default) or, when the client is first-party or a sufficient prior approval exists, mints a single-use code and 302-redirects back with code + state + iss. An invalid client/redirect is rejected with 400 and is never redirected TO THE SUPPLIED redirect_uri, which is what prevents open redirects — the only pre-authentication redirect is the local /login one.",
       ),
-      requireAuth: true,
-      response: errors(400, 403),
+      // NOTE: every success path here is a redirect (login, consent, or the client callback), so the
+      // 302 is the operation's real contract and belongs in the spec — `errors()` alone would
+      // document only the rejections. Body is empty; the destination travels in `Location`.
+      response: {
+        302: t.Void({
+          description:
+            "Redirect to the login screen, the consent screen, or the client's registered callback (with code + state + iss). Destination in the `Location` header.",
+        }),
+        ...errors(400, 403, 422),
+      },
       query: t.Object({
         client_id: t.String({
           minLength: 1,
@@ -347,6 +347,9 @@ export const mcpOAuthController = new Elysia({
       // requireAuth already gated; this is defensive (and narrows the type).
       const user = await getAuthUser();
       if (!user) throw new UnauthorizedError();
+      // The pending record is bound to a user id, and a key carries its creator's: without this a
+      // key could read, and below approve, a consent the person parked from their browser.
+      requireSession(user);
       const pending = await getPendingAuthorization(params.req, user.id);
       if (!pending) throw new NotFoundError();
       const csrfToken = await issueConsentCsrf(params.req, user.id);
@@ -394,7 +397,7 @@ export const mcpOAuthController = new Elysia({
         "Returns the details of a pending authorization (client, redirect destination, scopes, tenant, account) for the SPA consent screen, plus a one-time CSRF token. 404 if the request is unknown, expired, already consumed, or owned by a different user.",
       ),
       requireAuth: true,
-      response: errors(401, 404),
+      response: errors(401, 403, 404),
       params: t.Object({
         req: t.String({
           minLength: 1,
@@ -408,56 +411,94 @@ export const mcpOAuthController = new Elysia({
   // and remembers the approval. Returns the redirect URL for the SPA to navigate to.
   .post(
     "/consent/:req",
-    async ({ getAuthUser, params, body }) => {
-      const user = await getAuthUser();
-      if (!user) throw new UnauthorizedError();
-      const pending = await consumePendingAuthorization(
-        params.req,
-        user.id,
-        body.csrfToken,
-      );
-      if (!pending) throw new NotFoundError();
+    async ({ tenantContext, params, body }) => {
+      const sessionCtx = tenantContext;
+      if (!sessionCtx?.userId) throw new UnauthorizedError();
+      requireSession(sessionCtx);
+      const userId = sessionCtx.userId;
+      // The decision acts in the tenant the request was PARKED for, not the one the console
+      // tab has selected: /authorize carries no selector, so it parked under the person's default
+      // membership. They still have to belong there, with the role read now.
+      let ctx = sessionCtx;
+      if (sessionCtx.role !== "SUPER_ADMIN") {
+        const parked = await getPendingAuthorization(params.req, userId);
+        if (
+          parked &&
+          parked.tenantId !== null &&
+          parked.tenantId !== sessionCtx.tenantId
+        ) {
+          const role = await roleIn(basePrisma, userId, parked.tenantId);
+          if (role !== null)
+            ctx = { ...sessionCtx, tenantId: parked.tenantId, role };
+        }
+      }
+      // Mirrors /authorize, which parks a tenant-less pending for a fleet-level SUPER_ADMIN: the
+      // console's `X-Tenant-Id` SELECTOR must not decide which trail a decision joins.
+      const scopeTenantId = ctx.role === "SUPER_ADMIN" ? null : ctx.tenantId;
 
-      if (body.decision === "deny") {
-        await auditConsentDecision(
-          user,
-          pending.tenantId,
-          "mcp_oauth_consent_denied",
+      // One transaction for the decision and its audit row, so a granted consent cannot leave
+      // no trace. A denial is a mutation too: the consumption is the write, and the row belongs to it.
+      const decided = await asPrincipalOn(basePrisma, ctx, async (db) => {
+        const pending = await consumePendingAuthorization(
+          params.req,
+          userId,
+          body.csrfToken,
+          db,
+        );
+        if (!pending) throw new NotFoundError();
+        // NOTE: the principal changed under the request (the person left the parked tenant, or a
+        // fleet administrator was demoted, since /authorize). The row would be filed elsewhere, and
+        // consenting on an unattributable trail is worse than refusing.
+        if (pending.tenantId !== scopeTenantId) {
+          throw new ConflictError(
+            "the signed-in principal no longer matches this authorization request",
+          );
+        }
+
+        if (body.decision === "deny") {
+          await auditMutationOn(db, ctx, pending.tenantId, {
+            action: "mcp_oauth_consent.deny",
+            target: `client:${pending.clientId}`,
+            after: { scopes: pending.scopes },
+          });
+          return {
+            redirect: authorizeRedirect(pending.redirectUri, {
+              error: "access_denied",
+              state: pending.state,
+            }),
+          };
+        }
+
+        const code = await createAuthorizationCode({
+          clientId: pending.clientId,
+          userId: pending.userId,
+          tenantId: pending.tenantId,
+          redirectUri: pending.redirectUri,
+          scopes: pending.scopes,
+          codeChallenge: pending.codeChallenge,
+          codeChallengeMethod: pending.codeChallengeMethod,
+          resource: pending.resource,
+          base: db,
+        });
+        await upsertApproval(
+          pending.userId,
           pending.clientId,
           pending.scopes,
+          db,
         );
+        await auditMutationOn(db, ctx, pending.tenantId, {
+          action: "mcp_oauth_consent.grant",
+          target: `client:${pending.clientId}`,
+          after: { scopes: pending.scopes },
+        });
         return {
           redirect: authorizeRedirect(pending.redirectUri, {
-            error: "access_denied",
+            code,
             state: pending.state,
           }),
         };
-      }
-
-      const code = await createAuthorizationCode({
-        clientId: pending.clientId,
-        userId: pending.userId,
-        tenantId: pending.tenantId,
-        redirectUri: pending.redirectUri,
-        scopes: pending.scopes,
-        codeChallenge: pending.codeChallenge,
-        codeChallengeMethod: pending.codeChallengeMethod,
-        resource: pending.resource,
       });
-      await upsertApproval(pending.userId, pending.clientId, pending.scopes);
-      await auditConsentDecision(
-        user,
-        pending.tenantId,
-        "mcp_oauth_consent_granted",
-        pending.clientId,
-        pending.scopes,
-      );
-      return {
-        redirect: authorizeRedirect(pending.redirectUri, {
-          code,
-          state: pending.state,
-        }),
-      };
+      return decided;
     },
     {
       detail: doc(
@@ -465,7 +506,7 @@ export const mcpOAuthController = new Elysia({
         "Approves or denies a pending authorization. Verifies the CSRF token and single-use-consumes the request; on approve, mints the authorization code from the stored record and remembers the approval (revocable). Returns { redirect } for the SPA to navigate to.",
       ),
       requireAuth: true,
-      response: errors(400, 401, 404),
+      response: errors(400, 401, 403, 404, 409, 422),
       params: t.Object({
         req: t.String({
           minLength: 1,
@@ -527,7 +568,7 @@ export const mcpOAuthController = new Elysia({
         ),
         security: [],
       },
-      response: { 400: OAuthErrorResponse },
+      response: { 400: OAuthErrorResponse, ...errors(422) },
       body: t.Object({
         grant_type: t.String({
           description: 'Either "authorization_code" or "refresh_token".',

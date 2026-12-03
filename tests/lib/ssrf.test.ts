@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { assertSafeOutboundUrl, isBlockedIp, isBlockedIpv6 } from "@/lib/ssrf";
+import { AppError } from "@/lib/errors";
+import {
+  assertSafeOutboundUrl,
+  isBlockedIp,
+  isBlockedIpv6,
+  isNameNotFound,
+} from "@/lib/ssrf";
 
 describe("isBlockedIp", () => {
   test("blocks private / loopback / link-local / CGNAT / metadata IPv4", () => {
@@ -33,8 +39,8 @@ describe("isBlockedIp", () => {
     expect(isBlockedIp("::ffff:10.0.0.1")).toBe(true);
   });
 
-  // Regression: the IPv4-mapped/embedded forms in HEX hextets (what `new URL()` normalizes a
-  // dotted literal into) must block too — these were a real SSRF bypass to metadata/loopback.
+  // NOTE: the IPv4-mapped/embedded forms in HEX hextets (what `new URL()` normalizes a dotted literal
+  // into) must block too, or they reach metadata and loopback.
   test("blocks IPv4-mapped/6to4/NAT64 IPv6 written in hex hextets", () => {
     expect(isBlockedIpv6("::ffff:a9fe:a9fe")).toBe(true); // 169.254.169.254 (metadata)
     expect(isBlockedIpv6("::ffff:7f00:1")).toBe(true); // 127.0.0.1
@@ -113,15 +119,79 @@ describe("assertSafeOutboundUrl — allowPrivate escape", () => {
     ).resolves.toBeInstanceOf(URL);
   });
 
-  test("allowPrivate:true lets 127.0.0.1 over http through", async () => {
-    await expect(
-      assertSafeOutboundUrl("http://127.0.0.1/mcp", { allowPrivate: true }),
-    ).resolves.toBeInstanceOf(URL);
-  });
-
   test("allowPrivate:true still blocks file: protocol", async () => {
     await expect(
       assertSafeOutboundUrl("file:///etc/passwd", { allowPrivate: true }),
     ).rejects.toThrow(/protocol/);
+  });
+});
+
+describe("isNameNotFound", () => {
+  // A permanent not-found is a statement about the INPUT and becomes a 400; a resolver that failed
+  // is a statement about the infrastructure and has to stay a 500, or the caller is told its
+  // perfectly valid hostname is wrong and not to retry.
+  test("only permanent resolver codes count", () => {
+    expect(
+      isNameNotFound(Object.assign(new Error("x"), { code: "ENOTFOUND" })),
+    ).toBe(true);
+    // NOTE: getaddrinfo can fail for a purely LOCAL reason (descriptor exhaustion), which must not be
+    // reported as "your hostname does not exist". libuv translates `EAI_SYSTEM` to the underlying
+    // errno, so that arrives as `EMFILE`, and only a real not-found is `ENOTFOUND`.
+    for (const code of [
+      "EAI_AGAIN",
+      "ETIMEDOUT",
+      "ENOMEM",
+      "EMFILE",
+      "ECONNREFUSED",
+      // The getaddrinfo spellings `dns.lookup` never emits: it renames both to `ENOTFOUND`.
+      // Listing them as not-found would be dead code claiming a platform difference that the
+      // runtime's own `DNSException` rules out.
+      "EAI_NONAME",
+      "EAI_NODATA",
+    ]) {
+      expect(isNameNotFound(Object.assign(new Error("x"), { code }))).toBe(
+        false,
+      );
+    }
+  });
+
+  test("a value with no code is not a not-found", () => {
+    expect(isNameNotFound(new Error("boom"))).toBe(false);
+    expect(isNameNotFound(null)).toBe(false);
+    expect(isNameNotFound(undefined)).toBe(false);
+    expect(isNameNotFound({ code: 404 })).toBe(false);
+  });
+});
+
+describe("assertSafeOutboundUrl — how a resolver failure is classified", () => {
+  const failing = (code: string) => () =>
+    Promise.reject(Object.assign(new Error(`getaddrinfo ${code}`), { code }));
+
+  test("a permanent not-found is the caller's 400", async () => {
+    const err = await assertSafeOutboundUrl("https://whatever.example/x", {
+      lookup: failing("ENOTFOUND") as never,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AppError);
+    expect((err as AppError).statusCode).toBe(400);
+  });
+
+  test("a transient failure is NOT the caller's fault and propagates", async () => {
+    // `EAI_AGAIN` means the resolver failed, not that the hostname is bad; a 400 would tell the
+    // caller its input is wrong and not to retry. This exercises the SEAM: under Bun every lookup
+    // failure arrives as `ENOTFOUND`, so no real resolver reaches this branch, but collapsing the
+    // classification into "any failure is a 400" turns this red.
+    const err = await assertSafeOutboundUrl("https://whatever.example/x", {
+      lookup: failing("EAI_AGAIN") as never,
+    }).catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(AppError);
+    expect((err as { code?: string }).code).toBe("EAI_AGAIN");
+  });
+
+  test("an empty result is still a 400", async () => {
+    const err = await assertSafeOutboundUrl("https://whatever.example/x", {
+      lookup: (() => Promise.resolve([])) as never,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AppError);
+    expect((err as AppError).message).toContain("did not resolve");
   });
 });

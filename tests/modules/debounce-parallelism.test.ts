@@ -10,12 +10,14 @@ import type { ChatwootClient } from "@/modules/chatwoot/client";
 import { flushDebounceJob } from "@/modules/debounce/handler";
 import { runDebounceTick } from "@/modules/debounce/worker";
 import type { ClaimedJob } from "@/modules/scheduler/service";
+import { dbProbeFailed } from "@/tests/db-gate";
 import { seedChatwootInstance } from "../utils/chatwoot";
+import { burnSchedulerJobId } from "../utils/scheduler";
 
 // End-to-end parallelism harness (no Chatwoot, no LLM): drives N real turns through the actual tick
-// (runDebounceTick → flushDebounceJob → graph → runModelCall) with a stub Chatwoot client and a fake
-// model that SLEEPS (simulating LLM latency) and records how many calls are in flight at once. Proves
-// the fix empirically: turns overlap in time (not serial) and the model semaphore caps them.
+// (runDebounceTick → flushDebounceJob → graph → runModelCall) with a stub Chatwoot client and a
+// fake model that SLEEPS (simulating LLM latency) and records how many calls are in flight at once.
+// Proves turns overlap in time (not serial) and the model semaphore caps them.
 
 const appUrl = process.env.TEST_APP_DATABASE_URL;
 const suUrl = process.env.MIGRATION_DATABASE_URL;
@@ -33,12 +35,15 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
 const suDb = su as PrismaClient;
+
+// Burned from `scheduler_jobs_id_seq`, never a literal: tests/utils/scheduler.ts says why.
+let phantomJobId = 0n;
 
 let tenantId = 0n;
 let instanceId = 0n;
@@ -46,15 +51,58 @@ let inboxDbId = 0n;
 
 const REPLY = "Claro, posso ajudar!";
 const CHATWOOT_INBOX_ID = 7;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function threadOf(convId: number) {
   return `${tenantId}:${instanceId}:${convId}`;
 }
 
-// Fake chat model: sleeps `delayMs` (LLM latency) and tracks concurrent in-flight calls via a shared
-// meter. bindTools returns self so it works whether or not the runtime binds native tools.
-function sleepyModel(delayMs: number, meter: { active: number; max: number }) {
+// Turns reach the model at their own pace, since each does real DB work first, so the first can
+// release its permit before the last arrives and the peak lands under the cap on a correct
+// semaphore. The gate makes it a rendezvous: every call parks until `quorum` are in flight, so the
+// peak is a property of the SEMAPHORE, not of machine load. It does not weaken the assertion:
+// over-admission still pushes the peak above the cap, and under-admission never reaches quorum and
+// fails the same `toBe(cap)`. The grace window is ONE shared clock from the first arrival, not a
+// per-call timeout, so a serializing semaphore costs one window in total and fails fast instead of
+// on the test timeout.
+const QUORUM_GRACE_MS = 1_000;
+
+// Reaching quorum only settles the LOWER half of `toBe(cap)`: releasing there would let the parked
+// calls drain within `delayMs` while an over-admitted call is still doing its DB work, and the peak
+// would read exactly `cap` on a semaphore that admits more. So everyone stays parked through this
+// window, where an extra arrival still counts. At 3x the fake latency it is not a stopwatch on the
+// scale of what it observes. It is a window, not a proof: the deterministic upper bound is in
+// tests/lib/semaphore.test.ts and tests/graph/model-limit.test.ts.
+const OVERFLOW_PROBE_MS = 300;
+
+function quorumGate(quorum: number, meter: { active: number }) {
+  let reached: () => void = () => {};
+  const atQuorum = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  let quorumMet = false;
+  let grace: Promise<unknown> | undefined;
+  return async () => {
+    if (meter.active >= quorum) {
+      quorumMet = true;
+      reached();
+    }
+    grace ??= Bun.sleep(QUORUM_GRACE_MS);
+    await Promise.race([atQuorum, grace]);
+    // Skipped when the gate opened on the grace clock instead: a semaphore that admits FEWER than
+    // the cap never reaches quorum, and charging it the probe per serialized call would end the
+    // test on the clock rather than on the assertion that names the defect.
+    if (quorumMet) await Bun.sleep(OVERFLOW_PROBE_MS);
+  };
+}
+
+// Fake chat model: waits for the rendezvous, then sleeps `delayMs` (LLM latency), tracking concurrent
+// in-flight calls via a shared meter. bindTools returns self so it works whether or not the runtime
+// binds native tools.
+function sleepyModel(
+  delayMs: number,
+  meter: { active: number; max: number },
+  gate: () => Promise<void>,
+) {
   const model = {
     bindTools() {
       return model;
@@ -63,7 +111,8 @@ function sleepyModel(delayMs: number, meter: { active: number; max: number }) {
       meter.active += 1;
       meter.max = Math.max(meter.max, meter.active);
       try {
-        await sleep(delayMs);
+        await gate();
+        await Bun.sleep(delayMs);
         return new AIMessage(REPLY);
       } finally {
         meter.active -= 1;
@@ -73,7 +122,7 @@ function sleepyModel(delayMs: number, meter: { active: number; max: number }) {
   return model as unknown as BaseChatModel;
 }
 
-// One new incoming message per conversation; sendMessage records the post. Shared across turns —
+// One new incoming message per conversation; sendMessage records the post. Shared across turns:
 // getMessages keys off conversationId, so each turn sees its own message.
 function parallelStub(sent: Array<[number, string]>) {
   const client = {
@@ -113,16 +162,18 @@ async function seedConversation(convId: number) {
 
 function jobFor(convId: number): ClaimedJob {
   return {
-    id: 1n,
+    id: phantomJobId,
     tenantId,
     kind: "DEBOUNCE",
     payload: { threadId: threadOf(convId), agentBotId: 9, burstStartedAt: 1 },
     attempts: 0,
+    claimSeq: 0,
   };
 }
 
 describe.skipIf(!dbUp)("debounce parallelism", () => {
   beforeAll(async () => {
+    phantomJobId = await burnSchedulerJobId(suDb);
     const t = await suDb.tenant.create({
       data: { name: "DBP", slug: `dbp-${process.pid}` },
     });
@@ -209,6 +260,7 @@ describe.skipIf(!dbUp)("debounce parallelism", () => {
     for (const id of convIds) await seedConversation(id);
 
     const meter = { active: 0, max: 0 };
+    const gate = quorumGate(cap, meter);
     const sent: Array<[number, string]> = [];
     const jobs = convIds.map((id) => jobFor(id));
 
@@ -220,12 +272,13 @@ describe.skipIf(!dbUp)("debounce parallelism", () => {
           job,
           base: appDb,
           deps: {
-            makeModel: () => sleepyModel(delayMs, meter),
+            makeModel: () => sleepyModel(delayMs, meter, gate),
             makeClient: parallelStub(sent),
             checkpointer: new MemorySaver(),
           },
         }).then(() => {}),
     });
+    await out.settled;
     const elapsed = performance.now() - started;
 
     console.log(
@@ -235,11 +288,13 @@ describe.skipIf(!dbUp)("debounce parallelism", () => {
     expect(out.claimed).toBe(M);
     // Every conversation answered exactly once (no turn stuck/dropped under concurrency).
     expect(sent.length).toBe(M);
-    // Concurrency reached the model cap — proves parallel (serial would peak at 1) AND that the
-    // semaphore holds the line at config.agent.modelConcurrency.
+    // Concurrency reached the model cap: proves parallel (serial would peak at 1) AND that the
+    // semaphore holds the line at config.agent.modelConcurrency. Deterministic thanks to the
+    // rendezvous above, which is why this is `toBe` and not a range.
     expect(meter.max).toBe(cap);
-    // Anti-serial guard, generous to avoid timing flakiness: serial would be ~M*delayMs (the real
-    // number is in the log). meter.max === cap above is the strong, deterministic proof of parallelism.
-    expect(elapsed).toBeLessThan(M * delayMs);
+    // NOTE: no wall-clock bound on `elapsed`: the rendezvous adds fixed harness time (grace clock,
+    // probe window), so such a bound measures this file's overhead, and a serialized worker is
+    // already caught above by a peak of 1. `elapsed` stays in the log for a human reading a
+    // failure.
   });
 });

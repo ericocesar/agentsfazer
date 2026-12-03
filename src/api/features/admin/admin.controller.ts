@@ -1,5 +1,4 @@
 import { Elysia, t } from "elysia";
-import { getUserById, verifyPassword } from "@/api/features/auth/auth.service";
 import {
   createInvite,
   InviteEmailInUseError,
@@ -10,15 +9,31 @@ import {
 import { type AuthUser, authPlugin } from "@/api/lib/auth";
 import { translate } from "@/api/lib/i18n";
 import { doc, errors } from "@/api/lib/openapi";
-import config from "@/config";
-import { UnauthorizedError } from "@/lib/errors";
+import { parseQueryCount, parseQueryId } from "@/api/lib/query-filters";
 import {
+  confirmStepUp,
+  requireSession,
+  STEP_UP_PASSWORD_DESCRIPTION,
+  stepUpPrincipalOf,
+} from "@/api/lib/step-up";
+import config from "@/config";
+import { optionalDbId, requireDbId } from "@/lib/db-id";
+import { UnauthorizedError } from "@/lib/errors";
+import type { TenantContext } from "@/lib/tenancy";
+import {
+  AlreadySuperAdminError,
+  addSuperAdmin,
   CannotDeleteSelfError,
+  ConcurrentMoveError,
   deleteUser,
   getAdminStats,
   getUsers,
   LastAdminError,
   listTenantsWithUserCounts,
+  previewSuperAdmin,
+  TenantNotChangeableError,
+  TenantNotFoundError,
+  TenantRequiredError,
   UserNotInScopeError,
   updateUserRole,
 } from "./admin.service";
@@ -26,6 +41,22 @@ import {
 // One-time accept link (no mailer); the admin copies/sends it.
 function acceptUrl(token: string): string {
   return `${config.publicUrl.replace(/\/$/, "")}/accept-invite?token=${token}`;
+}
+
+// The principal these writes act as, built from the SESSION and never from the tenancy plugin.
+// `tenantId` is the tenant the caller's session runs under (their selected membership, resolved in
+// `getAuthUser`), null for a SUPER_ADMIN, the same scope `resolveScope(user, undefined)` gives the
+// reads. Mounting `tenancyPlugin` would hand these routes the `X-Tenant-Id` SELECTOR instead, and a
+// fleet admin with a tenant open in one tab would silently lose the ability to re-role anyone outside
+// it. `actorType` is supplied as that plugin does elsewhere: without it a Bearer API key's writes
+// would all record as a cookie session.
+function actorOf(user: AuthUser): TenantContext {
+  return {
+    tenantId: user.tenantId,
+    userId: user.id,
+    role: user.role,
+    actorType: user.isApiKey ? "api_key" : "user",
+  };
 }
 
 // Resolves the tenant scope for a read/filter. A SUPER_ADMIN chooses explicitly via the
@@ -36,7 +67,12 @@ function resolveScope(
   paramTenantId: string | undefined,
 ): bigint | null {
   if (user.role === "SUPER_ADMIN") {
-    return paramTenantId ? BigInt(paramTenantId) : null;
+    // NOTE: `=== undefined`, not truthiness. `?tenantId=` is what the Users-tab filter submits when
+    // its select is cleared, and reading it as "no filter" answers a request narrowed to one tenant
+    // with the WHOLE FLEET. And `parseQueryId`, never `BigInt`: that spelling accepts an id past
+    // 2^63-1 and lets Postgres answer the malformed value with a 500.
+    if (paramTenantId === undefined) return null;
+    return parseQueryId(paramTenantId, "tenantId") ?? null;
   }
   return user.tenantId;
 }
@@ -84,7 +120,7 @@ export const adminController = new Elysia({
         "Admin stats",
         "Return user and admin counts for the resolved tenant scope.",
       ),
-      response: errors(401, 403),
+      response: errors(400, 401, 403),
     },
   )
   .get(
@@ -94,7 +130,7 @@ export const adminController = new Elysia({
       // response stays a single shape and the treaty type for `data.users` is non-optional.
       const user = await getAuthUser();
       if (!user) throw new UnauthorizedError();
-      const page = Number(query.page) || 1;
+      const page = parseQueryCount(query.page, "page") ?? 1;
       const search = query.search?.trim() || undefined;
       const result = await getUsers(
         resolveScope(user, query.tenantId),
@@ -107,6 +143,10 @@ export const adminController = new Elysia({
           ...u,
           id: u.id.toString(),
           tenantId: u.tenantId?.toString() ?? null,
+          memberships: u.memberships.map((m) => ({
+            tenantId: m.tenantId.toString(),
+            role: m.role,
+          })),
         })),
         total: result.total,
         page: result.page,
@@ -136,7 +176,7 @@ export const adminController = new Elysia({
         "List users",
         "Return a paginated, optionally filtered list of users.",
       ),
-      response: errors(401, 403),
+      response: errors(400, 401, 403),
     },
   )
   .patch(
@@ -147,20 +187,27 @@ export const adminController = new Elysia({
         set.status = 401;
         return { error: translate("errors.unauthorized", "Unauthorized") };
       }
-      if (user.id.toString() === params.id && body.role === "AGENT") {
+      // The PARSED id, not the path segment. `parseDbId` accepts leading zeros, so `007`
+      // addresses row 7 while failing string equality against `"7"`, and comparing the raw segment
+      // would let a caller past the guard that stops them locking themselves out.
+      const targetId = requireDbId(params.id);
+      // NOTE: ANY self role change, not just the demote to AGENT: a fleet administrator naming a
+      // tenant can make themselves that tenant's admin, and the next authentication lookup takes their
+      // fleet access away for good. Nobody re-roles themselves here.
+      if (user.id === targetId) {
         set.status = 403;
         return {
           error: translate("errors.cannotDemoteSelf", "Cannot demote yourself"),
         };
       }
       try {
-        // A SUPER_ADMIN may re-role across tenants (own tenant is null → unscoped updateMany);
-        // a TENANT_ADMIN is fenced to its own tenant.
-        const updated = await updateUserRole(
-          user.tenantId,
-          BigInt(params.id),
-          body.role,
-        );
+        // A SUPER_ADMIN may re-role across tenants (tenant null → any membership); a TENANT_ADMIN
+        // is fenced to the tenant their session runs under.
+        const updated = await updateUserRole(actorOf(user), targetId, {
+          role: body.role,
+          tenantId: optionalDbId(body.tenantId),
+          demoteFleet: body.demoteFleet === true,
+        });
         return {
           user: {
             ...updated,
@@ -169,6 +216,53 @@ export const adminController = new Elysia({
           },
         };
       } catch (error) {
+        // NOTE: a fleet administrator's demotion is only storable with a tenant named, so an unnamed
+        // one is the request being wrong (422), never the server failing. The three below are the
+        // same idea: the row the write would produce cannot exist, and each says which half is wrong.
+        if (error instanceof ConcurrentMoveError) {
+          set.status = 409;
+          return {
+            error: translate(
+              "errors.userMovedConcurrently",
+              "This account was being changed by somebody else; try again",
+            ),
+          };
+        }
+        if (error instanceof TenantRequiredError) {
+          set.status = 422;
+          return {
+            error: translate(
+              "errors.demoteNeedsTenant",
+              "Choose the tenant this role change applies to",
+            ),
+          };
+        }
+        if (error instanceof TenantNotChangeableError) {
+          set.status = 422;
+          return {
+            error: translate(
+              "errors.roleChangeCannotMoveTenant",
+              "A tenant administrator's role change cannot name another tenant",
+            ),
+          };
+        }
+        if (error instanceof TenantNotFoundError) {
+          set.status = 404;
+          return {
+            error: translate("errors.tenantNotFound", "Tenant not found"),
+          };
+        }
+        // NOTE: the same invariant the delete answers with a 409, on the write that reduces the
+        // scope's administrator count without removing anybody.
+        if (error instanceof LastAdminError) {
+          set.status = 409;
+          return {
+            error: translate(
+              "errors.lastAdminRole",
+              "Cannot demote the last admin of this scope",
+            ),
+          };
+        }
         if (error instanceof UserNotInScopeError) {
           set.status = 404;
           return {
@@ -186,16 +280,29 @@ export const adminController = new Elysia({
         role: t.Union([t.Literal("AGENT"), t.Literal("TENANT_ADMIN")], {
           description: "New role to assign to the user.",
         }),
+        tenantId: t.Optional(
+          t.String({
+            description:
+              "Tenant the role applies to (BigInt string). A person holds a role per tenant, so the fleet names which membership to re-role (optional when the person has only one), and demoting a fleet administrator names the tenant they join (required). A tenant administrator may only name their own tenant.",
+          }),
+        ),
+        demoteFleet: t.Optional(
+          t.Boolean({
+            description:
+              "SUPER_ADMIN only: take the fleet role away. A person who already belongs to a tenant keeps every membership as it is and names no tenant; a person with none must name the tenant they join, with `role`. Without it, the write re-roles a membership and never touches the fleet role.",
+          }),
+        ),
       }),
       detail: doc(
         "Update user role",
-        "Change a user's role within the caller's tenant scope.",
+        "Change the role a user holds in a tenant. A tenant administrator re-roles members of their own tenant; the fleet names the tenant (or the user's only one). Demoting a fleet administrator is explicit (`demoteFleet`): a person with memberships keeps them and names no tenant, a person with none must name the tenant they join. Refuses (409) to demote the last administrator of a scope.",
       ),
-      response: errors(400, 401, 403, 404),
+      response: errors(400, 401, 403, 404, 409, 422),
     },
   )
-  // Permanently delete a user (within the caller's tenant scope). Step-up: the acting admin re-enters
-  // their password. Refuses to delete yourself or the last admin of a scope.
+  // Remove a user: from the caller's tenant for a tenant admin, the whole account for the fleet. Step-up (`confirmStepUp`): the
+  // acting admin re-enters their password; a Bearer key answers by itself. Refuses to delete yourself
+  // or the last admin of a scope.
   .delete(
     "/users/:id",
     async ({ params, body, set, getAuthUser }) => {
@@ -204,22 +311,9 @@ export const adminController = new Elysia({
         set.status = 401;
         return { error: translate("errors.unauthorized", "Unauthorized") };
       }
-      const acting = await getUserById(user.id);
-      if (
-        !acting?.passwordHash ||
-        !(await verifyPassword(body.password, acting.passwordHash))
-      ) {
-        set.status = 403;
-        return {
-          error: translate("errors.invalidPassword", "Incorrect password"),
-        };
-      }
+      await confirmStepUp(stepUpPrincipalOf(user), body.password);
       try {
-        await deleteUser(
-          resolveScope(user, undefined),
-          BigInt(params.id),
-          user.id,
-        );
+        await deleteUser(actorOf(user), requireDbId(params.id));
         return { success: true };
       } catch (error) {
         if (error instanceof CannotDeleteSelfError) {
@@ -252,16 +346,104 @@ export const adminController = new Elysia({
         id: t.String({ description: "Target user id (BigInt string)." }),
       }),
       body: t.Object({
-        password: t.String({
-          minLength: 1,
-          description: "The acting admin's password (step-up confirmation).",
-        }),
+        password: t.Optional(
+          t.String({ minLength: 1, description: STEP_UP_PASSWORD_DESCRIPTION }),
+        ),
       }),
       detail: doc(
         "Delete user",
-        "Permanently delete a user within the caller's tenant scope. Requires the acting admin's password; cannot delete yourself or the last admin.",
+        "Remove a user. A tenant administrator removes the user from their own tenant (the account is deleted only when it was the user's last tenant); the fleet deletes the account. Requires the acting admin's password for a session (a Bearer API key needs none); cannot delete yourself or the last admin.",
       ),
-      response: errors(401, 403, 404, 409),
+      response: errors(400, 401, 403, 404, 409, 422),
+    },
+  )
+  // What "Add super admin" would do for an email, by exact match, so the confirmation step can say
+  // it before asking for the password.
+  .get(
+    "/super-admins/preview",
+    async ({ query, getAuthUser }) => {
+      const user = await getAuthUser();
+      if (!user) throw new UnauthorizedError();
+      return { outcome: await previewSuperAdmin(actorOf(user), query.email) };
+    },
+    {
+      requireRole: "SUPER_ADMIN",
+      query: t.Object({
+        email: t.String({
+          format: "email",
+          maxLength: 254,
+          description: "Email of the person to make a super admin.",
+        }),
+      }),
+      detail: doc(
+        "Preview adding a super admin",
+        "Say what adding this email as a super admin would do right now: `promote` (an account exists), `invite` (no account; a fleet invitation would be minted), `verify` (an account exists, but public signup is open and it has no Google identity, so it gets the invitation and must accept it signed in) or `already` (the person is already a super admin). Exact, case-insensitive match. A preview only; the write decides again.",
+      ),
+      response: errors(400, 401, 403, 422),
+    },
+  )
+  // Make another person a SUPER_ADMIN, by email: an existing account is promoted at once, an email
+  // with no account (or an account nothing proved, under open signup) gets a one-day fleet invitation link. A person grants it, never a key (a key
+  // would leave nobody behind the grant), and confirms with their password.
+  .post(
+    "/super-admins",
+    async ({ body, set, getAuthUser }) => {
+      const user = await getAuthUser();
+      if (!user) throw new UnauthorizedError();
+      requireSession(user);
+      await confirmStepUp(stepUpPrincipalOf(user), body.password);
+      try {
+        const result = await addSuperAdmin(actorOf(user), body.email);
+        if (result.kind === "promoted") {
+          return {
+            result: "promoted" as const,
+            user: {
+              id: result.user.id.toString(),
+              email: result.user.email,
+              name: result.user.name,
+            },
+          };
+        }
+        return {
+          result: "invited" as const,
+          invite: {
+            id: result.invite.id.toString(),
+            email: result.invite.email,
+            acceptUrl: acceptUrl(result.invite.token),
+            expiresAt: result.invite.expiresAt,
+          },
+        };
+      } catch (error) {
+        if (error instanceof AlreadySuperAdminError) {
+          set.status = 409;
+          return {
+            error: translate(
+              "errors.alreadySuperAdmin",
+              "This person is already a super admin",
+            ),
+            field: "email",
+          };
+        }
+        throw error;
+      }
+    },
+    {
+      requireRole: "SUPER_ADMIN",
+      body: t.Object({
+        email: t.String({
+          format: "email",
+          maxLength: 254,
+          description: "Email of the person to make a super admin.",
+        }),
+        password: t.Optional(
+          t.String({ minLength: 1, description: STEP_UP_PASSWORD_DESCRIPTION }),
+        ),
+      }),
+      detail: doc(
+        "Add a super admin",
+        "Make a person a fleet super admin. An email that already has an account is promoted immediately and keeps its tenant memberships (`result: promoted`), unless public signup is open and the account has no Google identity, since then nothing proved the address is its owner's; that account, and an email with no account, get a single-use fleet invitation valid for 24 hours (`result: invited`, with the accept link). Requires a signed-in SUPER_ADMIN session and its password; refuses an API key. Returns 409 when the person is already a super admin.",
+      ),
+      response: errors(400, 401, 403, 409, 422),
     },
   )
   // Invite a user into a tenant. A SUPER_ADMIN targets one explicitly via body.tenantId (400 if
@@ -277,9 +459,7 @@ export const adminController = new Elysia({
       }
       const targetTenantId =
         user.role === "SUPER_ADMIN"
-          ? body.tenantId
-            ? BigInt(body.tenantId)
-            : null
+          ? (optionalDbId(body.tenantId, "tenantId") ?? null)
           : user.tenantId;
       if (targetTenantId === null) {
         set.status = 400;
@@ -291,11 +471,10 @@ export const adminController = new Elysia({
         };
       }
       try {
-        const invite = await createInvite({
+        const invite = await createInvite(actorOf(user), {
           tenantId: targetTenantId,
           email: body.email,
           role: body.role,
-          invitedById: user.id,
         });
         return {
           invite: {
@@ -311,6 +490,7 @@ export const adminController = new Elysia({
           set.status = 409;
           return {
             error: translate("errors.emailInUse", "Email already in use"),
+            field: "email",
           };
         }
         throw error;
@@ -337,7 +517,7 @@ export const adminController = new Elysia({
         "Create invitation",
         "Invite a user into a tenant and return an accept link.",
       ),
-      response: errors(400, 401, 403, 409),
+      response: errors(400, 401, 403, 409, 422),
     },
   )
   .get(
@@ -361,16 +541,17 @@ export const adminController = new Elysia({
         "List invitations",
         "Return pending invitations for the resolved tenant scope.",
       ),
-      response: errors(401, 403),
+      response: errors(400, 401, 403),
     },
   )
   .delete(
     "/invitations/:id",
     async ({ params, set, getAuthUser }) => {
       const user = await getAuthUser();
+      if (!user) throw new UnauthorizedError();
       try {
         // SUPER_ADMIN may revoke any invite (own tenant null → unscoped); others are fenced.
-        await revokeInvite(user?.tenantId ?? null, BigInt(params.id));
+        await revokeInvite(actorOf(user), requireDbId(params.id));
         return { success: true };
       } catch (error) {
         if (error instanceof InviteNotFoundError) {

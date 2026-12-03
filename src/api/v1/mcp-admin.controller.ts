@@ -1,8 +1,12 @@
 import { Elysia, t } from "elysia";
 import { doc, errors } from "@/api/lib/openapi";
+import { parseQueryId } from "@/api/lib/query-filters";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import config from "@/config";
+import { requireDbId } from "@/lib/db-id";
+import { ForbiddenError } from "@/lib/errors";
 import { instanceIdentity } from "@/lib/instance";
+import type { TenantContext } from "@/lib/tenancy";
 import {
   type CreateClientInput,
   createClient,
@@ -17,13 +21,20 @@ import {
 } from "@/modules/mcp/oauth/admin";
 import { MCP_SCOPES } from "@/modules/mcp/oauth/tokens";
 
-// Admin surface for OUR MCP server (third transport): manage OAuth clients, see and
-// revoke active tokens, and read the connection info. SUPER_ADMIN-only (the mcp_oauth_* tables are
-// global, no RLS — the gate is the only fence). The client_secret hash and the JWTs themselves never
-// cross this surface. NOT for connecting external MCPs as tools (that is Resources → MCP servers).
-//
-// NOTE: the service throws these AppError translationKeys; declared here (under src/api/**) so the API
-// i18n extractor keeps them — its input glob does not reach src/modules.
+// The principal, with its tenant selector left ALONE. Every sibling controller's `ctxOrThrow` also
+// refuses a null `tenantId`, and here that would be backwards: these tables are the deployment's,
+// the rows they record are fleet-level, and a SUPER_ADMIN with nothing selected is the ordinary way
+// to reach this surface.
+function principalOrThrow(ctx: TenantContext | null): TenantContext {
+  if (!ctx) throw new ForbiddenError();
+  return ctx;
+}
+
+// Admin surface for OUR MCP server: OAuth clients, active tokens, connection info. SUPER_ADMIN-only
+// (the mcp_oauth_* tables are global, no RLS: the gate is the only fence). The client_secret hash
+// and the JWTs never cross this surface. External MCPs used as tools live elsewhere (Resources >
+// MCP servers). The service's translationKeys are declared here because the API i18n extractor's
+// glob does not reach src/modules.
 // translate('errors.mcpClientNotFound', 'MCP client not found')
 // translate('errors.mcpTokenNotFound', 'MCP token not found')
 // translate('errors.mcpApprovalNotFound', 'MCP approval not found')
@@ -67,9 +78,12 @@ export const mcpAdminController = new Elysia({
   )
   .post(
     "/clients",
-    async ({ body }) => ({
+    async ({ tenantContext, body }) => ({
       instance: instanceIdentity,
-      client: await createClient(body as CreateClientInput),
+      client: await createClient(
+        principalOrThrow(tenantContext),
+        body as CreateClientInput,
+      ),
     }),
     {
       requireRole: "SUPER_ADMIN",
@@ -101,14 +115,18 @@ export const mcpAdminController = new Elysia({
           }),
         ),
       }),
-      response: errors(400, 401, 403),
+      response: errors(400, 401, 403, 422),
     },
   )
   .patch(
     "/clients/:clientId",
-    async ({ params, body }) => ({
+    async ({ tenantContext, params, body }) => ({
       instance: instanceIdentity,
-      client: await updateClient(params.clientId, body as UpdateClientInput),
+      client: await updateClient(
+        principalOrThrow(tenantContext),
+        params.clientId,
+        body as UpdateClientInput,
+      ),
     }),
     {
       requireRole: "SUPER_ADMIN",
@@ -125,13 +143,13 @@ export const mcpAdminController = new Elysia({
         scopes: t.Optional(t.Array(t.String())),
         firstParty: t.Optional(t.Boolean()),
       }),
-      response: errors(400, 401, 403, 404),
+      response: errors(400, 401, 403, 404, 422),
     },
   )
   .delete(
     "/clients/:clientId",
-    async ({ params }) => {
-      await deleteClient(params.clientId);
+    async ({ tenantContext, params }) => {
+      await deleteClient(principalOrThrow(tenantContext), params.clientId);
       return { instance: instanceIdentity, success: true };
     },
     {
@@ -151,10 +169,7 @@ export const mcpAdminController = new Elysia({
     async ({ query }) => ({
       instance: instanceIdentity,
       tokens: await listActiveTokens({
-        tenantId:
-          query.tenantId != null && query.tenantId !== ""
-            ? BigInt(query.tenantId)
-            : null,
+        tenantId: parseQueryId(query.tenantId, "tenantId") ?? null,
       }),
     }),
     {
@@ -171,13 +186,13 @@ export const mcpAdminController = new Elysia({
           }),
         ),
       }),
-      response: errors(401, 403),
+      response: errors(400, 401, 403),
     },
   )
   .delete(
     "/tokens/:jti",
-    async ({ params }) => {
-      await revokeToken(params.jti);
+    async ({ tenantContext, params }) => {
+      await revokeToken(principalOrThrow(tenantContext), params.jti);
       return { instance: instanceIdentity, success: true };
     },
     {
@@ -209,8 +224,11 @@ export const mcpAdminController = new Elysia({
   )
   .delete(
     "/approvals/:id",
-    async ({ params }) => {
-      await deleteClientApproval(BigInt(params.id));
+    async ({ tenantContext, params }) => {
+      await deleteClientApproval(
+        principalOrThrow(tenantContext),
+        requireDbId(params.id),
+      );
       return { instance: instanceIdentity, success: true };
     },
     {
@@ -221,10 +239,9 @@ export const mcpAdminController = new Elysia({
       ),
       params: t.Object({
         id: t.String({
-          pattern: "^[0-9]+$",
           description: "The approval id.",
         }),
       }),
-      response: errors(401, 403, 404),
+      response: errors(400, 401, 403, 404),
     },
   );

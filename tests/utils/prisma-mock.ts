@@ -47,8 +47,9 @@ export const mockTenantCreate = mock<() => Promise<MockTenantEntity>>();
 export const mockQueryRaw =
   mock<() => Promise<Array<Record<string, number>>>>();
 export const mockExecuteRaw = mock<() => Promise<number>>();
+export const mockEndedSessionCount = mock<() => Promise<number>>();
 
-// NOTE: one place to keep the default async return values so declarations
+// One place to keep the default async return values so declarations
 // and `resetPrismaMocks` can't drift out of sync. `mockReset()` clears the
 // impl, which would leave the mock returning `undefined` and silently break
 // any test that relied on the default.
@@ -63,22 +64,72 @@ function applyDefaultPrismaMockImplementations() {
   mockTenantCreate.mockImplementation(() => Promise.resolve(mockTenant));
   mockQueryRaw.mockImplementation(() => Promise.resolve([{ 1: 1 }]));
   mockExecuteRaw.mockImplementation(() => Promise.resolve(1));
+  mockEndedSessionCount.mockImplementation(() => Promise.resolve(0));
 }
 
 applyDefaultPrismaMockImplementations();
 
+// THE ENTITY KEEPS THE SESSION'S SHAPE, one tenant and one role, because that is what every test
+// states ("an admin of tenant 1", "a fleet administrator"). The schema stores it as a PERSON with a
+// membership per tenant, so the reads the code makes are answered in that shape: the fleet role
+// becomes `isSuperAdmin`, and a tenant role becomes the one membership. The mock functions
+// themselves stay what the tests configure and assert on.
+export interface MockPersonRow
+  extends Omit<MockUserEntity, "role" | "tenantId"> {
+  isSuperAdmin: boolean;
+  memberships: { tenantId: bigint; role: UserRole; createdAt: Date }[];
+}
+
+export function asPersonRow(entity: MockUserEntity): MockPersonRow;
+export function asPersonRow(
+  entity: MockUserEntity | null | undefined,
+): MockPersonRow | null | undefined;
+export function asPersonRow(
+  entity: MockUserEntity | null | undefined,
+): MockPersonRow | null | undefined {
+  if (!entity) return entity;
+  const { tenantId, role, ...person } = entity;
+  const isSuperAdmin = role === "SUPER_ADMIN";
+  return {
+    ...person,
+    isSuperAdmin,
+    memberships:
+      isSuperAdmin || tenantId === null
+        ? []
+        : [{ tenantId, role, createdAt: entity.createdAt }],
+  };
+}
+
+// The memberships of the person the last read returned: a read that loads them in a call of their
+// own (the session lookup under a metrics deadline, src/api/lib/auth.ts) gets the same ones.
+let lastPerson: MockPersonRow | null | undefined;
+
+const personRead =
+  <A extends unknown[]>(fn: (...args: A) => Promise<MockUser>) =>
+  async (...args: A) => {
+    lastPerson = asPersonRow(await fn(...args));
+    return lastPerson;
+  };
+
 interface PrismaMockClient {
   user: {
-    findFirst: typeof mockFindFirst;
-    findUnique: typeof mockFindUnique;
-    create: typeof mockCreate;
-    update: typeof mockUpdate;
+    findFirst: (...args: unknown[]) => Promise<unknown>;
+    findUnique: (...args: unknown[]) => Promise<unknown>;
+    create: (...args: unknown[]) => Promise<unknown>;
+    update: (...args: unknown[]) => Promise<unknown>;
     updateMany: typeof mockUpdateMany;
     count: typeof mockCount;
   };
   tenant: {
     findFirst: typeof mockTenantFindFirst;
     create: typeof mockTenantCreate;
+  };
+  endedSession: {
+    count: typeof mockEndedSessionCount;
+    findMany: (...args: unknown[]) => Promise<unknown>;
+  };
+  tenantUser: {
+    findMany: (...args: unknown[]) => Promise<unknown>;
   };
   $queryRaw: typeof mockQueryRaw;
   $executeRaw: typeof mockExecuteRaw;
@@ -88,16 +139,28 @@ interface PrismaMockClient {
 
 export const prismaMock: PrismaMockClient = {
   user: {
-    findFirst: mockFindFirst,
-    findUnique: mockFindUnique,
-    create: mockCreate,
-    update: mockUpdate,
+    findFirst: personRead(
+      mockFindFirst as (...a: unknown[]) => Promise<MockUser>,
+    ),
+    findUnique: personRead(
+      mockFindUnique as (...a: unknown[]) => Promise<MockUser>,
+    ),
+    create: personRead(mockCreate as (...a: unknown[]) => Promise<MockUser>),
+    update: personRead(mockUpdate as (...a: unknown[]) => Promise<MockUser>),
     updateMany: mockUpdateMany,
     count: mockCount,
   },
   tenant: {
     findFirst: mockTenantFindFirst,
     create: mockTenantCreate,
+  },
+  // The session's own ended-session read, under a metrics deadline (src/api/lib/auth.ts): not ended.
+  endedSession: {
+    count: mockEndedSessionCount,
+    findMany: () => Promise.resolve([]),
+  },
+  tenantUser: {
+    findMany: () => Promise.resolve(lastPerson?.memberships ?? []),
   },
   $queryRaw: mockQueryRaw,
   $executeRaw: mockExecuteRaw,
@@ -109,8 +172,13 @@ export const prismaMock: PrismaMockClient = {
   $extends: () => prismaMock,
 };
 
+// Both pools a request can authenticate through (the metrics routes use their own) answer from the
+// same mock.
 export function setupPrismaMock() {
   mock.module("@/api/lib/prisma", () => ({
+    default: prismaMock,
+  }));
+  mock.module("@/api/lib/prisma-metrics", () => ({
     default: prismaMock,
   }));
 }
@@ -126,5 +194,6 @@ export function resetPrismaMocks() {
   mockTenantCreate.mockReset();
   mockQueryRaw.mockReset();
   mockExecuteRaw.mockReset();
+  mockEndedSessionCount.mockReset();
   applyDefaultPrismaMockImplementations();
 }

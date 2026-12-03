@@ -24,12 +24,14 @@ import { McpOAuthSection } from "@/client/components/McpOAuthSection";
 import { useUnsavedChanges } from "@/client/components/Modal";
 import { Textarea } from "@/client/components/Textarea";
 import { useToast } from "@/client/components/Toast";
+import { useFieldRefusal } from "@/client/hooks/useFieldRefusal";
 import { providerLink } from "@/client/lib/affiliateLinks";
 import { api } from "@/client/lib/api";
 import {
   isTestableSecretType,
   SECRET_TYPE_IDS,
   secretTypeFields,
+  secretTypeHasOperatorFields,
   secretTypeIsManagedBlob,
   secretTypeNeedsBase,
   secretTypeNeedsParamName,
@@ -39,6 +41,30 @@ import {
 } from "@/client/lib/secretTypes";
 import { cn } from "@/client/lib/utils";
 import { isValidHttpUrl } from "@/client/lib/validation";
+import {
+  SECRET_FIELD_NAME_RE,
+  secretFieldToken,
+} from "@/modules/tool-definitions/secret-placeholder";
+
+// The most fields one `multi_field` credential holds (the server's MAX_OPERATOR_FIELDS).
+const MAX_OPERATOR_FIELDS = 20;
+// The shortest value a `multi_field` field holds (the server's MIN_OPERATOR_FIELD_CHARS).
+const MIN_OPERATOR_FIELD_CHARS = 8;
+const operatorFieldPath = (field: string): string => `value.${field}`;
+
+// One row of a `multi_field` credential: the name a tool reads it by, and the secret.
+interface OperatorFieldRow {
+  id: string;
+  key: string;
+  value: string;
+}
+
+let operatorRowSeq = 0;
+const operatorRow = (key = ""): OperatorFieldRow => ({
+  id: `opf-${++operatorRowSeq}`,
+  key,
+  value: "",
+});
 
 // Trim, 1..128 chars, no control characters (mirrors server validation).
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally matches control chars to reject them
@@ -47,6 +73,7 @@ const NAME_RE = /^[^\x00-\x1f\x7f]{1,128}$/;
 // Per-secret-type label. Magic comments register the dynamic keys for the extractor (also declared
 // in VaultPanel for its list badge; duplicate declarations are deduped).
 // t('vault.secretType.generic', 'Generic')
+// t('vault.secretType.multi_field', 'Multiple fields')
 // t('vault.secretType.bearer_token', 'Bearer token')
 // t('vault.secretType.chatwoot_api_token', 'Chatwoot')
 // t('vault.secretType.header', 'Header')
@@ -58,8 +85,10 @@ const NAME_RE = /^[^\x00-\x1f\x7f]{1,128}$/;
 // t('vault.secretType.deepseek', 'DeepSeek')
 // t('vault.secretType.openrouter', 'OpenRouter')
 // t('vault.secretType.openai_compatible', 'OpenAI-compatible')
+// t('vault.secretType.typesafe', 'TypeSafe')
 // t('vault.secretType.elevenlabs', 'ElevenLabs')
 // t('vault.secretType.asaas', 'Asaas')
+// t('vault.secretType.resend', 'Resend')
 // t('vault.secretType.langfuse', 'Langfuse')
 // t('vault.secretType.google_oauth', 'Google OAuth2')
 // t('vault.secretType.mcp_oauth', 'MCP OAuth2')
@@ -72,6 +101,7 @@ const NAME_RE = /^[^\x00-\x1f\x7f]{1,128}$/;
 // t('vault.secretTypeHint.header', 'Sent on every request as the header whose name you define.')
 // t('vault.secretTypeHint.basic_auth', 'Sent as the Authorization: Basic header. The value must be user:password already base64-encoded.')
 // t('vault.secretTypeHint.query', 'Sent as the query parameter whose name you define on the request URL.')
+// t('vault.secretTypeHint.multi_field', 'Several secrets in one credential, each with a name you choose. A tool reads each one where it is needed.')
 // t('vault.secretTypeHint.mcp_env', 'Injected as an environment variable into a stdio MCP process. Name it after the variable the process reads (e.g. API_TOKEN).')
 const KIND_HINT_KEYS: Record<string, string> = {
   generic: "vault.secretTypeHint.generic",
@@ -80,6 +110,7 @@ const KIND_HINT_KEYS: Record<string, string> = {
   basic_auth: "vault.secretTypeHint.basic_auth",
   query: "vault.secretTypeHint.query",
   mcp_env: "vault.secretTypeHint.mcp_env",
+  multi_field: "vault.secretTypeHint.multi_field",
 };
 
 // Type-picker display order: named services first (sorted by translated label at render), then the
@@ -91,6 +122,7 @@ const GENERIC_TYPE_ORDER: readonly string[] = [
   "header",
   "query",
   "basic_auth",
+  "multi_field",
   "generic",
 ];
 
@@ -133,6 +165,8 @@ interface CredentialFormProps {
   initialBaseUrl?: string;
   // Pre-populated param name (from the saved entry, passed on update).
   initialParamName?: string;
+  // The field names of a saved `multi_field` entry (names only: values are write-only).
+  initialFieldNames?: string[] | null;
   // ref is the stable `vault:<id>` reference of the saved entry (so the picker can select it).
   onSaved: (ref: string, name: string, kind: string | null) => void;
   onCancel: () => void;
@@ -149,6 +183,7 @@ export function CredentialForm({
   initialKind,
   initialBaseUrl,
   initialParamName,
+  initialFieldNames,
   onSaved,
   onCancel,
 }: CredentialFormProps) {
@@ -168,6 +203,13 @@ export function CredentialForm({
   const [value, setValue] = useState("");
   // Multi-field values keyed by field key (for types like langfuse).
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
+  // `multi_field` rows: the operator names each field. A saved entry starts from its names with the
+  // values blank (blank everywhere keeps the stored secret, like the other kinds).
+  const [opRows, setOpRows] = useState<OperatorFieldRow[]>(() =>
+    initialFieldNames && initialFieldNames.length > 0
+      ? initialFieldNames.map((k) => operatorRow(k))
+      : [operatorRow()],
+  );
   const [baseUrl, setBaseUrl] = useState(initialBaseUrl ?? "");
   const [paramName, setParamName] = useState(initialParamName ?? "");
   // Whether the operator has engaged each conditional field. Gates the "required" errors so they
@@ -215,6 +257,63 @@ export function CredentialForm({
   // blob created empty and populated by the connect flow. The form needs only name + baseUrl.
   const isManagedBlob = secretTypeIsManagedBlob(kind);
   const provLink = providerLink(kind);
+  // `multi_field`: the operator names the fields. A rename or a new field changes what the stored
+  // value IS, so it needs every value typed again; blank values with the same names keep the secret.
+  const isOperator = secretTypeHasOperatorFields(kind);
+  const opNames = opRows.map((r) => r.key.trim());
+  const opNameError = (i: number): string | undefined => {
+    const n = opNames[i] ?? "";
+    if (!n) return undefined;
+    if (!SECRET_FIELD_NAME_RE.test(n)) {
+      return t(
+        "vault.operatorFieldNameInvalid",
+        "Letters, digits and _ only (up to 64).",
+      );
+    }
+    if (opNames.indexOf(n) !== i) {
+      return t(
+        "vault.operatorFieldNameDuplicate",
+        "Another field has this name.",
+      );
+    }
+    return undefined;
+  };
+  const opNamesValid =
+    opRows.length > 0 &&
+    opRows.length <= MAX_OPERATOR_FIELDS &&
+    opNames.every((n, i) => !!n && opNameError(i) === undefined);
+  const opValueError = (i: number): string | undefined => {
+    const v = opRows[i]?.value ?? "";
+    if (v === "" || v.length >= MIN_OPERATOR_FIELD_CHARS) return undefined;
+    return t(
+      "vault.operatorFieldValueTooShort",
+      "At least {{min}} characters, so tool responses can be cleaned of it.",
+      { min: MIN_OPERATOR_FIELD_CHARS },
+    );
+  };
+  const opAllFilled = opRows.every((r) => r.value !== "");
+  const opAnyFilled = opRows.some((r) => r.value !== "");
+  const opNamesChanged =
+    (initialFieldNames ?? []).join("\u0000") !== opNames.join("\u0000");
+
+  // What this form is DRAWING, which is not what it can send. Four of these five come and go with
+  // the secret kind and the input mode: the per-key inputs of a multi-field type are how the server
+  // refuses them (`assertNoSurroundingWhitespace` names the inner key, `api_key`), and they are
+  // replaced by a single `.env` textarea the moment the operator switches to pasting — at which
+  // point a refusal about `public_key` has nowhere to land and belongs in the toast. Mirrors the
+  // conditions the JSX below renders under, and it has to keep mirroring them.
+  const refusal = useFieldRefusal([
+    "name",
+    ...(supportsBaseUrl && !langfusePaste ? ["baseUrl"] : []),
+    ...(needsParamName ? ["paramName"] : []),
+    ...(isManagedBlob || langfusePaste
+      ? []
+      : isOperator
+        ? opNames.filter(Boolean).map(operatorFieldPath)
+        : hasFields
+          ? (fields ?? []).map((f) => f.key)
+          : ["value"]),
+  ]);
 
   // For multi-field types: all fields must be either all filled or all empty (no partial).
   const allFieldsFilled =
@@ -223,14 +322,20 @@ export function CredentialForm({
     hasFields && fields.some((f) => !!fieldValues[f.key]?.trim());
   // The "value" for save purposes: for multi-field types it's the filled object, for plain types
   // it's the string. Used to determine whether a new value was typed.
-  const hasNewValue = hasFields ? allFieldsFilled : !!value;
+  const hasNewValue = isOperator
+    ? opNamesValid && opAllFilled
+    : hasFields
+      ? allFieldsFilled
+      : !!value;
 
   // Create: name + value required. Update: value optional (blank keeps the current secret), so a
   // rename alone is a valid save. The type is locked once created.
   const paramNameMissing = needsParamName && !paramName.trim();
   const baseUrlMissing = requiresBaseUrl && !baseUrl.trim();
   const baseUrlInvalid = supportsBaseUrl && !isValidHttpUrl(baseUrl);
-  const partialFields = hasFields && anyFieldFilled && !allFieldsFilled;
+  const partialFields = isOperator
+    ? (opAnyFilled || (isUpdate && opNamesChanged)) && !opAllFilled
+    : hasFields && anyFieldFilled && !allFieldsFilled;
   const paramNameChanged =
     isUpdate && paramName.trim() !== (initialParamName ?? "");
   const baseUrlChanged = isUpdate && baseUrl.trim() !== (initialBaseUrl ?? "");
@@ -243,6 +348,9 @@ export function CredentialForm({
     !baseUrlMissing &&
     !baseUrlInvalid &&
     !partialFields &&
+    (!isOperator ||
+      (opNamesValid &&
+        opRows.every((_, i) => opValueError(i) === undefined))) &&
     (mustProvideValue
       ? hasNewValue
       : isUpdate
@@ -266,6 +374,8 @@ export function CredentialForm({
     !isPostCreateConnectMode &&
       (renaming ||
         hasNewValue ||
+        (isOperator &&
+          (opAnyFilled || (opNamesChanged && opNames.some(Boolean)))) ||
         kind !== (initialKind ?? "generic") ||
         baseUrl !== (initialBaseUrl ?? "") ||
         paramName !== (initialParamName ?? "")),
@@ -273,19 +383,33 @@ export function CredentialForm({
 
   useEffect(() => {
     if (typeOpen) {
-      // NOTE: rAF defers until after Radix positions the floating panel and its own focus logic runs.
+      // rAF defers until after Radix positions the floating panel and its own focus logic runs.
       const id = requestAnimationFrame(() => typeSearchRef.current?.focus());
       return () => cancelAnimationFrame(id);
     }
   }, [typeOpen]);
 
-  // Build the value to send for multi-field types.
+  // Build the value to send for multi-field types. Sent VERBATIM, like the single-value path: the
+  // server refuses a secret that begins or ends in whitespace rather than repairing it, and trimming
+  // here would hide that refusal from the console while the MCP surface still got it.
   function buildMultiFieldValue(): Record<string, string> {
     const result: Record<string, string> = {};
     for (const f of fields ?? []) {
-      result[f.key] = (fieldValues[f.key] ?? "").trim();
+      result[f.key] = fieldValues[f.key] ?? "";
     }
     return result;
+  }
+
+  function buildOperatorValue(): Record<string, string> {
+    return Object.fromEntries(opRows.map((r) => [r.key.trim(), r.value]));
+  }
+
+  // The operator fields under the paths the server refuses them by (`value.<field>`), so a field
+  // named `name` or `baseUrl` never collides with the credential's own inputs.
+  function operatorSnapshot(): Record<string, string> {
+    return Object.fromEntries(
+      opRows.map((r) => [operatorFieldPath(r.key.trim()), r.value]),
+    );
   }
 
   // Effective base URL for test calls: the persisted one (typed by the user in this form).
@@ -297,7 +421,10 @@ export function CredentialForm({
       const { data, error: err } = await api.api.v1.vault.test.post({
         kind,
         value,
-        baseURL: secretTypeNeedsBase(kind) ? effectiveBaseUrl : null,
+        // Every kind that takes a base URL probes it, the optional ones too: the requests of a
+        // typesafe key go to its base URL when it has one, so a test against the public host would
+        // judge a server the key is not used with. Kinds without one keep their fixed host.
+        baseURL: secretTypeSupportsBaseUrl(kind) ? effectiveBaseUrl : null,
         paramName: needsParamName ? paramName.trim() || null : null,
       });
       const r = data as
@@ -322,7 +449,9 @@ export function CredentialForm({
       const { data, error: err } = await api.api.v1
         .vault({ id: initialId })
         .test.post({
-          baseURL: secretTypeNeedsBase(kind) ? effectiveBaseUrl : null,
+          // The base URL on screen, unsaved edits included: the server falls back to the stored one
+          // only for a null, so an emptied optional field is sent as "" and probes the public host.
+          baseURL: secretTypeSupportsBaseUrl(kind) ? baseUrl.trim() : null,
         });
       const r = data as
         | { testable?: boolean; ok?: boolean; code?: string; status?: number }
@@ -424,18 +553,45 @@ export function CredentialForm({
     }
   }
 
-  function mapSaveError(
-    status: number | undefined,
-    apiMessage?: string,
-  ): string {
-    if (status === 409)
-      return t(
-        "vault.nameInUse",
-        "A secret with this name and type already exists.",
-      );
-    if (status === 400 && apiMessage) return apiMessage;
-    return t("vault.saveError", "Could not save the secret.");
-  }
+  // The inner inputs of a multi-field secret, by the names the server refuses them under.
+  const fieldSnapshot = () =>
+    isOperator
+      ? operatorSnapshot()
+      : Object.fromEntries(
+          (fields ?? []).map((f) => [f.key, fieldValues[f.key] ?? ""]),
+        );
+
+  // What the inputs hold right now, in the server's vocabulary. Each write below sends a subset of
+  // these, and `capture` compares only the key it was refused about.
+  const currentRef = useRef<Record<string, unknown>>({});
+  currentRef.current = {
+    name: name.trim(),
+    value,
+    baseUrl: baseUrl.trim() || null,
+    paramName: paramName.trim() || undefined,
+    ...(isOperator
+      ? operatorSnapshot()
+      : Object.fromEntries(
+          (fields ?? []).map((f) => [f.key, fieldValues[f.key] ?? ""]),
+        )),
+  };
+
+  // The refusal, at the input it names, in the server's own sentence: a 409 arrives localized for
+  // the request's Accept-Language and names the type too, so a console override would only be a
+  // shorter duplicate. The declared names include the per-field keys of a multi-field type (`api_key`,
+  // `public_key`): `assertNoSurroundingWhitespace` refuses by the inner key.
+  const held = (e: unknown, sent: Record<string, unknown>) =>
+    refusal.capture(
+      e,
+      t("vault.saveError", "Could not save the secret."),
+      // The per-field values ride along, and they are not on the wire: a multi-field secret is sent
+      // as ONE `value` blob, so a snapshot built from the body alone carries no `api_key` for
+      // `placeRefusal` to compare against. Without them the staleness check has nothing to check,
+      // and a value the operator replaced while the request was out gets marked as the one the
+      // server refused.
+      { ...sent, ...fieldSnapshot() },
+      currentRef.current,
+    );
 
   async function save(skipTest = false) {
     if (!canSave) return;
@@ -469,60 +625,56 @@ export function CredentialForm({
       if (isUpdate) {
         if (!initialId) throw new Error("missing id");
         // Build the effective value to send (only when new content is typed).
-        const newValue = hasFields
-          ? allFieldsFilled
-            ? buildMultiFieldValue()
+        const newValue = isOperator
+          ? opAllFilled
+            ? buildOperatorValue()
             : undefined
-          : value || undefined;
+          : hasFields
+            ? allFieldsFilled
+              ? buildMultiFieldValue()
+              : undefined
+            : value || undefined;
+        const sent = {
+          name: renaming ? name.trim() : undefined,
+          value: newValue,
+          // PUT schema: baseUrl is Optional(Nullable(String)); paramName is Optional(String).
+          baseUrl: supportsBaseUrl ? baseUrl.trim() || null : undefined,
+          paramName: needsParamName ? paramName.trim() || undefined : undefined,
+        };
         const { data, error: err } = await api.api.v1
           .vault({ id: initialId })
-          .put({
-            name: renaming ? name.trim() : undefined,
-            value: newValue,
-            // PUT schema: baseUrl is Optional(Nullable(String)); paramName is Optional(String).
-            baseUrl: supportsBaseUrl ? baseUrl.trim() || null : undefined,
-            paramName: needsParamName
-              ? paramName.trim() || undefined
-              : undefined,
-          });
+          .put(sent);
         if (err || !data) {
-          const apiErr = err as {
-            status?: number;
-            value?: { error?: string };
-          } | null;
-          showToast(
-            mapSaveError(apiErr?.status, apiErr?.value?.error),
-            "error",
-          );
+          const toast = held(err, sent);
+          if (toast) showToast(toast, "error");
           return;
         }
+        refusal.clear();
         showToast(t("vault.saved", "Secret saved."), "success");
         onSaved(data.ref, name.trim(), kind === "generic" ? null : kind);
       } else {
-        const newValue = hasFields
-          ? buildMultiFieldValue()
-          : isManagedBlob
-            ? {}
-            : value;
-        const { data, error: err } = await api.api.v1.vault.post({
+        const newValue = isOperator
+          ? buildOperatorValue()
+          : hasFields
+            ? buildMultiFieldValue()
+            : isManagedBlob
+              ? {}
+              : value;
+        const sent = {
           name: name.trim(),
           value: newValue,
           kind: kind === "generic" ? null : kind,
           // POST schema: baseUrl/paramName are Optional(String) — no null allowed; omit when empty.
           baseUrl: supportsBaseUrl ? baseUrl.trim() || undefined : undefined,
           paramName: needsParamName ? paramName.trim() || undefined : undefined,
-        });
+        };
+        const { data, error: err } = await api.api.v1.vault.post(sent);
         if (err || !data) {
-          const apiErr = err as {
-            status?: number;
-            value?: { error?: string };
-          } | null;
-          showToast(
-            mapSaveError(apiErr?.status, apiErr?.value?.error),
-            "error",
-          );
+          const toast = held(err, sent);
+          if (toast) showToast(toast, "error");
           return;
         }
+        refusal.clear();
         showToast(t("vault.saved", "Secret saved."), "success");
         // google_oauth / mcp_oauth: stay open to show the connect section after create. Store the
         // payload so "Done" can call onSaved once the operator has (optionally) connected.
@@ -568,24 +720,20 @@ export function CredentialForm({
     setSaving(true);
     try {
       if (!existingId) {
-        const { data, error: err } = await api.api.v1.vault.post({
+        const sent = {
           name: name.trim(),
           value: buildMultiFieldValue(),
           kind,
           baseUrl: supportsBaseUrl ? baseUrl.trim() || undefined : undefined,
           paramName: needsParamName ? paramName.trim() || undefined : undefined,
-        });
+        };
+        const { data, error: err } = await api.api.v1.vault.post(sent);
         if (err || !data) {
-          const apiErr = err as {
-            status?: number;
-            value?: { error?: string };
-          } | null;
-          showToast(
-            mapSaveError(apiErr?.status, apiErr?.value?.error),
-            "error",
-          );
+          const toast = held(err, sent);
+          if (toast) showToast(toast, "error");
           return null;
         }
+        refusal.clear();
         savedOAuthPayloadRef.current = {
           ref: data.ref,
           name: name.trim(),
@@ -595,22 +743,21 @@ export function CredentialForm({
         setFieldValues({});
         return data.id;
       }
+      const sent = {
+        name: renaming ? name.trim() : undefined,
+        value: buildMultiFieldValue(),
+        baseUrl: supportsBaseUrl ? baseUrl.trim() || null : undefined,
+        paramName: needsParamName ? paramName.trim() || undefined : undefined,
+      };
       const { data, error: err } = await api.api.v1
         .vault({ id: existingId })
-        .put({
-          name: renaming ? name.trim() : undefined,
-          value: buildMultiFieldValue(),
-          baseUrl: supportsBaseUrl ? baseUrl.trim() || null : undefined,
-          paramName: needsParamName ? paramName.trim() || undefined : undefined,
-        });
+        .put(sent);
       if (err || !data) {
-        const apiErr = err as {
-          status?: number;
-          value?: { error?: string };
-        } | null;
-        showToast(mapSaveError(apiErr?.status, apiErr?.value?.error), "error");
+        const toast = held(err, sent);
+        if (toast) showToast(toast, "error");
         return null;
       }
+      refusal.clear();
       setFieldValues({});
       return existingId;
     } catch {
@@ -636,13 +783,15 @@ export function CredentialForm({
   const genericTypes = GENERIC_TYPE_ORDER.filter(matchesTypeSearch);
   const noTypeResults = serviceTypes.length === 0 && genericTypes.length === 0;
 
-  // The Save button label changes to "Save anyway" after a failed test.
-  const saveLabel =
-    testResult?.kind === "fail"
-      ? t("vault.saveAnyway", "Save anyway")
-      : t("common.save", "Save");
-  const onSaveClick =
-    testResult?.kind === "fail" ? () => save(true) : () => save();
+  // The Save button reads "Save anyway" after a failed test, but only for a failure the operator
+  // can decide to ignore. `surrounding_whitespace` is the write's own verdict, refused by
+  // createVaultEntry/updateVaultEntry every time, so offering it advertises an action that cannot succeed.
+  const testFailedRecoverably =
+    testResult?.kind === "fail" && testResult.code !== "surrounding_whitespace";
+  const saveLabel = testFailedRecoverably
+    ? t("vault.saveAnyway", "Save anyway")
+    : t("common.save", "Save");
+  const onSaveClick = testFailedRecoverably ? () => save(true) : () => save();
 
   // Param-name placeholder depends on the kind.
   const paramNamePlaceholder =
@@ -659,7 +808,7 @@ export function CredentialForm({
         error={
           name && !NAME_RE.test(name.trim())
             ? t("vault.invalidName", "Must be between 1 and 128 characters.")
-            : null
+            : refusal.at("name", name.trim())
         }
       >
         <Input
@@ -692,16 +841,26 @@ export function CredentialForm({
             if (next) setTypeSearch("");
           }}
         >
-          <DropdownMenuPrimitive.Trigger asChild disabled={isUpdate}>
+          {/* Locked once created, and locked again for as long as a create is in flight: the write is
+              about a (name, kind) PAIR and the held refusal expires by the name alone, so a type
+              changed mid-save would put a 409 answered for the old pair under a new one that is
+              free. `testing` as well as `saving`, because `save()` probes the typed value first and
+              only marks itself saving afterwards — the same pair the Save button beside it uses.
+              The clear on select below covers the ordinary switch, between attempts; this covers the
+              one that races the answer. */}
+          <DropdownMenuPrimitive.Trigger
+            asChild
+            disabled={isUpdate || testing || saving}
+          >
             <button
               type="button"
-              disabled={isUpdate}
+              disabled={isUpdate || testing || saving}
               aria-label={t("vault.type", "Type")}
-              className="flex w-full items-center gap-2 rounded-lg border border-border bg-bg-tertiary py-2 pr-3 pl-3 text-sm text-text-primary focus:border-border-focus focus:outline-none disabled:opacity-60"
+              className="border-border-hover bg-bg-tertiary text-text-primary focus:border-border-focus focus:ring-accent-soft flex min-h-8 w-full items-center gap-2 rounded-md border py-1 pr-2.5 pl-2.5 text-sm transition-colors focus:ring-2 focus:outline-none disabled:opacity-60"
             >
               <ServiceLogo
                 service={secretTypeService(kind)}
-                className="h-4 w-4 shrink-0 text-text-secondary"
+                className="text-text-secondary h-4 w-4 shrink-0"
               />
               <span className="flex-1 truncate text-left">
                 {/* biome-ignore lint/plugin/no-dynamic-i18n-key: secret-type keys registered via magic comments above */}
@@ -709,7 +868,7 @@ export function CredentialForm({
               </span>
               <ChevronDown
                 aria-hidden="true"
-                className="h-4 w-4 shrink-0 text-text-muted"
+                className="text-text-muted h-4 w-4 shrink-0"
               />
             </button>
           </DropdownMenuPrimitive.Trigger>
@@ -722,11 +881,11 @@ export function CredentialForm({
                 zIndex: "calc(var(--z-modal) + 5)",
                 minWidth: "var(--radix-dropdown-menu-trigger-width)",
               }}
-              className="data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 max-h-72 overflow-y-auto rounded-lg border border-border bg-bg-secondary p-1 shadow-lg data-[state=closed]:animate-out data-[state=open]:animate-in"
+              className="data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 border-border bg-bg-secondary data-[state=closed]:animate-out data-[state=open]:animate-in max-h-72 overflow-y-auto rounded-lg border p-1 shadow-lg"
             >
-              <div className="mb-1 flex items-center gap-1.5 border-border border-b px-2 py-1.5">
+              <div className="border-border mb-1 flex items-center gap-1.5 border-b px-2 py-1.5">
                 <Search
-                  className="pointer-events-none h-4 w-4 shrink-0 text-text-muted"
+                  className="text-text-muted pointer-events-none h-4 w-4 shrink-0"
                   aria-hidden="true"
                 />
                 <input
@@ -750,7 +909,7 @@ export function CredentialForm({
                     "Search types…",
                   )}
                   aria-label={t("vault.searchTypePlaceholder", "Search types…")}
-                  className="flex-1 bg-transparent text-sm text-text-primary outline-none placeholder:text-text-muted"
+                  className="text-text-primary placeholder:text-text-muted flex-1 bg-transparent text-sm outline-none"
                 />
               </div>
 
@@ -762,14 +921,14 @@ export function CredentialForm({
               ).map(([groupKey, ids]) =>
                 ids.length === 0 ? null : (
                   <div key={groupKey}>
-                    <div className="px-2 pt-1.5 pb-0.5 font-medium text-[11px] text-text-muted uppercase tracking-wide">
+                    <div className="text-text-muted px-2 pt-1.5 pb-0.5 text-[11px] font-medium tracking-wide uppercase">
                       {/* biome-ignore lint/plugin/no-dynamic-i18n-key: both group keys declared below */}
                       {t(groupKey)}
                     </div>
                     {ids.map((id) => (
                       <DropdownMenuPrimitive.Item
                         key={id}
-                        className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-text-secondary outline-none transition-colors data-[highlighted]:bg-bg-hover data-[highlighted]:text-text-primary"
+                        className="text-text-secondary data-[highlighted]:bg-bg-hover data-[highlighted]:text-text-primary flex items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors outline-none"
                         onSelect={() => {
                           // Re-sync the name to the new provider's label only if the operator
                           // hasn't typed their own (blank or still equal to the old type's label).
@@ -785,11 +944,16 @@ export function CredentialForm({
                           setLangfusePaste(id === "langfuse");
                           setEnvText("");
                           setEnvError(false);
+                          // Uniqueness in the vault is the (name, kind) PAIR, and the mark expires
+                          // by the name alone. Keeping a custom name while switching type gives a
+                          // pair the server has said nothing about, under a sentence saying it is
+                          // taken.
+                          refusal.clear();
                         }}
                       >
                         <ServiceLogo
                           service={secretTypeService(id)}
-                          className="h-4 w-4 shrink-0 text-text-secondary"
+                          className="text-text-secondary h-4 w-4 shrink-0"
                         />
                         <span className="flex-1 truncate">
                           {/* biome-ignore lint/plugin/no-dynamic-i18n-key: secret-type keys registered via magic comments above */}
@@ -808,7 +972,7 @@ export function CredentialForm({
               )}
 
               {typeSearch && noTypeResults && (
-                <div className="px-2 py-1.5 text-sm text-text-muted">
+                <div className="text-text-muted px-2 py-1.5 text-sm">
                   {t("vault.noTypeResults", "No types match your search.")}
                 </div>
               )}
@@ -843,7 +1007,7 @@ export function CredentialForm({
           error={
             paramNameMissing && paramNameTouched
               ? t("vault.paramNameRequired", "Parameter name is required.")
-              : null
+              : refusal.at("paramName", paramName.trim() || undefined)
           }
         >
           <Input
@@ -867,7 +1031,7 @@ export function CredentialForm({
           </span>
           <button
             type="button"
-            className="shrink-0 font-normal text-accent text-xs hover:underline"
+            className="text-accent shrink-0 text-xs font-normal hover:underline"
             onClick={() => {
               setLangfusePaste((v) => !v);
               setEnvError(false);
@@ -904,7 +1068,7 @@ export function CredentialForm({
               ? t("vault.baseUrlRequired", "Base URL is required.")
               : baseUrlInvalid && baseUrl.trim()
                 ? t("common.invalidUrl", "Must be a valid http(s) URL.")
-                : null
+                : refusal.at("baseUrl", baseUrl.trim() || null)
           }
         >
           <Input
@@ -919,7 +1083,9 @@ export function CredentialForm({
                 ? "https://cloud.langfuse.com"
                 : kind === "mcp_oauth"
                   ? "https://servidor.exemplo.com/mcp"
-                  : "https://api.exemplo.com"
+                  : kind === "typesafe"
+                    ? "https://api.typesafe.ai/v1"
+                    : "https://api.exemplo.com"
             }
           />
         </FormField>
@@ -953,7 +1119,7 @@ export function CredentialForm({
               }
             />
             {!envError && envText.trim() && (
-              <p className="mt-1 text-text-muted text-xs">
+              <p className="text-text-muted mt-1 text-xs">
                 {t(
                   "vault.langfuseEnvOk",
                   "Keys detected. Switch to manual fields to review, or test and save.",
@@ -961,6 +1127,109 @@ export function CredentialForm({
               </p>
             )}
           </FormField>
+        ) : isOperator ? (
+          // `multi_field`: the operator names each field; a tool reads it as {{secret.<field>}}.
+          <div className="flex flex-col gap-3" data-testid="operator-fields">
+            <p className="text-text-muted text-xs">
+              {t(
+                "vault.operatorFieldsHint",
+                "Name each secret. A tool reads it as {{token}}, in a header, the URL, the query or the body.",
+                { token: secretFieldToken("<field>") },
+              )}
+            </p>
+            {opRows.map((row, i) => (
+              <div key={row.id} className="flex items-start gap-2">
+                <FormField
+                  className="flex-1"
+                  label={t("vault.operatorFieldName", "Field name")}
+                  error={opNameError(i)}
+                >
+                  <Input
+                    value={row.key}
+                    placeholder="api_token"
+                    aria-label={t("vault.operatorFieldName", "Field name")}
+                    onChange={(e) => {
+                      const key = e.target.value;
+                      setOpRows((rows) =>
+                        rows.map((r) => (r.id === row.id ? { ...r, key } : r)),
+                      );
+                    }}
+                  />
+                </FormField>
+                <FormField
+                  className="flex-1"
+                  label={t("vault.operatorFieldValue", "Value")}
+                  error={
+                    opValueError(i) ??
+                    refusal.at(operatorFieldPath(opNames[i] ?? ""), row.value)
+                  }
+                >
+                  <Input
+                    type="password"
+                    showPasswordToggle
+                    secret
+                    aria-label={t("vault.operatorFieldValue", "Value")}
+                    placeholder={
+                      isUpdate && !opNamesChanged ? "••••••••" : undefined
+                    }
+                    value={row.value}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      setOpRows((rows) =>
+                        rows.map((r) =>
+                          r.id === row.id ? { ...r, value } : r,
+                        ),
+                      );
+                    }}
+                  />
+                </FormField>
+                <Button
+                  variant="ghost"
+                  className="mt-6"
+                  disabled={opRows.length <= 1}
+                  aria-label={t("vault.operatorFieldRemove", "Remove field")}
+                  onClick={() =>
+                    setOpRows((rows) => rows.filter((r) => r.id !== row.id))
+                  }
+                >
+                  ×
+                </Button>
+              </div>
+            ))}
+            {opRows.length < MAX_OPERATOR_FIELDS && (
+              <Button
+                variant="secondary"
+                className="self-start"
+                onClick={() => setOpRows((rows) => [...rows, operatorRow()])}
+              >
+                {t("vault.operatorFieldAdd", "Add field")}
+              </Button>
+            )}
+            <p className="text-text-muted text-xs">
+              {isUpdate
+                ? opNamesChanged
+                  ? t(
+                      "vault.operatorFieldsRetype",
+                      "The field names changed, so type every value again.",
+                    )
+                  : t(
+                      "vault.valueHintUpdate",
+                      "Leave blank to keep the current value.",
+                    )
+                : t(
+                    "vault.valueHint",
+                    "Stored encrypted and never shown again.",
+                  )}
+            </p>
+            {partialFields && (
+              <p className="text-error text-xs">
+                {t(
+                  "vault.allFieldsRequired",
+                  "Fill in all fields to update the credential.",
+                )}
+              </p>
+            )}
+          </div>
         ) : hasFields ? (
           // Multi-field types (e.g. langfuse): one input per field instead of the single value textarea.
           <div className="flex flex-col gap-4">
@@ -982,11 +1251,13 @@ export function CredentialForm({
                         "Stored encrypted and never shown again.",
                       )
                 }
+                error={refusal.at(f.key, fieldValues[f.key] ?? "")}
               >
                 {f.masked ? (
                   <Input
                     type="password"
                     showPasswordToggle
+                    secret
                     placeholder={isUpdate ? "••••••••" : undefined}
                     value={fieldValues[f.key] ?? ""}
                     onChange={(e) => {
@@ -1036,10 +1307,12 @@ export function CredentialForm({
                     "Stored encrypted and never shown again.",
                   )
             }
+            error={refusal.at("value", value)}
           >
             <Input
               type="password"
               showPasswordToggle
+              secret
               placeholder={isUpdate ? "••••••••" : undefined}
               value={value}
               onChange={(e) => {
@@ -1064,7 +1337,7 @@ export function CredentialForm({
               href={provLink.href}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-accent hover:underline"
+              className="text-accent inline-flex items-center gap-1 hover:underline"
             >
               {t(
                 "vault.affiliateCreate",
@@ -1080,7 +1353,7 @@ export function CredentialForm({
               href={provLink.href}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-accent hover:underline"
+              className="text-accent inline-flex items-center gap-1 hover:underline"
             >
               {t("vault.getKeyLink", "Get yours at {{service}}", {
                 service: typeLabel(kind),

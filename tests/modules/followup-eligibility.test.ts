@@ -1,0 +1,168 @@
+import { describe, expect, test } from "bun:test";
+import {
+  type FollowUpLiveness,
+  isFollowUpLive,
+  ourSideHasSpoken,
+} from "@/modules/followups/eligibility";
+
+// Decision table: one row per reason the handler drops a claimed follow-up job. The console indicator
+// reads the same predicate, so a row that flips here flips in both places at once, which is the
+// whole point of the predicate existing.
+
+const LIVE: FollowUpLiveness = {
+  agentEnabled: true,
+  followUpEnabled: true,
+  managedByRedirect: false,
+  agentMode: "production",
+  testActivatedAt: null,
+  status: "pending",
+  assigneeType: null,
+  mirrorHolder: "ours",
+  ourSideHasSpoken: true,
+};
+
+const cases: Array<{
+  name: string;
+  patch: Partial<FollowUpLiveness>;
+  live: boolean;
+}> = [
+  { name: "nothing in the way", patch: {}, live: true },
+  {
+    name: "the agent is disabled",
+    patch: { agentEnabled: false },
+    live: false,
+  },
+  {
+    name: "follow-up is switched off",
+    patch: { followUpEnabled: false },
+    live: false,
+  },
+  {
+    name: "a channelRedirect owns re-engagement",
+    patch: { managedByRedirect: true },
+    live: false,
+  },
+  {
+    name: "a test agent whose conversation was never activated",
+    patch: { agentMode: "test" },
+    live: false,
+  },
+  {
+    name: "a test agent whose conversation WAS activated",
+    patch: { agentMode: "test", testActivatedAt: new Date() },
+    live: true,
+  },
+  {
+    // NOTE: Nothing else here excludes a third mode: without this arm a monitoring agent with follow-up
+    // switched on chases the customer it is forbidden to answer.
+    name: "a monitoring agent, whatever the conversation says",
+    patch: { agentMode: "monitoring", testActivatedAt: new Date() },
+    live: false,
+  },
+  {
+    name: "a human took the conversation",
+    patch: { assigneeType: "User" },
+    live: false,
+  },
+  {
+    name: "the conversation was resolved",
+    patch: { status: "resolved" },
+    live: false,
+  },
+  {
+    name: "the conversation was reopened but is not pending",
+    patch: { status: "open" },
+    live: false,
+  },
+  {
+    // Attribution alone cannot tell OUR bot from another one, which is why the holder is an input:
+    // a reader that only knows "an AgentBot has it" has not answered the question.
+    name: "a bot holds it and the reader says it is ours",
+    patch: { assigneeType: "AgentBot" },
+    live: true,
+  },
+  // NOTE: ── The ownership axis. The same conversation is live or dead depending on what the READER can say
+  //    about the holder, which the predicate carries explicitly instead of each reader building its own
+  //    gate.
+  {
+    name: "the mirror names another party's bot, or one it cannot identify",
+    patch: { assigneeType: "AgentBot", mirrorHolder: "not-ours" },
+    live: false,
+  },
+  {
+    // The handler's value: it re-asks Chatwoot before sending, so refusing on a stale assignee here
+    // would drop a follow-up the probe was about to allow.
+    name: "the reader does not decide ownership from the mirror",
+    patch: { assigneeType: "AgentBot", mirrorHolder: "not-asked" },
+    live: true,
+  },
+  {
+    // "not-ours" never RESCUES a row the other terms already refuse, and never overrides them:
+    // every other reason to be dead stays dead whatever the holder is.
+    name: "somebody else holds it AND the agent is disabled",
+    patch: { agentEnabled: false, mirrorHolder: "not-ours" },
+    live: false,
+  },
+  {
+    // The human case answered on the ownership axis instead of the assignee one: still dead, and by
+    // two independent terms, so neither reader depends on the other being right.
+    name: "a human holds it, reported on the holder axis too",
+    patch: { assigneeType: "User", mirrorHolder: "not-ours" },
+    live: false,
+  },
+  // NOTE: ── The engagement axis. Every other arm above asks whether the sequence may CONTINUE; this one
+  //    asks whether it ever started. A conversation the agent deliberately stayed out of with
+  //    `skip_reply` passes all of them (pending, bot-owned, agent on, customer silent).
+  {
+    name: "nobody on our side has ever spoken in this conversation",
+    patch: { ourSideHasSpoken: false },
+    live: false,
+  },
+  {
+    // Every other term is a reason to be dead, and this one does not rescue any of them.
+    name: "somebody spoke here AND a human took the conversation",
+    patch: { ourSideHasSpoken: true, assigneeType: "User" },
+    live: false,
+  },
+];
+
+describe("isFollowUpLive", () => {
+  for (const c of cases) {
+    test(`${c.live ? "live" : "dead"}: ${c.name}`, () => {
+      expect(isFollowUpLive({ ...LIVE, ...c.patch })).toBe(c.live);
+    });
+  }
+});
+
+// The predicate itself, one term at a time.
+describe("ourSideHasSpoken", () => {
+  const none = {
+    lastRepliedMessageId: null,
+    chatwootFirstReplyAt: null,
+    lastProactiveAt: null,
+  };
+  test("nobody spoke", () => {
+    expect(ourSideHasSpoken(none)).toBe(false);
+  });
+  test("the agent replied", () => {
+    expect(ourSideHasSpoken({ ...none, lastRepliedMessageId: 7 })).toBe(true);
+  });
+  test("a person replied", () => {
+    expect(
+      ourSideHasSpoken({ ...none, chatwootFirstReplyAt: new Date() }),
+    ).toBe(true);
+  });
+  test("a reader that did not select the proactive column reads as not spoken", () => {
+    expect(
+      ourSideHasSpoken({
+        ...none,
+        lastProactiveAt: undefined as unknown as null,
+      }),
+    ).toBe(false);
+  });
+  test("only a proactive message reached the customer", () => {
+    expect(ourSideHasSpoken({ ...none, lastProactiveAt: new Date() })).toBe(
+      true,
+    );
+  });
+});

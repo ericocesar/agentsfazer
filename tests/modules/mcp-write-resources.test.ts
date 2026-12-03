@@ -13,6 +13,7 @@ import {
   experimentUpdate,
   tenantSettingsUpdate,
 } from "@/modules/mcp/write-settings";
+import { dbProbeFailed } from "@/tests/db-gate";
 
 // Fase 5 write tools (knowledge bases/docs/approvals + experiments/business-hours/tenant-settings/
 // api-keys): gate is DB-free; dry-run/apply/audit, secret-by-reference and tenant fencing need a
@@ -71,8 +72,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -83,6 +84,8 @@ describe.skipIf(!dbUp)("MCP resource-write tools (DB)", () => {
   let tenantB = 0n;
   let kbA = 0n;
   let apiKeyA = 0n;
+  // An experiment names the agent it applies to, so the two below need one to exist.
+  let agentA = 0n;
 
   beforeAll(async () => {
     const a = await suDb.tenant.create({
@@ -98,12 +101,17 @@ describe.skipIf(!dbUp)("MCP resource-write tools (DB)", () => {
       select: { id: true },
     });
     kbA = kb.id;
+    const ag = await suDb.agent.create({
+      data: { tenantId: tenantA, name: "RWA target", systemPrompt: "" },
+      select: { id: true },
+    });
+    agentA = ag.id;
     const key = await suDb.apiKey.create({
       data: {
         tenantId: tenantA,
         displayName: "k1",
         keyHash: `hash-${process.pid}`,
-        keyPrefix: "secv4_aaa",
+        keyPrefix: "fazerai_aaa",
         role: "TENANT_ADMIN",
       },
       select: { id: true },
@@ -158,7 +166,7 @@ describe.skipIf(!dbUp)("MCP resource-write tools (DB)", () => {
       }),
     ).toBe(1);
     const audits = await suDb.auditLog.count({
-      where: { tenantId: tenantA, action: "mcp.knowledge_create" },
+      where: { tenantId: tenantA, action: "knowledge.create" },
     });
     expect(audits).toBe(1);
   });
@@ -195,12 +203,92 @@ describe.skipIf(!dbUp)("MCP resource-write tools (DB)", () => {
     ).toBe(1);
   });
 
+  test("business_hours_create carries date exceptions, and rejects an impossible date", async () => {
+    const p = principal({ tenantId: tenantA });
+    const ok = await businessHoursCreate(
+      p,
+      {
+        name: "Com feriado",
+        timezone: "America/Sao_Paulo",
+        windows: [{ day: 1, start: "09:00", end: "18:00" }],
+        exceptions: [
+          { date: "2026-09-07", label: "Independência", ranges: [] },
+          {
+            date: "2026-12-24",
+            ranges: [{ start: "08:00", end: "12:00" }],
+          },
+        ],
+        dry_run: false,
+      },
+      { base: appDb },
+    );
+    expect(ok.ok).toBe(true);
+    const row = await suDb.businessHours.findFirstOrThrow({
+      where: { tenantId: tenantA, name: "Com feriado" },
+      select: { exceptions: true },
+    });
+    expect(row.exceptions).toHaveLength(2);
+
+    // A dated span that runs backwards covers nothing, so it would sit in the editor looking like a
+    // closure that is simply never in force.
+    const backwards = await businessHoursCreate(
+      p,
+      {
+        name: "Span invertido",
+        windows: [],
+        exceptions: [{ date: "2026-12-25", dateEnd: "2026-12-20", ranges: [] }],
+        dry_run: false,
+      },
+      { base: appDb },
+    );
+    expect(backwards.ok).toBe(false);
+    // The same span IS valid when it recurs: that is how a year-end shutdown wraps.
+    const wrapping = await businessHoursCreate(
+      p,
+      {
+        name: "Recesso anual",
+        windows: [],
+        exceptions: [
+          {
+            date: "2026-12-23",
+            dateEnd: "2027-01-02",
+            recurring: true,
+            ranges: [],
+          },
+        ],
+        dry_run: false,
+      },
+      { base: appDb },
+    );
+    expect(wrapping.ok).toBe(true);
+
+    // Feb 30 passes the "YYYY-MM-DD" shape and would roll over into March, silently moving the
+    // closure to a day the operator never chose.
+    const bad = await businessHoursCreate(
+      p,
+      {
+        name: "Data impossível",
+        windows: [],
+        exceptions: [{ date: "2026-02-30", ranges: [] }],
+        dry_run: false,
+      },
+      { base: appDb },
+    );
+    expect(bad.ok).toBe(false);
+    expect(
+      await suDb.businessHours.count({
+        where: { tenantId: tenantA, name: "Data impossível" },
+      }),
+    ).toBe(0);
+  });
+
   test("experiment_create apply persists", async () => {
     const p = principal({ tenantId: tenantA });
     const r = await experimentCreate(
       p,
       {
         name: "Tone test",
+        agent_id: String(agentA),
         variants: [
           { key: "a", weight: 1, system_prompt: "be formal" },
           { key: "b", weight: 1, system_prompt: "be casual" },
@@ -215,6 +303,34 @@ describe.skipIf(!dbUp)("MCP resource-write tools (DB)", () => {
         where: { tenantId: tenantA, name: "Tone test" },
       }),
     ).toBe(1);
+  });
+
+  test("an orphan half in the NAME does not cost the audit row", async () => {
+    // The audit projection here carries `args.name` as the caller sent it, not the value read back
+    // from the row — so nothing has round-tripped through a text column to sanitise it on the way.
+    // `audit_logs.after` is jsonb, the experiment has already been created by then, and a refusal
+    // would apply the change, report a failure and drop the record of who made it.
+    const p = principal({ tenantId: tenantA });
+    const name = (JSON.parse('{"n":"Teste \\ud800 A/B"}') as { n: string }).n;
+    const r = await experimentCreate(
+      p,
+      {
+        name,
+        agent_id: String(agentA),
+        variants: [
+          { key: "a", weight: 1, system_prompt: "be formal" },
+          { key: "b", weight: 1, system_prompt: "be casual" },
+        ],
+        dry_run: false,
+      },
+      { base: appDb },
+    );
+    expect(r.ok).toBe(true);
+    expect(
+      await suDb.auditLog.count({
+        where: { tenantId: tenantA, action: "experiment.create" },
+      }),
+    ).toBe(2);
   });
 
   test("tenant_settings_update embedding with unknown credential → needsCredential", async () => {

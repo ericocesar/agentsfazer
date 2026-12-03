@@ -8,15 +8,23 @@ import {
 } from "@/modules/chatwoot/management";
 import {
   firstAudioAttachment,
+  firstLocationAttachment,
+  humanReplyRoute,
+  isDeviceAttendantMessage,
   isHumanAgentMessage,
   isIncomingMessage,
+  isNewHumanAgentMessage,
+  isNewHumanReplyToCustomer,
   isNewIncomingMessage,
   normalizeChatwootEvent,
   shouldBotHandle,
 } from "@/modules/chatwoot/normalize";
 import { verifyChatwootSignature } from "@/modules/chatwoot/signing";
 import type { NormalizedChatwootEvent } from "@/modules/chatwoot/types";
-import { runEagerMedia } from "@/modules/chatwoot/webhook";
+import {
+  hasPendingInboundMediaUpdate,
+  runEagerMedia,
+} from "@/modules/chatwoot/webhook";
 
 const sign = (secret: string, ts: number, body: string) =>
   `sha256=${createHmac("sha256", secret).update(`${ts}.${body}`).digest("hex")}`;
@@ -175,52 +183,116 @@ describe("normalizeChatwootEvent", () => {
       id: 33,
       name: "João",
     });
-    expect(human && isHumanAgentMessage(human)).toBe(true);
   });
 
   test("returns null for a non-object or eventless payload", () => {
     expect(normalizeChatwootEvent(null)).toBeNull();
     expect(normalizeChatwootEvent({ foo: 1 })).toBeNull();
   });
+
+  // NOTE: The fork ships coordinates_lat/coordinates_long/fallback_title on location attachments
+  // (Attachment#location_metadata), and the mapper keeps all three.
+  test("location attachment: coordinates + fallback title survive normalization", () => {
+    const e = normalizeChatwootEvent({
+      event: "message_created",
+      id: 1002,
+      content: "",
+      message_type: "incoming",
+      private: false,
+      attachments: [
+        {
+          id: 31,
+          file_type: "location",
+          coordinates_lat: -23.5505,
+          coordinates_long: -46.6333,
+          fallback_title: "Padaria do Zé, Rua X, 123",
+          data_url: "https://maps.google.com/maps?q=-23.5505,-46.6333",
+        },
+      ],
+      conversation: { id: 42, inbox_id: 7, status: "pending" },
+    });
+    expect(e?.message?.attachments?.[0]).toMatchObject({
+      fileType: "location",
+      latitude: -23.5505,
+      longitude: -46.6333,
+      fallbackTitle: "Padaria do Zé, Rua X, 123",
+    });
+  });
 });
 
-describe("isHumanAgentMessage (continuous-ingestion role gate)", () => {
-  const msg = (over: Record<string, unknown>) =>
-    normalizeChatwootEvent({
-      event: "message_created",
-      id: 1,
-      content: "x",
-      message_type: "outgoing",
-      private: false,
-      sender: { id: 1, name: "A", type: "user" },
-      conversation: { id: 42, inbox_id: 7, status: "open" },
-      ...over,
-    });
+describe("firstLocationAttachment (issue #45)", () => {
+  const loc = (over: Record<string, unknown> = {}) => ({
+    id: 1,
+    fileType: "location",
+    dataUrl: null,
+    latitude: null as number | null,
+    longitude: null as number | null,
+    fallbackTitle: null as string | null,
+    ...over,
+  });
 
-  test("true only for a brand-new outgoing message authored by a human (User) agent", () => {
-    expect(isHumanAgentMessage(msg({}) as never)).toBe(true);
-    // Our bot / another bot (agent_bot) → not human.
+  test("the null island (0,0) without a title is unusable — column defaults, not a real pin", () => {
     expect(
-      isHumanAgentMessage(
-        msg({ sender: { id: 9, name: "Bot", type: "agent_bot" } }) as never,
-      ),
-    ).toBe(false);
-    // Incoming (the customer) → not a human AGENT message.
+      firstLocationAttachment([loc({ latitude: 0, longitude: 0 })]),
+    ).toBeNull();
+  });
+
+  test("(0, non-zero) is a real coordinate", () => {
     expect(
-      isHumanAgentMessage(msg({ message_type: "incoming" }) as never),
-    ).toBe(false);
-    // A private note (operator-only) → never part of the customer dialogue.
-    expect(isHumanAgentMessage(msg({ private: true }) as never)).toBe(false);
-    // An edit (message_updated) → must not re-ingest.
+      firstLocationAttachment([loc({ latitude: 0, longitude: 9.4 })]),
+    ).toEqual({ latitude: 0, longitude: 9.4, title: null });
+  });
+
+  test("an empty-string title normalizes to null; coordinates stay usable", () => {
     expect(
-      isHumanAgentMessage(msg({ event: "message_updated" }) as never),
-    ).toBe(false);
+      firstLocationAttachment([
+        loc({ latitude: -23.5, longitude: -46.6, fallbackTitle: "  " }),
+      ]),
+    ).toEqual({ latitude: -23.5, longitude: -46.6, title: null });
+  });
+
+  test("a title-only pin is usable; non-location attachments are skipped", () => {
+    expect(
+      firstLocationAttachment([
+        loc({ fileType: "image" }),
+        loc({ fallbackTitle: "Praça da Sé" }),
+      ]),
+    ).toEqual({ latitude: null, longitude: null, title: "Praça da Sé" });
+  });
+
+  test("no attachments → null", () => {
+    expect(firstLocationAttachment(undefined)).toBeNull();
+    expect(firstLocationAttachment([])).toBeNull();
+  });
+
+  test("boundary coordinates are accepted; out-of-range values are dropped", () => {
+    expect(
+      firstLocationAttachment([loc({ latitude: 90, longitude: 180 })]),
+    ).toEqual({ latitude: 90, longitude: 180, title: null });
+    expect(
+      firstLocationAttachment([loc({ latitude: -90, longitude: -180 })]),
+    ).toEqual({ latitude: -90, longitude: -180, title: null });
+    // Provider garbage: no coordinate survives, the title (when present) still does.
+    expect(
+      firstLocationAttachment([loc({ latitude: 91, longitude: 10 })]),
+    ).toBeNull();
+    expect(
+      firstLocationAttachment([loc({ latitude: 10, longitude: 181 })]),
+    ).toBeNull();
+    expect(
+      firstLocationAttachment([
+        loc({ latitude: -91, longitude: 10, fallbackTitle: "Praça da Sé" }),
+      ]),
+    ).toEqual({ latitude: null, longitude: null, title: "Praça da Sé" });
   });
 });
 
 describe("runEagerMedia (eager STT/vision idempotency contract)", () => {
   // The reuse / skip / no-op paths never fetch STT/vision config, so `base` is never touched — pass a
   // throwing stub so any accidental DB access fails the test loudly.
+  // `owner` is the local identity the stt/vision lines are logged against; these paths write no line
+  // at all, so the values only have to be there. That the receiver hands over the REAL ones is
+  // tests/modules/eager-media-flow-context.test.ts, against the database.
   const base = {} as unknown as PrismaClient;
   const ev = (
     message: NormalizedChatwootEvent["message"],
@@ -251,7 +323,14 @@ describe("runEagerMedia (eager STT/vision idempotency contract)", () => {
         },
       ],
     });
-    await runEagerMedia(3n, 5n, n, base);
+    await runEagerMedia(3n, 5n, n, base, {
+      conversationId: 90n,
+      agentId: 11n,
+      inboxId: 7n,
+      chatwootInboxId: null,
+      deliveryRowId: null,
+      admission: "allowed",
+    });
     expect(n.message?.transcribedText).toBe("olá mundo");
   });
 
@@ -264,8 +343,27 @@ describe("runEagerMedia (eager STT/vision idempotency contract)", () => {
       transcribedText: "já feito",
       attachments: [{ id: 5, fileType: "audio", dataUrl: "https://x/a.ogg" }],
     });
-    // A second pass must NOT re-transcribe: the field is set, so it never reaches resolveSttConfig.
-    await runEagerMedia(3n, 5n, n, base);
+    // A second pass must NOT re-transcribe: the field is set, so it never reaches resolveSttConfig,
+    // which is the first thing on that path to touch the database.
+    const touched: PropertyKey[] = [];
+    const watched = new Proxy(
+      {},
+      {
+        get(_t, prop) {
+          touched.push(prop);
+          return undefined;
+        },
+      },
+    ) as unknown as PrismaClient;
+    await runEagerMedia(3n, 5n, n, watched, {
+      conversationId: 90n,
+      agentId: 11n,
+      inboxId: 7n,
+      chatwootInboxId: null,
+      deliveryRowId: null,
+      admission: "allowed",
+    });
+    expect(touched).toEqual([]);
     expect(n.message?.transcribedText).toBe("já feito");
   });
 
@@ -276,7 +374,14 @@ describe("runEagerMedia (eager STT/vision idempotency contract)", () => {
       messageType: "incoming",
       private: false,
     });
-    await runEagerMedia(3n, 5n, n, base);
+    await runEagerMedia(3n, 5n, n, base, {
+      conversationId: 90n,
+      agentId: 11n,
+      inboxId: 7n,
+      chatwootInboxId: null,
+      deliveryRowId: null,
+      admission: "allowed",
+    });
     expect(n.message?.transcribedText).toBeUndefined();
     expect(n.message?.imageDescription).toBeUndefined();
   });
@@ -328,6 +433,321 @@ describe("isNewIncomingMessage (voice-note infinite-loop guard)", () => {
       meta: {},
     });
     expect(conv && isNewIncomingMessage(conv)).toBe(false);
+  });
+});
+
+describe("isNewHumanAgentMessage (issue #187)", () => {
+  // `sender.type` values come from the fork's own webhook_data serializers: User → "user",
+  // AgentBot → "agent_bot", Contact → no `type` key at all.
+  const message = (over: Record<string, unknown>) =>
+    normalizeChatwootEvent({
+      event: "message_created",
+      id: 1001,
+      content: "Consigo fechar por R$ 1.200",
+      message_type: "outgoing",
+      private: false,
+      sender: { id: 5, name: "Ana", type: "user" },
+      conversation: {
+        id: 42,
+        inbox_id: 7,
+        status: "open",
+        meta: { assignee_type: "user", assignee: { id: 5 } },
+      },
+      ...over,
+    });
+
+  test("true for a human agent's outgoing message", () => {
+    const n = message({});
+    expect(n && isNewHumanAgentMessage(n)).toBe(true);
+  });
+
+  // Already in the thread, written by the turn that produced it. Ingesting it would duplicate every
+  // answer the agent ever gave.
+  test("false for our own bot's outgoing message", () => {
+    const n = message({
+      sender: { id: 9, name: "Atendente", type: "agent_bot" },
+    });
+    expect(n && isNewHumanAgentMessage(n)).toBe(false);
+  });
+
+  // The operator talking to their own team. It never reached the customer, and it must not enter the
+  // contact's permanent memory.
+  test("false for a private note", () => {
+    const n = message({ private: true });
+    expect(n && isNewHumanAgentMessage(n)).toBe(false);
+  });
+
+  test("false for an incoming message (that is the customer, and the other predicate's job)", () => {
+    const n = message({
+      message_type: "incoming",
+      sender: { id: 77, name: "Cliente" },
+    });
+    expect(n && isNewHumanAgentMessage(n)).toBe(false);
+    expect(n && isNewIncomingMessage(n)).toBe(true);
+  });
+
+  // Same rule as isNewIncomingMessage, same reason: an update is our own write-back coming back, and
+  // an edit to a reply is not a new thing said.
+  test("false for message_updated", () => {
+    const n = message({ event: "message_updated" });
+    expect(n && isHumanAgentMessage(n)).toBe(true);
+    expect(n && isNewHumanAgentMessage(n)).toBe(false);
+  });
+
+  // NOTE: The fork stores an emoji react as a real message: MessageBuilder with message_type
+  // "outgoing", content = the emoji, sender Current.user, and content_attributes.is_reaction. Every
+  // other clause here matches it, so without this the attendance's permanent memory would carry a line
+  // reading `atendente: 👍`.
+  test("false for a reaction, which is an outgoing message from a real user", () => {
+    const n = message({
+      content: "👍",
+      content_attributes: { is_reaction: true },
+    });
+    expect(n?.message?.isReaction).toBe(true);
+    expect(n && isNewHumanAgentMessage(n)).toBe(false);
+  });
+
+  // A sender we cannot classify is not assumed to be a person. Attributing an unknown author to the
+  // team writes words into the memory that nobody on the team said.
+  test("false when the payload carries no sender", () => {
+    const n = message({ sender: null });
+    expect(n && isNewHumanAgentMessage(n)).toBe(false);
+  });
+});
+
+// The OTHER route a person answers by: typed on the phone paired to the inbox's number. The fork
+// stores that echo sender-less, so the predicate above cannot see it, and the shapes Chatwoot itself
+// produces are sender-less too; this block tells them apart.
+describe("isDeviceAttendantMessage (issue #430)", () => {
+  // The provider whose send path reserves its WhatsApp id before the request, which is what makes an
+  // unmatched echo of our own reply impossible. The refusal on every other provider has its own case
+  // at the bottom.
+  const BAILEYS = { whatsappProvider: "baileys" };
+
+  const outgoing = (over: Record<string, unknown>) =>
+    normalizeChatwootEvent({
+      event: "message_created",
+      id: 2001,
+      content: "oi! sou a Ana, já te respondo",
+      message_type: "outgoing",
+      private: false,
+      sender: null,
+      conversation: {
+        id: 43,
+        inbox_id: 7,
+        status: "pending",
+        meta: { assignee_type: "AgentBot", assignee: { id: 9 } },
+      },
+      ...over,
+    });
+
+  // The shape a live fork delivers: outgoing, sender-less, and marked.
+  const device = (over: Record<string, unknown> = {}) =>
+    outgoing({
+      content_attributes: {
+        external_created_at: 1_787_948_360,
+        external_sender_name: "WhatsApp",
+      },
+      ...over,
+    });
+
+  test("true for a reply typed on the paired phone", () => {
+    const n = device();
+    expect(n && isDeviceAttendantMessage(n, BAILEYS)).toBe(true);
+    expect(n && isNewHumanReplyToCustomer(n, BAILEYS)).toBe(true);
+    expect(n && humanReplyRoute(n, BAILEYS)).toBe("device");
+  });
+
+  // NOTE: On a live fork these reach the bot on a pending, bot-owned conversation, indistinguishable
+  // from the row above except for the marker. Without it, an operator's automation rule reads as a
+  // person taking the conversation over.
+  test("false for the three sender-less shapes Chatwoot itself produces", () => {
+    for (const content_attributes of [
+      { automation_rule_id: 7 }, // an automation rule's send_message
+      {}, // a scheduled message whose author is not a User
+    ]) {
+      const n = outgoing({ content_attributes });
+      expect(n && isDeviceAttendantMessage(n, BAILEYS)).toBe(false);
+      expect(n && isNewHumanReplyToCustomer(n, BAILEYS)).toBe(false);
+    }
+    const csat = outgoing({
+      content_attributes: {},
+      content_type: "input_csat",
+    });
+    expect(csat && isDeviceAttendantMessage(csat, BAILEYS)).toBe(false);
+  });
+
+  // Our own reply on a Baileys inbox comes back as an echo too. The fork's source-id reservation
+  // merges it into the row the send created, which is sender-typed and re-dispatched as an UPDATE —
+  // so it never reaches the sender-less branch. The clause is here for the case the reservation
+  // misses, where our own answer would otherwise silence our own agent.
+  test("false for our own bot's outgoing message", () => {
+    const n = device({
+      sender: { id: 9, name: "Atendente", type: "agent_bot" },
+    });
+    expect(n && isDeviceAttendantMessage(n, BAILEYS)).toBe(false);
+  });
+
+  test("false for a composer reply, which is the other predicate's job", () => {
+    const n = outgoing({ sender: { id: 5, name: "Ana", type: "user" } });
+    expect(n && isDeviceAttendantMessage(n, BAILEYS)).toBe(false);
+    expect(n && isNewHumanReplyToCustomer(n, BAILEYS)).toBe(true);
+    expect(n && humanReplyRoute(n, BAILEYS)).toBe("composer");
+  });
+
+  // A 👍 from the phone is stored as a real outgoing message, sender-less and marked, exactly like a
+  // reply. It is an acknowledgement, not somebody taking the conversation over.
+  test("false for a reaction sent from the phone", () => {
+    const n = device({
+      content: "👍",
+      content_attributes: {
+        external_sender_name: "WhatsApp",
+        is_reaction: true,
+      },
+    });
+    expect(n?.message?.isReaction).toBe(true);
+    expect(n && isDeviceAttendantMessage(n, BAILEYS)).toBe(false);
+  });
+
+  test("false for a private note", () => {
+    const n = device({ private: true });
+    expect(n && isDeviceAttendantMessage(n, BAILEYS)).toBe(false);
+  });
+
+  // NOTE: A first pairing replays a year of history through the same writers. The fork never delivers
+  // one to a bot (SilentWrite suppresses AgentBotListener for the whole run), so this clause is a
+  // cross-repo fence: the two ship on different clocks, and a batch that DID arrive would open and
+  // silence every conversation in it at once.
+  test("false for an imported message", () => {
+    const n = device({
+      content_attributes: {
+        external_sender_name: "WhatsApp",
+        imported: true,
+      },
+    });
+    expect(n && isDeviceAttendantMessage(n, BAILEYS)).toBe(false);
+  });
+
+  test("false for a template, an activity and an incoming message", () => {
+    for (const message_type of ["template", "activity", "incoming"]) {
+      const n = device({ message_type });
+      expect(n && isDeviceAttendantMessage(n, BAILEYS)).toBe(false);
+    }
+  });
+
+  // THE PROVIDER, which the payload cannot answer and which decides whether this shape can be OUR
+  // OWN reply coming back. `zapi` writes the same marker and matches echoes by `source_id` alone, so
+  // a send whose response was lost comes back as a fresh sender-less outgoing message — the fork's
+  // own comment calls that shape "rendered as if an agent had replied from the phone". Acting on it
+  // would have the agent take the conversation away from itself.
+  test("refused on a provider whose send path does not reserve its id", () => {
+    const n = device();
+    for (const whatsappProvider of [
+      "zapi",
+      "whatsapp_cloud",
+      "default",
+      null,
+    ]) {
+      expect(n && isDeviceAttendantMessage(n, { whatsappProvider })).toBe(
+        false,
+      );
+      expect(n && humanReplyRoute(n, { whatsappProvider })).toBeNull();
+    }
+    for (const whatsappProvider of ["baileys", "native", "uazapi"]) {
+      expect(n && isDeviceAttendantMessage(n, { whatsappProvider })).toBe(true);
+    }
+  });
+
+  // The composer route is sender-typed, so no echo can wear it and no provider question arises.
+  test("the composer route is unaffected by the provider", () => {
+    const n = outgoing({ sender: { id: 5, name: "Ana", type: "user" } });
+    for (const whatsappProvider of ["zapi", null]) {
+      expect(n && humanReplyRoute(n, { whatsappProvider })).toBe("composer");
+    }
+  });
+
+  // NOTE: Same rule as every other new-message predicate here: an update is our own write-back coming
+  // back around, and acting on one re-triggers the agent on its own output, in a loop.
+  test("message_updated is not a new reply", () => {
+    const n = device({ event: "message_updated" });
+    expect(n && isDeviceAttendantMessage(n, BAILEYS)).toBe(true);
+    expect(n && isNewHumanReplyToCustomer(n, BAILEYS)).toBe(false);
+  });
+});
+
+describe("hasPendingInboundMediaUpdate", () => {
+  const updatedAudio = (transcribedText?: string) =>
+    normalizeChatwootEvent({
+      event: "message_updated",
+      id: 1001,
+      content: "",
+      message_type: "incoming",
+      private: false,
+      attachments: [
+        {
+          id: 77,
+          file_type: "audio",
+          data_url: "https://chat.example.com/a.ogg",
+          ...(transcribedText === undefined
+            ? {}
+            : { transcribed_text: transcribedText }),
+        },
+      ],
+      conversation: {
+        id: 42,
+        inbox_id: 7,
+        status: "pending",
+        meta: { assignee_type: null, assignee: null },
+      },
+    });
+
+  test("accepts an incoming update when the attachment first appears without transcription", () => {
+    const event = updatedAudio();
+    expect(event && hasPendingInboundMediaUpdate(event)).toBe(true);
+  });
+
+  test("rejects the write-back update after transcription and never treats it as a new turn", () => {
+    const event = updatedAudio("áudio já transcrito");
+    expect(event && hasPendingInboundMediaUpdate(event)).toBe(false);
+    expect(event && isNewIncomingMessage(event)).toBe(false);
+  });
+
+  test("rejects outgoing and message_created events", () => {
+    const outgoing = updatedAudio();
+    if (outgoing?.message) outgoing.message.messageType = "outgoing";
+    expect(outgoing && hasPendingInboundMediaUpdate(outgoing)).toBe(false);
+
+    const created = updatedAudio();
+    if (created) created.event = "message_created";
+    expect(created && hasPendingInboundMediaUpdate(created)).toBe(false);
+  });
+
+  test("rejects a visual attachment update (audio-only guard)", () => {
+    // The fork's webhook payload never serializes image_description/extracted_text (only audio
+    // carries transcribed_text), so an image update is indistinguishable from our own vision
+    // write-back re-dispatch (AttachmentsController#update -> send_update_event). Accepting it
+    // would re-run vision on every write-back: a paid call per cycle, forever.
+    const event = normalizeChatwootEvent({
+      event: "message_updated",
+      id: 1002,
+      content: "",
+      message_type: "incoming",
+      private: false,
+      attachments: [
+        {
+          id: 88,
+          file_type: "image",
+          data_url: "https://chat.example.com/img.jpg",
+        },
+      ],
+      conversation: {
+        id: 42,
+        inbox_id: 7,
+        status: "pending",
+        meta: { assignee_type: null, assignee: null },
+      },
+    });
+    expect(event && hasPendingInboundMediaUpdate(event)).toBe(false);
   });
 });
 
@@ -397,7 +817,7 @@ describe("shouldBotHandle (attribution = source of truth)", () => {
 
 describe("parseInboxList", () => {
   test("parses the live chatwoot-pro shape ({ payload: [...] })", () => {
-    // Field names confirmed live against the chatwoot-pro fork.
+    // Field names as the chatwoot-pro fork serializes them.
     const raw = {
       payload: [
         // Official WhatsApp carries a `provider` (drives the 24h service-window gate).
@@ -406,6 +826,10 @@ describe("parseInboxList", () => {
           name: "WhatsApp Vendas",
           channel_type: "Channel::Whatsapp",
           provider: "whatsapp_cloud",
+          // Chatwoot's own out-of-hours reply, both halves of it, on the same serializer
+          // (app/views/api/v1/models/_inbox.json.jbuilder in the fork).
+          working_hours_enabled: true,
+          out_of_office_message: "Estamos fechados.",
         },
         // baileys is a Channel::Whatsapp too, but an unofficial provider (no window).
         {
@@ -413,6 +837,8 @@ describe("parseInboxList", () => {
           name: "WhatsApp Bridge",
           channel_type: "Channel::Whatsapp",
           provider: "baileys",
+          working_hours_enabled: false,
+          out_of_office_message: "",
         },
         { id: 3, name: "Site", channel_type: "Channel::WebWidget" },
       ],
@@ -423,19 +849,50 @@ describe("parseInboxList", () => {
         name: "WhatsApp Vendas",
         channelType: "Channel::Whatsapp",
         provider: "whatsapp_cloud",
+        workingHoursEnabled: true,
+        outOfOfficeMessage: "Estamos fechados.",
       },
       {
         chatwootInboxId: 2,
         name: "WhatsApp Bridge",
         channelType: "Channel::Whatsapp",
         provider: "baileys",
+        workingHoursEnabled: false,
+        outOfOfficeMessage: "",
       },
       {
         chatwootInboxId: 3,
         name: "Site",
         channelType: "Channel::WebWidget",
         provider: null,
+        workingHoursEnabled: false,
+        outOfOfficeMessage: null,
       },
+    ]);
+  });
+
+  // The out-of-hours pair comes off a wire this product does not own, and the warning it feeds is
+  // about someone else's product. Anything but a real `true` reads as off, so a serializer that
+  // starts sending "true" can only make the warning disappear — never make one up about an inbox
+  // that answers nothing.
+  test("reads the out-of-hours switch strictly, and a non-string message as absent", () => {
+    const raw = [
+      { id: 1, working_hours_enabled: "true", out_of_office_message: "hi" },
+      { id: 2, working_hours_enabled: 1, out_of_office_message: "hi" },
+      { id: 3, working_hours_enabled: true, out_of_office_message: null },
+      { id: 4, working_hours_enabled: true, out_of_office_message: 42 },
+    ];
+    expect(
+      parseInboxList(raw).map((i) => [
+        i.chatwootInboxId,
+        i.workingHoursEnabled,
+        i.outOfOfficeMessage,
+      ]),
+    ).toEqual([
+      [1, false, "hi"],
+      [2, false, "hi"],
+      [3, true, null],
+      [4, true, null],
     ]);
   });
 
@@ -452,12 +909,16 @@ describe("parseInboxList", () => {
         name: "Stringy",
         channelType: null,
         provider: null,
+        workingHoursEnabled: false,
+        outOfOfficeMessage: null,
       },
       {
         chatwootInboxId: 9,
         name: "Inbox 9",
         channelType: null,
         provider: null,
+        workingHoursEnabled: false,
+        outOfOfficeMessage: null,
       },
     ]);
   });

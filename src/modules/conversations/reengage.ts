@@ -1,23 +1,56 @@
 import type { PrismaClient } from "@/../generated/prisma/client";
+import logger from "@/api/lib/logger";
 import basePrisma from "@/api/lib/prisma";
+import { resolveGraphThreadId } from "@/graph/checkpointer";
+import {
+  clearFlushHold,
+  isFlushHeld,
+  isTurnInFlight,
+  markFlushHold,
+} from "@/graph/inflight";
 import { loadAgentConfig } from "@/graph/prepare";
 import type { RunAgentTurnOutcome, RuntimeDeps } from "@/graph/runtime";
-import { AppError, NotFoundError } from "@/lib/errors";
+import { turnOwnsThread } from "@/graph/thread-claim";
+import {
+  AppError,
+  NotFoundError,
+  TenantTargetRequiredError,
+} from "@/lib/errors";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
+import { loadChatwootClient } from "@/modules/chatwoot/instance";
 import {
   type ChatwootMessageRow,
   pendingIncoming,
 } from "@/modules/chatwoot/messages";
 import { shouldBotHandle } from "@/modules/chatwoot/normalize";
-import { coalesceAndRunTurn } from "@/modules/debounce/handler";
+import type { AuthContext } from "@/modules/contact-auth/check";
+import {
+  authorizeContact,
+  type ContactAuthStage,
+  contactAuthFlowEvent,
+} from "@/modules/contact-auth/service";
+import {
+  contactAuthHasEndpointStage,
+  contactAuthHasRuleStage,
+} from "@/modules/contact-auth/settings";
+import { recordConversationAction } from "@/modules/conversations/audit";
+import { coalesceAndRunTurn, readBurstPage } from "@/modules/debounce/handler";
+import {
+  readClaimedMessageIds,
+  readHandledWatermark,
+} from "@/modules/debounce/watermark";
+import { emitFlowEvent } from "@/modules/flowlog/service";
+import {
+  announceSpendCeiling,
+  spendCeilingVerdict,
+} from "@/modules/spend-ceiling/service";
 import { clearConversationError } from "./error";
 
-// Manual re-engage (item 6): re-fire the agent turn on a conversation WITHOUT waiting for a new
-// customer message — the recovery path after a failed turn. It answers the unanswered tail (every
-// incoming message after the last outgoing one), reusing the debounce flush's coalesce machinery
-// (watermark CAS = at-most-once, so a double click or a racing flush posts at most once). Honors the
-// assignee gate: if a human owns the conversation it does nothing (the operator should "return to
-// agent" first). Clears the conversation's lastError on a successful post.
+// Manual re-engage: re-fires the agent turn on a conversation without a new customer message, the
+// recovery path after a failed turn. It answers the unanswered tail through the debounce flush's
+// coalesce machinery (the shared reply claim makes a double click, a racing flush and its retry post
+// at most once). It honors the assignee gate (a human-owned conversation does nothing) and the
+// contact-authorization gate, since it runs the model and sends. A successful post clears lastError.
 
 function sysCtx(tenantId: bigint): TenantContext {
   return { tenantId, userId: null, role: "TENANT_ADMIN" };
@@ -25,13 +58,19 @@ function sysCtx(tenantId: bigint): TenantContext {
 
 function requireTenant(ctx: TenantContext): bigint {
   if (ctx.tenantId === null) {
-    throw new AppError("tenant required", 400, "errors.tenantTargetRequired");
+    throw new TenantTargetRequiredError();
   }
   return ctx.tenantId;
 }
 
 // The unanswered tail: incoming customer messages after the last outgoing/template message (what the
 // customer said that we have not replied to). No outgoing yet ⇒ the whole page (first turn failed).
+//
+// A PRIVATE outgoing message is a note to the operator's own team, not a reply, and Chatwoot stores
+// it after the message it is about — so counting one as the last reply makes the tail empty and the
+// re-engage a no-op. The conversations most likely to be re-engaged are exactly the ones carrying
+// such a note: a failed turn, an out-of-hours notice, a contact-authorization refusal. Same reason
+// `pendingIncoming` skips private messages on the incoming side.
 function incomingAfterLastOutgoing(
   messages: ChatwootMessageRow[],
 ): ChatwootMessageRow[] {
@@ -39,6 +78,10 @@ function incomingAfterLastOutgoing(
   for (const m of messages) {
     if (
       (m.messageType === "outgoing" || m.messageType === "template") &&
+      !m.private &&
+      // NOTE: An operator's reaction is not a reply either: an emoji on an older message would close
+      // the request asked after it. Same exclusion as `foreignReplyBoundary`.
+      !m.isReaction &&
       m.id > lastOut
     ) {
       lastOut = m.id;
@@ -47,22 +90,40 @@ function incomingAfterLastOutgoing(
   return pendingIncoming(messages, lastOut > 0 ? lastOut : null);
 }
 
-export type ReengageOutcome = RunAgentTurnOutcome | "empty" | "gate-closed";
+export type ReengageOutcome =
+  | RunAgentTurnOutcome
+  | "empty"
+  | "gate-closed"
+  | "not-authorized"
+  // The tenant is past its month's tokens. Its own outcome rather than a silent no-reply, because
+  // this path is an operator pressing a button: they are owed the reason, and it is one they can
+  // act on from the settings page.
+  | "over-ceiling"
+  // Outro turno já estava lendo esta thread de memória quando o botão foi apertado. Recusar, e não
+  // enfileirar, porque a rota é síncrona e o console segura o botão: uma espera sem teto vira
+  // spinner eterno e 502 do proxy, que diz ao operador menos do que este desfecho diz. Ele clica de
+  // novo, e quem responde o cliente nesse meio-tempo é o turno que já estava rodando.
+  | "busy";
 
 export interface ReengageResult {
   outcome: ReengageOutcome;
 }
 
-export async function reengageConversation(
-  ctx: TenantContext,
-  conversationDbId: bigint,
-  deps: RuntimeDeps = {},
-  base: PrismaClient = basePrisma,
-): Promise<ReengageResult> {
-  const tenantId = requireTenant(ctx);
+// Scoped read: resolve the conversation + its inbox's agent config (DB only; network is the turn).
+// Named, because the preview asks for it too — see `assertConversationReengageable`.
+type ResolvedReengage = Awaited<ReturnType<typeof resolveReengage>>;
 
-  // Scoped read: resolve the conversation + its inbox's agent config (DB only; network is the turn).
-  const resolved = await runScopedOn(base, sysCtx(tenantId), async (db) => {
+function resolveReengage(
+  base: PrismaClient,
+  tenantId: bigint,
+  conversationDbId: bigint,
+  // Set by the preview. Resolving an A/B variant INSERTS the thread's assignment
+  // (`resolveVariantOverride`), which lands in the experiment's denominator: the apply is about to run
+  // the tested prompt and wants it, while a dry run must not enrol a conversation that never took a
+  // turn. Memory compaction passes it for the same reason.
+  opts: { skipExperiment?: boolean } = {},
+) {
+  return runScopedOn(base, sysCtx(tenantId), async (db) => {
     const conv = await db.conversation.findUnique({
       where: { id: conversationDbId },
       select: {
@@ -72,40 +133,59 @@ export async function reengageConversation(
         threadId: true,
         status: true,
         assigneeType: true,
+        assigneeId: true,
         inboxId: true,
+        // A CHAVE DA EXCLUSÃO. A memória de um contato é uma thread só, e as conversas dele são
+        // várias: sem este campo a chave cai para a da conversa (`resolveGraphThreadId`), e um
+        // segundo turno na mesma memória passa despercebido, que é o mesmo defeito por outra porta.
+        contactInboxId: true,
       },
     });
     if (!conv) return "not-found" as const;
     if (!conv.inboxId) return "no-agent" as const;
     const inbox = await db.inbox.findUnique({
       where: { id: conv.inboxId },
-      select: { agentId: true },
+      select: { agentId: true, chatwootInboxId: true },
     });
     if (!inbox?.agentId) return "no-agent" as const;
     const agentRow = await db.agent.findUnique({
       where: { id: inbox.agentId },
       select: { settings: true },
     });
-    const loaded = await loadAgentConfig(db, {
-      tenantId,
-      instanceId: conv.chatwootInstanceId,
-      conversationId: conv.chatwootConversationId,
-      agentId: inbox.agentId,
-      threadId: conv.threadId,
-    });
+    const loaded = await loadAgentConfig(
+      db,
+      {
+        tenantId,
+        instanceId: conv.chatwootInstanceId,
+        conversationId: conv.chatwootConversationId,
+        agentId: inbox.agentId,
+        threadId: conv.threadId,
+      },
+      { skipExperiment: opts.skipExperiment },
+    );
     if (!loaded) return "no-agent" as const;
     return {
       convDbId: conv.id,
       instanceId: conv.chatwootInstanceId,
       conversationId: conv.chatwootConversationId,
+      inboxChatwootId: inbox.chatwootInboxId,
       threadId: conv.threadId,
+      contactInboxId: conv.contactInboxId,
       status: conv.status,
       assigneeType: conv.assigneeType,
+      assigneeId: conv.assigneeId,
       loaded,
       settings: agentRow?.settings ?? {},
     };
   });
+}
 
+// The two ways this resolution refuses, in one place, because the MCP preview must give the same
+// answer (a preview saying "would re-engage" for an inbox with no agent names a message that can never
+// be sent). An assertion function, so the caller keeps the resolved value with the sentinels narrowed.
+function assertResolved(
+  resolved: ResolvedReengage,
+): asserts resolved is Exclude<ResolvedReengage, "not-found" | "no-agent"> {
   if (resolved === "not-found") {
     throw new NotFoundError(
       "conversation not found",
@@ -119,39 +199,413 @@ export async function reengageConversation(
       "errors.reengageNoAgent",
     );
   }
+}
+
+// ADVISORY, like every other preview-side read on this surface: it runs outside the turn, so an
+// inbox unbound between the two answers still refuses there.
+export async function assertConversationReengageable(
+  ctx: TenantContext,
+  conversationDbId: bigint,
+  base: PrismaClient = basePrisma,
+): Promise<void> {
+  const tenantId = requireTenant(ctx);
+  assertResolved(
+    await resolveReengage(base, tenantId, conversationDbId, {
+      skipExperiment: true,
+    }),
+  );
+}
+
+export async function reengageConversation(
+  ctx: TenantContext,
+  conversationDbId: bigint,
+  deps: RuntimeDeps = {},
+  base: PrismaClient = basePrisma,
+): Promise<ReengageResult> {
+  const tenantId = requireTenant(ctx);
+
+  const resolved = await resolveReengage(base, tenantId, conversationDbId);
+
+  assertResolved(resolved);
 
   // Assignee gate: never re-fire over a conversation a human owns (they should "return to agent"
   // first). runLoadedTurn re-checks before posting too, but gating early avoids a wasted LLM call.
   const gateOpen = shouldBotHandle(
-    { assigneeType: resolved.assigneeType, status: resolved.status },
+    {
+      assigneeType: resolved.assigneeType,
+      assigneeId: resolved.assigneeId,
+      status: resolved.status,
+    },
     { ourAgentBotId: resolved.loaded.agentBotId },
   );
   if (!gateOpen) return { outcome: "gate-closed" };
 
-  const outcome = await coalesceAndRunTurn(
-    {
-      tenantId,
-      instanceId: resolved.instanceId,
-      conversationId: resolved.conversationId,
-      threadId: resolved.threadId,
-      agentBotId: resolved.loaded.agentBotId,
-      convDbId: resolved.convDbId,
-      loaded: resolved.loaded,
-      settings: resolved.settings,
-      selectPending: incomingAfterLastOutgoing,
-      label: "reengage",
-    },
-    base,
-    deps,
+  const graphThreadId = resolveGraphThreadId(
+    tenantId,
+    resolved.instanceId,
+    resolved.conversationId,
+    resolved.contactInboxId,
   );
+  const contactInboxId = resolved.contactInboxId;
+  // Uma recusa sem rastro lê no flowlog como um clique que nunca aconteceu, e "a thread estava
+  // tomada" e "o clique não chegou" mandam investigar coisas diferentes. `skipped`, não `error`: um
+  // turno estava rodando e este clique cedeu a vez, que é o desfecho correto.
+  const recusaOcupada = (onde: "cedo" | "adjacente"): ReengageResult => {
+    logger.info(
+      "reengage refused: a turn already owns thread=%s (conv=%s, check=%s)",
+      graphThreadId,
+      String(resolved.conversationId),
+      onde,
+    );
+    emitFlowEvent(
+      {
+        tenantId,
+        turnId: crypto.randomUUID(),
+        source: "inbox",
+        conversationId: resolved.convDbId,
+        agentId: resolved.loaded.agentId,
+        inboxId: resolved.loaded.inboxDbId,
+        threadId: resolved.threadId,
+        base,
+      },
+      {
+        stage: "debounce",
+        level: "info",
+        status: "skipped",
+        detail: {
+          outcome: "busy",
+          label: "reengage",
+          // Qual das duas checagens recusou, porque a resposta muda o que se investiga: a barata
+          // diz "turno neste processo"; a adjacente pode ser de outra réplica.
+          check: onde,
+        },
+      },
+    );
+    return { outcome: "busy" };
+  };
 
-  if (outcome === "posted") {
-    await clearConversationError({
+  // WHAT THIS CLICK WOULD ANSWER, computed once and used twice: here, to decide whether there is a
+  // turn at all, and inside `coalesceAndRunTurn`, to build it. One expression rather than two,
+  // because the pre-check and the turn disagreeing is how a gate ends up refusing work that was
+  // never going to happen (or letting through work it should have stopped).
+  const authCfg = resolved.loaded.contactAuthConfig;
+  // THE WATERMARK AS THIS CALL FOUND IT, read before the round-trip below and used twice: as the
+  // origin of the authorization floor, and as the ceiling this click's claim will accept. Everything
+  // at or under it was settled by whatever went before — a human-owned stretch, an out-of-hours
+  // skip, a turn that ended without a reply — and that is precisely the tail this button exists to
+  // answer. What moves the mark AFTER this read belongs to somebody else, on both counts.
+  const floorAtEntry = await readHandledWatermark({
+    tenantId,
+    conversationDbId: resolved.convDbId,
+    base,
+  });
+  // Already spoken for is not part of the tail. The burst comes from the channel, not a
+  // watermark, so a claim whose send failed leaves its message in the tail with a row on it; the
+  // all-or-nothing claim would roll back this click and every later one, taking the newer unanswered
+  // message with it. A dispensal is left alone: overturning those is what the button is for.
+  const dropAlreadyClaimed = async (
+    tail: ChatwootMessageRow[],
+  ): Promise<ChatwootMessageRow[]> => {
+    const spoken = await readClaimedMessageIds({
       tenantId,
-      instanceId: resolved.instanceId,
-      chatwootConversationId: resolved.conversationId,
+      conversationDbId: resolved.convDbId,
+      messageIds: tail.map((m) => m.id),
       base,
     });
+    if (spoken.size === 0) return tail;
+    const free = tail.filter((m) => !spoken.has(m.id));
+    // UNLESS THAT LEAVES NOTHING, and then the claim answers instead of this filter. A tail whose
+    // every message is already spoken for is not an empty tail, and reporting it as one tells the
+    // operator there was nothing to answer when the truth is that something else is answering it.
+    // Handed on whole, the claim loses on the conflict and the click reports `superseded`, which is
+    // the word that names what happened. The case this filter exists for — one claimed message
+    // beside a newer free one — is unaffected.
+    return free.length === 0 ? tail : free;
+  };
+  const selectTail = authCfg.enabled
+    ? async (messages: ChatwootMessageRow[]) => {
+        // With the gate on, the tail drops what something else handled DURING this call: a
+        // message refused while the authorization round-trip ran has the watermark past it but no
+        // outgoing message after it, so it would reach the model. Only that window (above the entry
+        // mark, under the fresh one): at or below the entry mark predates the click and stays, since a
+        // deliberate skip leaves the watermark ahead of the last outgoing message and answering that
+        // tail is the button's purpose. The debounce flush carries the same guard.
+        const tail = incomingAfterLastOutgoing(messages);
+        const handled = await readHandledWatermark({
+          tenantId,
+          conversationDbId: resolved.convDbId,
+          base,
+        });
+        if (handled === null) return tail;
+        return tail.filter(
+          (m) =>
+            m.id > handled || (floorAtEntry !== null && m.id <= floorAtEntry),
+        );
+      }
+    : async (messages: ChatwootMessageRow[]) =>
+        incomingAfterLastOutgoing(messages);
+  const selectPending = async (messages: ChatwootMessageRow[]) =>
+    dropAlreadyClaimed(await selectTail(messages));
+
+  // NOTHING TO ANSWER ⇒ NOTHING TO REFUSE, and the gates below are all about a TURN. A conversation
+  // whose last message is ours has no tail, so this click was always going to be a no-op: reporting
+  // a spent budget for it tells the operator to raise a ceiling that would change nothing, and
+  // spends an authorization call on somebody else's endpoint for a turn that will not run.
+  //
+  // It costs one Chatwoot read, on a path that was going to make one anyway. Deliberately NOT a
+  // spend: the gates sit in front of the billed call, and a message fetch is not one.
+  const preview = await loadChatwootClient(tenantId, resolved.instanceId, {
+    base,
+    makeClient: deps.makeClient,
+  });
+  // The fork keeps a customer's reaction on the default page only when the message it reacts to
+  // is among that page's last twenty, and this click has no arm that saw the webhook, so it always
+  // asks the catch-up read from the mark the operator is looking past. With no mark there is no floor,
+  // and the default page alone is read.
+  const catchUp = {
+    armedLast: null,
+    after: floorAtEntry,
+    reactionArmed: true,
+  };
+  const readTail = () =>
+    readBurstPage(preview, resolved.conversationId, catchUp);
+  const previewTail = await selectPending(await readTail());
+  if (previewTail.length === 0) return { outcome: "empty" };
+
+  // NOTE: A mesma pergunta, cedo, para não pagar o teto de gasto nem a chamada de autorização só para
+  // responder "ocupado". Depois do portão de cauda vazia: nada a responder, nada a recusar, e um
+  // clique sem cauda numa thread ocupada é "empty", não "busy". Só o processo, sem ir ao banco: quem
+  // decide é a checagem adjacente ao invoke, abaixo; esta é a barata e otimista.
+  if (isTurnInFlight(graphThreadId) || isFlushHeld(graphThreadId)) {
+    return recusaOcupada("cedo");
   }
-  return { outcome };
+
+  // The contact-authorization gate in two stages (docs/contact-auth.md): the RULE first, before the
+  // spend ceiling, since it costs nothing and a conversation this agent does not serve should not be
+  // reported to the operator as over a budget; the ENDPOINT where the gate always stood, below.
+  const askAuth = (stage: ContactAuthStage) =>
+    authorizeContact({
+      tenantId,
+      agentId: resolved.loaded.agentId,
+      contactDbId: resolved.loaded.contactDbId,
+      conversationDbId: resolved.convDbId,
+      conversationId: resolved.conversationId,
+      inboxId: resolved.inboxChatwootId,
+      channelType: resolved.loaded.channelType,
+      // A tail of messages is not one message: there is no single text to forward, and an unlock
+      // code is something the CUSTOMER sends, on a message of their own.
+      messageText: null,
+      // Its own asking, for the reason the nudge has one: it carries no message text and must never
+      // join (or be joined by) the flight of an incoming message that does.
+      requestKey: "reengage",
+      stage,
+      cfg: authCfg,
+      base,
+      fetchImpl: deps.contactAuthFetch,
+    });
+  const ruleVerdict =
+    authCfg.enabled && contactAuthHasRuleStage(authCfg)
+      ? await askAuth("rule")
+      : null;
+  // The rule's answer is the gate's when it refused, or when there is no endpoint stage after it.
+  const ruleFinal =
+    ruleVerdict !== null &&
+    (ruleVerdict.outcome !== "allowed" || !contactAuthHasEndpointStage(authCfg))
+      ? ruleVerdict
+      : null;
+  const ruleRefused = ruleFinal !== null && ruleFinal.outcome !== "allowed";
+
+  // The spend ceiling, asked here for the reason every other turn seam asks it: this is a billed
+  // call, and nothing above it is. An operator re-engaging a conversation by hand is spending the
+  // same budget a customer's message spends, so the same wall applies — and unlike the customer
+  // paths, this one REPORTS rather than going quiet, because somebody is looking at the button.
+  const ceiling = ruleRefused
+    ? null
+    : await spendCeilingVerdict({
+        tenantId,
+        source: "inbox",
+        base,
+      });
+  // ...AND THE TAIL IS RE-READ BEFORE THE REFUSAL, because the verdict above is two database reads
+  // deep and this conversation is live the whole time. A delivery that answered the tail inside that
+  // window leaves nothing for this click to run, so the refusal would tell the operator to raise a
+  // ceiling for work that no longer exists — the same "nothing to answer ⇒ nothing to refuse" the
+  // pre-fetch above applies, asked again at the moment the answer is used. Only on the refusing
+  // path: `allowed` and `warning` both go on to coalesce for real, which re-reads anyway, and a
+  // warning is a statement about the MONTH rather than about this turn.
+  if (ceiling?.state === "over") {
+    const freshTail = await selectPending(await readTail());
+    if (freshTail.length === 0) return { outcome: "empty" };
+  }
+  if (ceiling) {
+    announceSpendCeiling(
+      {
+        tenantId,
+        turnId: crypto.randomUUID(),
+        source: "inbox",
+        conversationId: resolved.convDbId,
+        agentId: resolved.loaded.agentId,
+        inboxId: resolved.loaded.inboxDbId,
+        threadId: resolved.threadId,
+        base,
+      },
+      ceiling,
+      "inbox",
+      tenantId,
+    );
+  }
+  if (ceiling?.state === "over") return { outcome: "over-ceiling" };
+
+  // The contact-authorization gate (docs/contact-auth.md) applies because this runs the model and
+  // sends: the operator's click is not the authorization, and the tail may be unanswered precisely
+  // because it was refused, or the contact revoked since. A refusal is only reported to the operator
+  // (there is no customer message for the refusal copy or a handoff to answer) and logged, so the
+  // click still leaves a trace in the flowlog.
+  let authContext: AuthContext | null = null;
+  if (authCfg.enabled) {
+    const auth =
+      ruleFinal ?? (await askAuth(ruleVerdict ? "endpoint" : "both"));
+    emitFlowEvent(
+      {
+        tenantId,
+        turnId: crypto.randomUUID(),
+        source: "inbox",
+        conversationId: resolved.convDbId,
+        agentId: resolved.loaded.agentId,
+        inboxId: resolved.loaded.inboxDbId,
+        threadId: resolved.threadId,
+        base,
+      },
+      contactAuthFlowEvent(auth),
+    );
+    if (auth.outcome !== "allowed") return { outcome: "not-authorized" };
+    // The facts the endpoint volunteered about this contact, for the prompt of the turn below: this
+    // path re-asks the gate for the same reason it re-reads the mirror, so the answer is current.
+    authContext = auth.context ?? null;
+    // Allowed, after a round-trip that may have taken ten seconds. The assignee gate above ran
+    // before it, so a human arriving during the wait would have the turn's tools run on their
+    // conversation — the post gate only withholds the reply. Re-read the mirror and report the same
+    // "gate-closed" the early check reports, because from the operator's side that is what happened.
+    const stillOurs = await runScopedOn(base, sysCtx(tenantId), async (db) => {
+      const conv = await db.conversation.findUnique({
+        where: { id: resolved.convDbId },
+        // assigneeId is part of the question, not decoration: without it shouldBotHandle cannot
+        // tell OUR bot from another one, and a conversation handed to a different bot during the
+        // authorization call would read as still ours.
+        select: { status: true, assigneeType: true, assigneeId: true },
+      });
+      return shouldBotHandle(
+        {
+          assigneeType: conv?.assigneeType ?? null,
+          assigneeId: conv?.assigneeId ?? null,
+          status: conv?.status ?? null,
+        },
+        { ourAgentBotId: resolved.loaded.agentBotId },
+      );
+    });
+    if (!stillOurs) return { outcome: "gate-closed" };
+  }
+
+  // Adjacente ao invoke, e não na entrada: entre as duas correm o preview, o teto de gasto, a
+  // autorização (até dez segundos) e a releitura do assignee, e o turno que uma checagem na entrada
+  // ignorasse é o que está escrevendo no canal agora. `turnOwnsThread` pergunta ao processo E à linha,
+  // e uma leitura que falha conta como ocupado. Sem `contact_inbox_id` não há claim durável (a linha é
+  // chaveada por ele) e sobra o registro do processo. A leitura durável vem primeiro e depois nenhum
+  // `await` até `markFlushHold`: um `await` entre a checagem e a marca deixa duas chamadas concorrentes
+  // lerem "livre" e marcarem as duas (o teste da barreira fixa isso). Por isso este predicado não é
+  // compartilhado com a checagem antecipada.
+  const lerDono = deps.reengageOwnershipRead ?? turnOwnsThread;
+  const donoDuravel =
+    contactInboxId !== null &&
+    (await lerDono(
+      {
+        tenantId,
+        instanceId: resolved.instanceId,
+        contactInboxId,
+        graphThreadId,
+      },
+      base,
+    ));
+  if (
+    donoDuravel ||
+    isTurnInFlight(graphThreadId) ||
+    isFlushHeld(graphThreadId)
+  ) {
+    return recusaOcupada("adjacente");
+  }
+  // NOTE: O mesmo registro que o flush usa: invisível para quem pergunta por turnos (ingestão,
+  // compactação, rollback) e visível para o flush, que precisa adiar diante deste botão. Reusar o
+  // registro do turno faria `drainPendingIngest` não alcançar nada e todo rollback pular.
+  markFlushHold(graphThreadId);
+  try {
+    const outcome = await coalesceAndRunTurn(
+      {
+        // An operator pressing "re-engage" in the console: the turn IS the action, there is no queued
+        // job behind it and nothing that could call it off while it runs.
+        stillWanted: null,
+        tenantId,
+        instanceId: resolved.instanceId,
+        conversationId: resolved.conversationId,
+        threadId: resolved.threadId,
+        agentBotId: resolved.loaded.agentBotId,
+        convDbId: resolved.convDbId,
+        loaded: resolved.loaded,
+        settings: resolved.settings,
+        authContext,
+        // The same expression the pre-check above used, re-evaluated against a FRESH fetch: the
+        // authorization call between them is a round trip long enough for the tail to change.
+        selectPending,
+        catchUp,
+        // NOTE: The one caller that answers what the watermark already covers: a deliberate skip (a
+        // human-owned stretch, an out-of-hours silence, a turn that ended without a reply) advances it
+        // past the last outgoing message, and refusing a covered burst would make the button a no-op.
+        // The ceiling is the mark read on the way in, NULL included: a skip that lands while the model
+        // runs settled the tail for somebody else, and this click may not answer over it.
+        claimHandledCeiling: () => floorAtEntry,
+        // THE ONE OPERATOR-INITIATED PATH. A person looked at the conversation and asked for the
+        // tail to be answered, which is the only thing allowed to overturn a deliberate silence.
+        initiatedBy: "operator",
+        // NOTE: Os anexos que a passagem eager nunca viu. A parada mais comum que este botão atende
+        // chegou antes de o agente observar a caixa, então nenhum anexo dela tem extração, e sem isto
+        // o turno diria que não conseguiu ler a imagem.
+        fillMissingMedia: "all",
+        managedBotId: resolved.loaded.agentBotId,
+        whatsappProvider: resolved.loaded.whatsappProvider,
+        label: "reengage",
+      },
+      base,
+      deps,
+    );
+
+    // NOTE: The reply is with the customer from here, and clearing the error badge is our own
+    // bookkeeping: it can throw, and a row written only after it would be missing for a turn that did
+    // post. Same seam as `conversations/audit.ts`.
+    //
+    // NOTE: A declared gap upstream: `coalesceAndRunTurn` advances the watermark after the post and
+    // before it returns, so a failure there rejects without an outcome, and no row is written because
+    // this call cannot know whether the customer was answered.
+    try {
+      if (outcome === "posted") {
+        await clearConversationError({
+          tenantId,
+          instanceId: resolved.instanceId,
+          chatwootConversationId: resolved.conversationId,
+          base,
+        });
+      }
+    } finally {
+      // NOTE: Recorded only when the turn reached the customer, unlike the rest of this family: most
+      // outcomes are the button declining to act, which changes nothing outside this process and the
+      // flow log already narrates. `posted-partial` counts: part of the reply is with the customer.
+      if (outcome === "posted" || outcome === "posted-partial") {
+        await recordConversationAction(ctx, base, conversationDbId, {
+          action: "conversation.reengage",
+          after: { outcome },
+        });
+      }
+    }
+    return { outcome };
+  } finally {
+    clearFlushHold(graphThreadId);
+  }
 }

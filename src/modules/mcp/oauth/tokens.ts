@@ -3,6 +3,7 @@ import { jwtVerify, SignJWT } from "jose";
 import type { PrismaClient, UserRole } from "@/../generated/prisma/client";
 import basePrisma from "@/api/lib/prisma";
 import config from "@/config";
+import { roleIn } from "@/lib/tenancy/role-in";
 import type { ApiKeyPrincipal } from "@/modules/api-keys/verify";
 import { mcpResourceId } from "./metadata";
 
@@ -16,10 +17,14 @@ import { mcpResourceId } from "./metadata";
 // The mcp_oauth_* tables are GLOBAL (outside RLS); accessed via the base client, never scoped.
 
 const ALG = "HS256";
-// NOTE: wire-format identifier (the MCP OAuth `iss` claim). Kept as `secretaria-v4:mcp`
-// through the brand rename: renaming it invalidates every issued access/refresh token.
-// Rebrand it only as a deliberate, separate migration (with client re-auth).
-const ISSUER = "secretaria-v4:mcp";
+// Wire-format identifier (the MCP OAuth `iss` claim).
+const ISSUER = "fazerai:mcp";
+// Compatibility window for the brand rename: verify accepts the pre-rename issuer too, so access
+// tokens minted by the previous image survive the deploy instead of 401-ing in flight. We only ever
+// SIGN the new one. The window that has to be covered is the 15-minute access TTL, not the refresh
+// TTL: refresh tokens are opaque random strings with no issuer (see grant.ts), so a rotation
+// immediately mints under the new issuer. Dropped at 2.0.
+const LEGACY_ISSUER = "secretaria-v4:mcp";
 const ACCESS_TTL_S = 15 * 60;
 
 export const MCP_SCOPES = ["mcp:read", "mcp:write", "mcp:admin"] as const;
@@ -104,7 +109,7 @@ export async function verifyAccessToken(
   try {
     const { payload } = await jwtVerify(token, secretKey(), {
       algorithms: [ALG],
-      issuer: ISSUER,
+      issuer: [ISSUER, LEGACY_ISSUER],
       // RFC 8707: the token MUST have been issued for us (the MCP resource server). jose rejects a
       // missing or divergent `aud`, so an old token with aud=ISSUER no longer verifies (re-auth/refresh).
       audience: mcpResourceId(),
@@ -119,15 +124,10 @@ export async function verifyAccessToken(
   if (!row || row.revokedAt) return null; // denylist / unknown jti
   if (row.expiresAt.getTime() < Date.now()) return null;
 
-  // Re-resolve the user: any change since issuance (role, tenant, deletion) invalidates the token.
-  const user = await base.user.findUnique({
-    where: { id: row.userId },
-    select: { role: true, tenantId: true },
-  });
-  if (!user) return null;
-  const sameTenant =
-    (user.tenantId?.toString() ?? null) === (row.tenantId?.toString() ?? null);
-  if (user.role !== row.role || !sameTenant) return null;
+  // Re-resolve the user: any change since issuance (role in that tenant, leaving it, deletion)
+  // invalidates the token.
+  const role = await roleIn(base, row.userId, row.tenantId);
+  if (role === null || role !== row.role) return null;
 
   return {
     userId: row.userId,
@@ -139,9 +139,13 @@ export async function verifyAccessToken(
   };
 }
 
+// `Pick` rather than the whole client, so a TRANSACTION client is accepted: `revokeToken` revokes an
+// access token and the refresh tokens that could mint another one, and those two writes are one act
+// — split across two transactions, a failure between them leaves the access token dead and the
+// refresh alive, which is the client minting a fresh one on the spot.
 export async function revokeAccessToken(
   jti: string,
-  base: PrismaClient = basePrisma,
+  base: Pick<PrismaClient, "mcpOAuthAccessToken"> = basePrisma,
 ): Promise<void> {
   await base.mcpOAuthAccessToken.updateMany({
     where: { jti, revokedAt: null },

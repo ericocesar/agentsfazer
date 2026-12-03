@@ -1,5 +1,5 @@
 import { Check, Copy } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Button,
@@ -9,50 +9,85 @@ import {
   type ModalController,
   useOnModalOpen,
 } from "@/client/components";
+import { useFieldRefusal } from "@/client/hooks/useFieldRefusal";
 import { api } from "@/client/lib/api";
 
-// Modal to create a per-tenant API key. On success it reveals the plaintext token ONCE
+export type ApiKeyScope = "tenant" | "fleet";
+
+// The names this modal sends, spelled the way the routes refuse them (`refused body.displayName`,
+// `refused body.password`).
+const API_KEY_FIELDS = ["displayName", "password"] as const;
+
+// Modal to create an API key, in either scope. On success it reveals the plaintext token ONCE
 // (copy-to-clipboard + a "shown only once" warning); the token is never retrievable again — only its
 // hash is stored. `onCreated` refreshes the list.
+//
+// Both scopes ask for the operator's password: the key being minted answers every later step-up
+// by itself, so the step-up happens here, once, where a person is. A FLEET key additionally carries
+// SUPER_ADMIN authority, and its route refuses a Bearer key as the minter.
 export function CreateApiKeyModal({
   modal,
   onCreated,
+  scope = "tenant",
 }: {
   modal: ModalController;
   onCreated: () => void;
+  scope?: ApiKeyScope;
 }) {
   const { t } = useTranslation();
+  const fleet = scope === "fleet";
   const [displayName, setDisplayName] = useState("");
+  const [password, setPassword] = useState("");
   const [token, setToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const refusal = useFieldRefusal(modal.isOpen ? API_KEY_FIELDS : []);
+  // The CURRENT value, readable from inside a request that started before it: the operator can type
+  // while the create is out, and a refusal about a name they have already replaced belongs in the
+  // banner rather than under a box that no longer holds it.
+  const nameRef = useRef(displayName);
+  nameRef.current = displayName;
 
   useOnModalOpen(modal, () => {
+    // The component outlives the dialog, so a mark from the last session is still held here.
+    refusal.clear();
     setDisplayName("");
+    setPassword("");
     setToken(null);
     setCopied(false);
     setError("");
   });
 
   // Once the token is revealed the work is saved → the form is no longer dirty.
-  const isDirty = !token && displayName.trim() !== "";
+  const isDirty = !token && (displayName.trim() !== "" || password !== "");
+  const canSubmit = displayName.trim() !== "" && password !== "";
 
   const submit = async () => {
     setError("");
     setLoading(true);
+    const sent = { displayName: displayName.trim() };
+    const held = (e: unknown) =>
+      refusal.capture(
+        e,
+        t("apiKeys.createFailed", "Could not create the API key"),
+        sent,
+        { displayName: nameRef.current.trim() },
+      );
     try {
-      const { data, error: apiError } = await api.api.v1["api-keys"].post({
-        displayName: displayName.trim(),
-      });
+      const { data, error: apiError } = fleet
+        ? await api.api.v1["api-keys"].fleet.post({ ...sent, password })
+        : await api.api.v1["api-keys"].post({ ...sent, password });
       if (apiError || !data) {
-        setError(t("apiKeys.createFailed", "Could not create the API key"));
+        setError(held(apiError) ?? "");
         return;
       }
+      refusal.clear();
+      setPassword("");
       setToken(data.token);
       onCreated();
-    } catch {
-      setError(t("apiKeys.createFailed", "Could not create the API key"));
+    } catch (e) {
+      setError(held(e) ?? "");
     } finally {
       setLoading(false);
     }
@@ -71,20 +106,24 @@ export function CreateApiKeyModal({
   return (
     <Modal
       modal={modal}
-      title={t("apiKeys.createTitle", "New API key")}
+      title={
+        fleet
+          ? t("apiKeys.createFleetTitle", "New fleet API key")
+          : t("apiKeys.createTitle", "New API key")
+      }
       size="md"
       unsavedChanges={isDirty}
     >
       {token ? (
         <div className="space-y-4">
-          <div className="rounded-lg border border-warning bg-warning-soft px-3 py-2 text-text-primary text-xs">
+          <div className="border-warning bg-warning-soft text-text-primary rounded-lg border px-3 py-2 text-xs">
             {t(
               "apiKeys.tokenWarning",
               "Copy this key now. For security it is shown only once and cannot be retrieved again.",
             )}
           </div>
           <div className="flex items-center gap-2">
-            <code className="flex-1 truncate rounded-lg border border-border bg-bg-tertiary px-3 py-2 font-mono text-text-primary text-xs">
+            <code className="border-border bg-bg-tertiary text-text-primary flex-1 truncate rounded-lg border px-3 py-2 font-mono text-xs">
               {token}
             </code>
             <Button size="sm" variant="secondary" onClick={copyToken}>
@@ -96,6 +135,14 @@ export function CreateApiKeyModal({
               {copied ? t("common.copied", "Copied") : t("common.copy", "Copy")}
             </Button>
           </div>
+          {fleet && (
+            <p className="text-text-secondary text-xs">
+              {t(
+                "apiKeys.fleetTokenHint",
+                "This key has no home tenant: pick the tenant per request with the X-Tenant-Id header (REST) or the tenant argument (MCP), exactly like your own session.",
+              )}
+            </p>
+          )}
           <div className="flex justify-end">
             <Button onClick={modal.close}>{t("common.done", "Done")}</Button>
           </div>
@@ -105,11 +152,11 @@ export function CreateApiKeyModal({
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!loading && displayName.trim()) void submit();
+            if (!loading && canSubmit) void submit();
           }}
         >
           {error && (
-            <div className="rounded-lg border border-error bg-error-soft px-4 py-2 text-error text-sm">
+            <div className="border-error bg-error-soft text-error rounded-lg border px-4 py-2 text-sm">
               {error}
             </div>
           )}
@@ -120,12 +167,37 @@ export function CreateApiKeyModal({
               "apiKeys.nameHint",
               "A label to recognize this key later (e.g. the client or service that uses it).",
             )}
+            error={refusal.at("displayName", displayName.trim())}
           >
             <Input
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
               disabled={loading}
               placeholder={t("apiKeys.namePlaceholder", "External integration")}
+            />
+          </FormField>
+          <FormField
+            label={t("apiKeys.password", "Your password")}
+            required
+            description={
+              fleet
+                ? t(
+                    "apiKeys.fleetPasswordHint",
+                    "This key will act as a super admin over every tenant. Confirm with your password.",
+                  )
+                : t(
+                    "apiKeys.passwordHint",
+                    "The key acts with your authority and is never asked for a password again. Confirm with yours.",
+                  )
+            }
+            error={refusal.at("password", password)}
+          >
+            <Input
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              disabled={loading}
             />
           </FormField>
           <div className="flex justify-end gap-2">
@@ -140,7 +212,7 @@ export function CreateApiKeyModal({
             <Button
               type="submit"
               loading={loading}
-              disabled={loading || !displayName.trim()}
+              disabled={loading || !canSubmit}
             >
               {t("apiKeys.create", "Create key")}
             </Button>

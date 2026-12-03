@@ -33,7 +33,7 @@ Qualquer que seja o tier, o segmento de deploy termina quando **entrega exatamen
 2. **agents subida com as duas roles de DB** (superuser p/ bootstrap+migrate, runtime **não-superuser**) e o
    env mínimo: `PUBLIC_URL`, `JWT_SECRET`, `ENCRYPTION_KEY`, os dois pares de URL
    (`MIGRATION_DATABASE_URL` = superuser; `DATABASE_URL` + `LANGGRAPH_DATABASE_URL` = runtime),
-   `BRANDING_STORAGE_DIR`/`QUOTES_STORAGE_DIR` no volume persistente, **réplica única**. O
+   `BRANDING_STORAGE_DIR`/`DOCUMENTS_STORAGE_DIR` no volume persistente, **réplica única**. O
    `scripts/gen-onboarding-env.ts` gera os secrets + URLs; os composes
    do repo já trazem o resto.
 3. **agents acessível + `/setup` alcançável** em `${PUBLIC_URL}/setup` (o onboarding sobe com `SETUP_TOKEN_REQUIRED=false`, então o `/setup` **não pede token**; ver [`06-setup-and-mcp.md`](06-setup-and-mcp.md)).
@@ -60,3 +60,4 @@ Entregou os 5 → vá direto pra **etapa 6** (a mesma pra todos os tiers).
   serve`. Um `command:` próprio quebra o boot.
 - **agents → Chatwoot pela URL pública**: o `deployment_connect` funciona contra a URL **pública** do Chatwoot,
   sem gambiarra de rede interna (detalhe na gotcha de [`deploy-b-portainer.md`](deploy-b-portainer.md)).
+- **Chatwoot e agents na mesma rede privada, com os endereços públicos atrás de um bloqueio** (Cloudflare Access, VPN): declare o Chatwoot em `SSRF_INTERNAL_TARGETS` (env do agents, `host:porta`) e passe no `deployment_connect` a `base_url` privada do Chatwoot, `webhook_base_url` com o endereço privado do agents e `public_url` com o endereço que as pessoas abrem. No Chatwoot, `SAFE_FETCH_ALLOW_PRIVATE_NETWORK=true`. Detalhe em `docs/deploy.md`, "Chatwoot on a private network".

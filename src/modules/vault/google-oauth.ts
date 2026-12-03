@@ -1,14 +1,15 @@
 import type { PrismaClient } from "@/../generated/prisma/client";
-import { decryptJson, encryptJson } from "@/api/lib/crypto";
+import { decryptJson } from "@/api/lib/crypto";
 import basePrisma from "@/api/lib/prisma";
 import { AppError } from "@/lib/errors";
+import { fetchBounded, fetchBoundedNoBody } from "@/lib/outbound";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import {
   buildOAuthCallbackHtml,
   newNonce,
   OAUTH_CALLBACK_SCRIPT,
 } from "./oauth-core";
-import { vaultRefWhere } from "./service";
+import { persistRefreshedOAuthSecret, vaultRefWhere } from "./service";
 
 // Re-export the shared OAuth primitives under their existing names so callers of this module
 // (oauth-google.controller.ts, tests) keep importing them from here.
@@ -85,6 +86,7 @@ export function validateScopes(requested: string[]): string[] {
         `invalid Google OAuth scope: ${scope}`,
         400,
         "errors.googleOAuthInvalidScope",
+        { scope },
       );
     }
     if (!seen.has(scope)) {
@@ -103,6 +105,7 @@ export function validateScopes(requested: string[]): string[] {
       `too many Google OAuth scopes (max ${MAX_SCOPES})`,
       400,
       "errors.googleOAuthTooManyScopes",
+      { max: MAX_SCOPES },
     );
   }
   return out;
@@ -204,25 +207,30 @@ function emailFromIdToken(idToken: string | undefined): string {
 async function postToken(
   body: Record<string, string>,
 ): Promise<GoogleTokenResponse> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), TOKEN_TIMEOUT_MS);
-  let res: Response;
-  try {
-    res = await fetch(TOKEN_ENDPOINT, {
+  // One bound over the whole exchange, body included: a body read after the timer is cleared
+  // has nothing to end it if it stalls.
+  const { res, body: responseBody } = await fetchBounded(
+    TOKEN_ENDPOINT,
+    {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams(body).toString(),
-      signal: ctrl.signal,
-    });
-  } finally {
-    clearTimeout(timer);
+    },
+    { timeoutMs: TOKEN_TIMEOUT_MS },
+  );
+  let json: GoogleTokenResponse = {} as GoogleTokenResponse;
+  try {
+    json = JSON.parse(responseBody.text) as GoogleTokenResponse;
+  } catch {
+    // A body that is not JSON leaves the status as the only thing that says what happened, which
+    // is what `res.json().catch(() => ({}))` did here before.
   }
-  const json = (await res.json().catch(() => ({}))) as GoogleTokenResponse;
   if (!res.ok || json.error) {
     throw new AppError(
       `google token endpoint error: ${json.error ?? res.status}`,
       json.error === "invalid_grant" ? 400 : 502,
-      "errors.googleOAuthTokenExchangeFailed",
+      "errors.googleOAuthTokenEndpointError",
+      { reason: String(json.error ?? res.status) },
     );
   }
   return json;
@@ -280,18 +288,18 @@ export async function exchangeCodeForTokens(params: {
 // Best-effort: a failed revoke must never block disconnect (the credential is removed regardless).
 export async function revokeGoogleToken(refreshToken: string): Promise<void> {
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), TOKEN_TIMEOUT_MS);
-    try {
-      await fetch(REVOKE_ENDPOINT, {
+    // NO BODY, and that is the point rather than an omission: nothing here reads Google's answer,
+    // the disconnect AWAITS this call before removing the local tokens, and a revoke that answers
+    // its headers and then stalls its body would hold that disconnect for the whole budget.
+    await fetchBoundedNoBody(
+      REVOKE_ENDPOINT,
+      {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ token: refreshToken }).toString(),
-        signal: ctrl.signal,
-      });
-    } finally {
-      clearTimeout(timer);
-    }
+      },
+      { timeoutMs: TOKEN_TIMEOUT_MS },
+    );
   } catch {
     // swallow — disconnect proceeds regardless.
   }
@@ -316,9 +324,9 @@ export async function ensureFreshGoogleAccessToken(
     });
     if (!entry) {
       throw new AppError(
-        `google_oauth credential ${entryId} not found`,
+        "google_oauth credential not found",
         404,
-        "errors.googleOAuthNotConnected",
+        "errors.googleOAuthCredentialNotFound",
       );
     }
     if (entry.kind !== "google_oauth") {
@@ -354,7 +362,7 @@ export async function ensureFreshGoogleAccessToken(
     throw new AppError(
       "google refresh response missing access_token",
       502,
-      "errors.googleOAuthTokenExchangeFailed",
+      "errors.googleOAuthRefreshFailed",
     );
   }
 
@@ -367,12 +375,10 @@ export async function ensureFreshGoogleAccessToken(
     scopes: json.scope ? json.scope.split(/\s+/).filter(Boolean) : cred.scopes,
   };
 
-  await runScopedOn(base, ctx, async (db) => {
-    await db.vaultEntry.updateMany({
-      where: vaultRefWhere(ref),
-      data: { secret: encryptJson(refreshed) },
-    });
-  });
+  // Through the seam, not straight at the column: see `persistRefreshedOAuthSecret`, which writes
+  // the same blob and records a row ONLY when the durable half moved (a rotated refresh token, or
+  // scopes the grant changed upstream). A renewed access token on its own is bookkeeping.
+  await persistRefreshedOAuthSecret(ctx, entryId, refreshed, base);
 
   return refreshed.accessToken as string;
 }

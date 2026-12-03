@@ -2,20 +2,22 @@ import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu";
 import { Check, ChevronDown, Pencil, Plus } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { BusinessHoursForm } from "@/client/components/BusinessHoursForm";
+import {
+  BusinessHoursForm,
+  type ScheduleException,
+} from "@/client/components/BusinessHoursForm";
 import { Button } from "@/client/components/Button";
 import { Modal, useModalController } from "@/client/components/Modal";
-import {
-  formatWindowsSummary,
-  type WindowSpec,
-} from "@/client/lib/schedulePreview";
 import { formatTimezoneLabel } from "@/client/lib/timezones";
 import { cn } from "@/client/lib/utils";
+import { formatWindowsSummary } from "@/modules/business-hours/announce";
+import type { WindowSpec } from "@/modules/business-hours/hours";
 
 export type ScheduleOption = {
   id: string;
   name: string;
   windows: WindowSpec[];
+  exceptions: ScheduleException[];
   timezone: string;
 };
 
@@ -35,9 +37,11 @@ type Props = {
 
 function ScheduleSummary({
   windows,
+  exceptions,
   timezone,
 }: {
   windows: WindowSpec[];
+  exceptions: ScheduleException[];
   timezone: string;
 }) {
   const { t, i18n } = useTranslation();
@@ -46,9 +50,15 @@ function ScheduleSummary({
     t("schedule.noWindows", "No windows"),
     i18n.language,
   );
+  // The count, not the dates: the summary line is one truncated row, and what the operator needs from
+  // it is whether this schedule has a second dimension at all before opening the editor.
+  const extra =
+    exceptions.length > 0
+      ? ` · ${t("schedule.exceptionCount", "{{count}} exception", { count: exceptions.length })}`
+      : "";
   return (
     <span className="truncate">
-      {`${summary} · ${formatTimezoneLabel(timezone)}`}
+      {`${summary} · ${formatTimezoneLabel(timezone)}${extra}`}
     </span>
   );
 }
@@ -81,16 +91,17 @@ export function SchedulePicker({
             type="button"
             disabled={disabled}
             aria-label={ariaLabel}
-            className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-border bg-bg-tertiary py-2 pr-3 pl-3 text-left focus:border-border-focus focus:outline-none disabled:opacity-60"
+            className="border-border-hover bg-bg-tertiary focus:border-border-focus focus:ring-accent-soft flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-md border py-1 pr-2.5 pl-2.5 text-left transition-colors focus:ring-2 focus:outline-none disabled:opacity-60"
           >
             <div className="flex min-w-0 flex-1 flex-col">
-              <span className="truncate text-sm text-text-primary">
+              <span className="text-text-primary truncate text-sm">
                 {selected ? selected.name : emptyLabel}
               </span>
-              <span className="truncate text-text-muted text-xs">
+              <span className="text-text-muted truncate text-xs">
                 {selected ? (
                   <ScheduleSummary
                     windows={selected.windows}
+                    exceptions={selected.exceptions}
                     timezone={selected.timezone}
                   />
                 ) : (
@@ -100,7 +111,7 @@ export function SchedulePicker({
             </div>
             <ChevronDown
               aria-hidden="true"
-              className="h-4 w-4 shrink-0 text-text-muted"
+              className="text-text-muted h-4 w-4 shrink-0"
             />
           </button>
         </DropdownMenuPrimitive.Trigger>
@@ -113,7 +124,7 @@ export function SchedulePicker({
               zIndex: "calc(var(--z-modal) + 5)",
               minWidth: "var(--radix-dropdown-menu-trigger-width)",
             }}
-            className="data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 max-h-72 overflow-y-auto rounded-lg border border-border bg-bg-secondary p-1 shadow-lg data-[state=closed]:animate-out data-[state=open]:animate-in"
+            className="data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 border-border bg-bg-secondary data-[state=closed]:animate-out data-[state=open]:animate-in max-h-72 overflow-y-auto rounded-lg border p-1 shadow-lg"
           >
             {/* Empty / default option */}
             <DropdownMenuPrimitive.Item
@@ -123,7 +134,7 @@ export function SchedulePicker({
               <div className="flex min-w-0 flex-1 flex-col">
                 <span className="truncate text-sm">{emptyLabel}</span>
                 {emptySummary && (
-                  <span className="truncate text-text-muted text-xs">
+                  <span className="text-text-muted truncate text-xs">
                     {emptySummary}
                   </span>
                 )}
@@ -144,9 +155,10 @@ export function SchedulePicker({
               >
                 <div className="flex min-w-0 flex-1 flex-col">
                   <span className="truncate text-sm">{s.name}</span>
-                  <span className="truncate text-text-muted text-xs">
+                  <span className="text-text-muted truncate text-xs">
                     <ScheduleSummary
                       windows={s.windows}
+                      exceptions={s.exceptions}
                       timezone={s.timezone}
                     />
                   </span>
@@ -160,7 +172,7 @@ export function SchedulePicker({
               </DropdownMenuPrimitive.Item>
             ))}
 
-            <DropdownMenuPrimitive.Separator className="my-1 h-px bg-border" />
+            <DropdownMenuPrimitive.Separator className="bg-border my-1 h-px" />
             <DropdownMenuPrimitive.Item
               className={itemCls}
               onSelect={() => createModal.open()}
@@ -215,6 +227,7 @@ export function SchedulePicker({
                   name: selected.name,
                   timezone: selected.timezone,
                   windows: selected.windows,
+                  exceptions: selected.exceptions,
                 }
               : undefined
           }

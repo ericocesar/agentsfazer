@@ -1,5 +1,5 @@
 import mammoth from "mammoth";
-import { getDocumentProxy, extractText as unpdfExtractText } from "unpdf";
+import { extractText as unpdfExtractText } from "unpdf";
 import { AppError } from "@/lib/errors";
 
 export const SUPPORTED_EXTENSIONS = [
@@ -53,14 +53,17 @@ export async function extractText(file: FileInput): Promise<{ text: string }> {
       `Unsupported file type: ${extension || mime}`,
       415,
       "errors.unsupportedFileType",
+      { type: extension || mime },
     );
   }
 
   let text: string;
 
   if (isPdf) {
-    const proxy = await getDocumentProxy(file.bytes);
-    const result = await unpdfExtractText(proxy, { mergePages: true });
+    // Pass THE BYTES, not a proxy from `getDocumentProxy`: unpdf's `withDocument` only destroys
+    // a document it created, so a caller-supplied proxy would stay alive for the life of the process
+    // (the same ownership trap as the HEIC conversion in `modules/vision/convert`).
+    const result = await unpdfExtractText(file.bytes, { mergePages: true });
     // unpdf returns { text: string } or { text: string[] } depending on mergePages
     const raw = Array.isArray(result.text)
       ? result.text.join("\n")
@@ -71,6 +74,7 @@ export async function extractText(file: FileInput): Promise<{ text: string }> {
         "No extractable text found in PDF",
         422,
         "errors.noExtractableText",
+        { kind: "PDF" },
       );
     }
   } else if (isDocx) {
@@ -80,9 +84,10 @@ export async function extractText(file: FileInput): Promise<{ text: string }> {
     text = normalize(result.value);
     if (!text) {
       throw new AppError(
-        "No extractable text found in document",
+        "No extractable text found in DOCX",
         422,
         "errors.noExtractableText",
+        { kind: "DOCX" },
       );
     }
   } else {

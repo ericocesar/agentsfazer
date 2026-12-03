@@ -1,3 +1,4 @@
+import { ZodError } from "zod";
 import type { PrismaClient } from "@/../generated/prisma/client";
 import {
   setBrandingAsset,
@@ -6,13 +7,14 @@ import {
 import {
   ALLOWED_ASSET_TYPES,
   ASSET_MAX_BYTES,
+  assertBrandingColorsUpdatable,
   type ColorUpdate,
   getGlobalBranding,
 } from "@/api/features/branding/branding.service";
 import basePrisma from "@/api/lib/prisma";
 import { updateTenant } from "@/api/v1/tenants.admin.service";
-import { getTenant } from "@/api/v1/tenants.service";
-import config from "@/config";
+import { assertTenantUpdatable, getTenant } from "@/api/v1/tenants.service";
+import { parseDbId } from "@/lib/db-id";
 import { AppError } from "@/lib/errors";
 import {
   asSuperAdminOn,
@@ -23,28 +25,65 @@ import {
 import {
   type BehaviorSettingsPatch,
   mergeBehaviorSettings,
+  mergeBlock,
   readBehaviorSettings,
 } from "@/modules/agents/behavior-settings";
-import { getAgent, listAgents, updateAgent } from "@/modules/agents/service";
-import { type AuditEntry, recordAudit } from "@/modules/audit/service";
+import { configHealthAfterWrite } from "@/modules/agents/config-health-read";
 import {
+  credRefSlot,
+  SETTINGS_CREDENTIAL_PATHS,
+} from "@/modules/agents/credential-paths";
+import {
+  assertCredentialRefsUsable,
+  assertDecisionActionArgsUsable,
+  assertPromptSize,
+  assertReferenceKnowledgeBasesUsable,
+  assertResolveLabelsNotProtected,
+  assertSettingsClosedValues,
+  assertSettingsContactAuthRule,
+  assertSettingsContactFields,
+  assertSettingsDebugWindow,
+  assertSettingsModelFallback,
+  assertSettingsProtectedLabels,
+  assertSettingsRemovedFields,
+  assertSettingsRetiredLabelKeys,
+  assertSettingsReviseToolCalls,
+  assertSettingsTextSizes,
+  assertSettingsToolPreconditions,
+  getAgent,
+  listAgents,
+  updateAgent,
+} from "@/modules/agents/service";
+import { BEHAVIOR_PATCH_SHAPE } from "@/modules/agents/settings-schema";
+import { type AuditEntry, recordAudit } from "@/modules/audit/service";
+import type { LoadChatwootClientDeps } from "@/modules/chatwoot/instance";
+import type { ListAccountsDeps } from "@/modules/chatwoot/management";
+import { readDebugModes } from "@/modules/flowlog/debug-mode";
+import {
+  assertServiceWindowTemplatesUsable,
+  assertSettingsServiceWindow,
+} from "@/modules/service-window/save";
+import { getTenantSettings } from "@/modules/tenant-settings/service";
+import { getSecretType } from "@/modules/vault/secret-types";
+import {
+  assertPendingVaultEntryCreatable,
+  assertVaultNameAvailable,
   createPendingVaultEntry,
   isVaultIdRef,
   resolveVaultRefByName,
   tryResolveVaultSecret,
   vaultNameByRef,
 } from "@/modules/vault/service";
+import { keepCallsSystemFields } from "@/modules/voice-call/settings";
+import { vaultCreateUrl, vaultFillUrl } from "./console-links";
 import { hasScope, type VerifiedToken } from "./oauth/tokens";
 
-// MCP write tools — the privileged half of the MCP surface, gated by the hardened-spec guardrails:
-//   - scope: mcp:write is REQUIRED (the token's role already filtered scopes at /authorize);
-//   - tenant fence: the token MUST be scoped to a tenant (a tenant-less SUPER_ADMIN token cannot
-//     write blind — it must target a tenant), and the write is fenced to that tenant by RLS/
-//     asSuperAdmin (the tool args never carry a tenant — anti-IDOR);
-//   - dry-run by DEFAULT: every tool previews a field-level diff and applies NOTHING unless the
-//     caller passes dry_run:false explicitly (preview-before-apply);
-//   - audit: a successful apply appends an AuditLog row (actorType "mcp"), before/after
-//     allowlist-projected and length-bounded (never the raw model config / secrets).
+// MCP write tools, the privileged half of the MCP surface (docs/mcp.md):
+//   - scope: mcp:write is REQUIRED;
+//   - tenant fence: the token MUST target a tenant, and the write is fenced to it by RLS/
+//     asSuperAdmin (the tool args never carry a tenant: anti-IDOR);
+//   - dry-run by DEFAULT: nothing is applied unless the caller passes dry_run:false;
+//   - audit: a successful apply appends an AuditLog row, allowlist-projected and length-bounded.
 
 export type WriteResult =
   | { ok: true; data: Record<string, unknown> }
@@ -58,6 +97,27 @@ export const err = (error: string): WriteResult => ({ ok: false, error });
 
 export interface WriteDeps {
   base?: PrismaClient;
+  // NOTE: injectable Chatwoot client factory, for the writes whose PREVIEW calls Chatwoot rather
+  // than answering from its arguments (`inbox_remove`: the write refuses a live inbox, so a preview
+  // that cannot ask would approve what the apply rejects). Defaults to the real SSRF-validated one.
+  makeClient?: LoadChatwootClientDeps["makeClient"];
+  // NOTE: injectable account-list probe, for the same reason: `deployment_set_accounts` checks its
+  // input against the accounts the deployment reports, and a preview that cannot reach that list
+  // would approve ids the apply refuses.
+  fetchProfile?: ListAccountsDeps["fetchProfile"];
+  // NOTE: injectable account read, for the identity `deployment_set_accounts` checks claims by.
+  fetchAccount?: ListAccountsDeps["fetchAccount"];
+}
+
+// The one id parser for every MCP surface, read and write alike. `BigInt("")` is 0n and
+// `BigInt(" 17 ")` is 17n, so a mistyped id would become a VALID id for some other row, and a write
+// would edit that one. An id is a run of digits or a mistake worth reporting.
+export function parseMcpId(raw: string, label: string): bigint | WriteResult {
+  // Range as well as spelling. `BigInt` is arbitrary precision, so an id past 2^63-1 parses here and
+  // is refused by POSTGRES when the query binds it — a tool call that answers with a database error
+  // instead of "invalid <label>". `parseDbId` holds both halves; see lib/db-id.ts.
+  const id = parseDbId(raw);
+  return id === null ? err(`invalid ${label}`) : id;
 }
 
 // Field-level diff: only keys whose JSON projection changed appear (before → after).
@@ -74,22 +134,12 @@ export function diffFields(
   return out;
 }
 
-const AUDIT_STR_MAX = 4000;
-
-// Bound string sizes in the audit projection (a system prompt can be tens of KB).
-export function truncForAudit(v: unknown): unknown {
-  if (typeof v === "string") {
-    return v.length > AUDIT_STR_MAX
-      ? `${v.slice(0, AUDIT_STR_MAX)}…[truncated]`
-      : v;
-  }
-  if (Array.isArray(v)) return v.map(truncForAudit);
-  if (v && typeof v === "object") {
-    const o: Record<string, unknown> = {};
-    for (const [k, val] of Object.entries(v)) o[k] = truncForAudit(val);
-    return o;
-  }
-  return v;
+// Service-layer ZodErrors must surface as a tool result (err), never bubble raw into the
+// MCP SDK's generic exception envelope.
+function zodIssuesMessage(e: ZodError): string {
+  return `validation failed: ${e.issues
+    .map((i) => `${i.path.map(String).join(".") || "value"}: ${i.message}`)
+    .join("; ")}`;
 }
 
 export function ctxOf(principal: VerifiedToken): TenantContext {
@@ -97,6 +147,10 @@ export function ctxOf(principal: VerifiedToken): TenantContext {
     tenantId: principal.tenantId,
     userId: principal.userId,
     role: principal.role,
+    // The door, carried on the context so the SERVICE can attribute the row it writes. Every tool
+    // here used to pass `actorType: "mcp"` to its own audit call one layer up; a service reached
+    // through this context would otherwise record the operator as a browser session.
+    actorType: "mcp",
   };
 }
 
@@ -133,11 +187,40 @@ export function adminGate(
 
 // Read gate: mcp:read scope present AND a tenant target. Tenant-scoped reads need the same fence as
 // writes (a tenant-less SUPER_ADMIN token must target a tenant), but only the read scope.
+//
+// `requireTenant: false` is for the read that names its OWN trail instead of a tenant's: `audit_list`
+// with `scope=fleet|all` reads the rows keyed to no tenant, so a target is not merely unnecessary
+// there, it is a value the read has nowhere to put -- and on a deployment with no tenants at all,
+// demanding one would make those rows unreadable from MCP. The default is unchanged, so every other
+// caller keeps the fence; the role check that actually guards the wider trails is `listAudit`'s own.
 export function readGate(
   principal: VerifiedToken,
+  opts: { requireTenant?: boolean } = {},
 ): TenantContext | WriteResult {
   if (!hasScope(principal, "mcp:read")) {
     return err("insufficient_scope: this tool requires the mcp:read scope");
+  }
+  if (opts.requireTenant !== false && principal.tenantId === null) {
+    return err(
+      "no tenant target: the token must be scoped to a tenant (a SUPER_ADMIN must target one)",
+    );
+  }
+  return ctxOf(principal);
+}
+
+// The gate for a tool that serves an AUTHORING CONTRACT: `code_tool_schema` and
+// `document_template_schema`. Both are constants, both are named by a write tool's description as
+// the place the contract lives, and `filterScopes` (api/v1/mcp-oauth.controller.ts) grants exactly
+// the scopes a client asked for, so a token holding `mcp:write` and not `mcp:read` is a real token.
+// Gating these on read alone points that client at a tool it can neither list nor call, which is the
+// whole cost of having moved the contract out of the create description.
+export function authoringGate(
+  principal: VerifiedToken,
+): TenantContext | WriteResult {
+  if (!hasScope(principal, "mcp:read") && !hasScope(principal, "mcp:write")) {
+    return err(
+      "insufficient_scope: this tool requires the mcp:read or mcp:write scope",
+    );
   }
   if (principal.tenantId === null) {
     return err(
@@ -163,13 +246,8 @@ export async function recordMcpAudit(
 // ── secret-by-reference helpers (the binding rule: no raw secret ever crosses the model) ──
 //
 // MCP tools speak vault entry NAMES; nothing accepts a raw secret value as an argument nor returns
-// one. consoleUrl builds an out-of-band link the operator follows in the browser when a credential
-// must be created or a generated secret revealed.
-
-export function consoleUrl(path: string): string {
-  const baseUrl = config.publicUrl.replace(/\/+$/, "");
-  return `${baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
-}
+// one. `console-links.ts` builds the out-of-band link the operator follows in the browser when a
+// credential must be created or a generated secret revealed.
 
 // Resolution outcome for a credential argument: either a stable `vault:<id>` ref to store, or a
 // WriteResult to short-circuit the tool with (an explicit error, or a graceful "create it first"
@@ -201,7 +279,7 @@ export async function resolveSecretRef(
       fail: ok({
         needsCredential: true,
         message: `No vault entry named "${nameOrRef}". Create it in the console (the secret value is never passed through this tool), then retry.`,
-        createAt: consoleUrl("/vault"),
+        createAt: vaultCreateUrl(ctx.tenantId),
       }),
     };
   }
@@ -214,7 +292,7 @@ export async function resolveSecretRef(
   }
   // A PENDING entry (resolution.pending) intentionally resolves normally: callers may wire config to a
   // reference whose secret is not filled yet (the whole point of credential_create). The "fill it"
-  // alert is surfaced by configHealth + the vault list, not by failing the wiring here.
+  // alert is surfaced by config-health + the vault list, not by failing the wiring here.
   return { ref: resolution.ref };
 }
 
@@ -255,7 +333,7 @@ export interface CredentialCreateArgs {
 // for the operator to fill the secret in the console. The binding rule holds — this tool NEVER
 // receives a secret value. The pending entry can be referenced by other write tools immediately
 // (resolveSecretRef resolves it), but it resolves as "missing" at runtime until filled; the vault
-// list and the agent editor (configHealth) flag the pending state so the operator knows to complete it.
+// list and the agent editor (config-health) flag the pending state so the operator knows to complete it.
 export async function credentialCreate(
   principal: VerifiedToken,
   args: CredentialCreateArgs,
@@ -266,16 +344,39 @@ export async function credentialCreate(
   if ("ok" in ctx) return ctx;
 
   const kind = args.kind ?? "generic";
+  const fillHint = getSecretType(kind)?.fillHint;
   const preview = {
     name: args.name,
     kind,
     status: "pending",
     baseUrl: args.base_url ?? null,
     paramName: args.param_name ?? null,
+    ...(fillHint ? { fillHint } : {}),
   };
 
   // dry-run is the default: create ONLY when dry_run is explicitly false.
   if (args.dry_run !== false) {
+    // NOTE: everything `createPendingVaultEntry` decides about its input (the name, the kind
+    // against the catalog, connect-flow kinds that cannot be pending, a required base URL, an
+    // unused param name), asked through the same pure function the core uses, so the two verdicts
+    // cannot drift.
+    try {
+      const { name, kind } = assertPendingVaultEntryCreatable({
+        name: args.name,
+        kind: args.kind ?? null,
+        baseUrl: args.base_url ?? null,
+        paramName: args.param_name ?? null,
+      });
+      // ADVISORY, and the only preflight here that is. See `assertVaultNameAvailable`: it reads
+      // outside the write's transaction, so it answers the collision the operator already made,
+      // not a reservation. It takes the pair the line above NORMALIZED, since that is what the
+      // uniqueness is on.
+      await assertVaultNameAvailable(ctx, name, kind, base);
+    } catch (e) {
+      if (e instanceof AppError) return err(e.message);
+      if (e instanceof ZodError) return err(zodIssuesMessage(e));
+      throw e;
+    }
     return ok({ dryRun: true, target: "vault:new", preview });
   }
 
@@ -290,15 +391,6 @@ export async function credentialCreate(
       },
       base,
     );
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.credential_create",
-      target: ref,
-      // No secret exists yet — the audit projection carries only the reference metadata.
-      before: {},
-      after: { name: args.name, kind, status: "pending" },
-    });
     return ok({
       dryRun: false,
       applied: true,
@@ -306,10 +398,12 @@ export async function credentialCreate(
       name: args.name,
       kind,
       status: "pending",
-      fillAt: consoleUrl(`/resources/vault?fill=${id}`),
+      fillAt: vaultFillUrl(ctx.tenantId, id),
+      ...(fillHint ? { fillHint } : {}),
     });
   } catch (e) {
     if (e instanceof AppError) return err(e.message);
+    if (e instanceof ZodError) return err(zodIssuesMessage(e));
     throw e;
   }
 }
@@ -331,14 +425,13 @@ export async function promptSet(
   const ctx = gate(principal);
   if ("ok" in ctx) return ctx;
 
-  let agentId: bigint;
-  try {
-    agentId = BigInt(args.agent_id);
-  } catch {
-    return err("invalid agent_id");
-  }
+  const agentId = parseMcpId(args.agent_id, "agent_id");
+  if (typeof agentId !== "bigint") return agentId;
 
   try {
+    // NOTE: checked here (not only inside updateAgent) so the DRY-RUN path enforces the cap too —
+    // a preview must never claim a diff the apply would reject.
+    assertPromptSize(args.system_prompt);
     const current = await getAgent(ctx, agentId, base);
     const beforeProj = { systemPrompt: current.systemPrompt };
     const afterProj = { systemPrompt: args.system_prompt };
@@ -350,23 +443,11 @@ export async function promptSet(
       return ok({ dryRun: true, target, diff });
     }
 
-    const updated = await updateAgent(
-      ctx,
-      agentId,
-      { systemPrompt: args.system_prompt },
-      base,
-    );
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.prompt_set",
-      target,
-      before: truncForAudit(beforeProj),
-      after: truncForAudit({ systemPrompt: updated.systemPrompt }),
-    });
+    await updateAgent(ctx, agentId, { systemPrompt: args.system_prompt }, base);
     return ok({ dryRun: false, applied: true, target, diff });
   } catch (e) {
     if (e instanceof AppError) return err(e.message);
+    if (e instanceof ZodError) return err(zodIssuesMessage(e));
     throw e;
   }
 }
@@ -391,12 +472,32 @@ export async function agentList(
     });
   } catch (e) {
     if (e instanceof AppError) return err(e.message);
+    if (e instanceof ZodError) return err(zodIssuesMessage(e));
     throw e;
   }
 }
 
 export interface AgentSettingsGetArgs {
   agent_id: string;
+}
+
+// The read returns what the write accepts, down to the field: three guardrail fields do nothing
+// under `input` and the write refuses them, so returning them would hand back a document the next
+// `agent_settings_set` rejects. Projected here, not in the reader, so the console and the runtime
+// keep their uniform shape (pinned by tests/modules/agent-settings-mcp-parity.test.ts).
+function dropOutputOnlyInputFields(
+  settings: ReturnType<typeof readBehaviorSettings>,
+): ReturnType<typeof readBehaviorSettings> {
+  const { promptAdherence, answerRelevance, ...checks } =
+    settings.guardrails.input.checks;
+  const { generationPrompt, ...input } = settings.guardrails.input;
+  return {
+    ...settings,
+    guardrails: {
+      ...settings.guardrails,
+      input: { ...input, checks } as typeof settings.guardrails.input,
+    },
+  };
 }
 
 // agent_settings_get: the normalized per-agent BEHAVIOR config (debounce/stt/tts/split/
@@ -411,40 +512,43 @@ export async function agentSettingsGet(
   const ctx = readGate(principal);
   if ("ok" in ctx) return ctx;
 
-  let agentId: bigint;
-  try {
-    agentId = BigInt(args.agent_id);
-  } catch {
-    return err("invalid agent_id");
-  }
+  const agentId = parseMcpId(args.agent_id, "agent_id");
+  if (typeof agentId !== "bigint") return agentId;
 
   try {
     const agent = await getAgent(ctx, agentId, base);
-    const settings = readBehaviorSettings(agent.settings);
-    // The MCP contract speaks NAMES: project the stored `vault:<id>` refs back to entry names.
-    if (settings.stt.credentialRef) {
-      settings.stt = {
-        ...settings.stt,
-        credentialRef: await vaultNameByRef(
-          ctx,
-          settings.stt.credentialRef,
-          base,
-        ),
-      };
+    const settings = dropOutputOnlyInputFields(
+      readBehaviorSettings(agent.settings),
+    );
+    // The MCP contract speaks NAMES: project the stored `vault:<id>` refs back to entry names, over
+    // the same (block, field) list the write path resolves them from.
+    for (const { path } of SETTINGS_CREDENTIAL_PATHS) {
+      const slot = credRefSlot(
+        settings as unknown as Record<string, unknown>,
+        path,
+      );
+      const ref = slot?.holder[slot.key];
+      if (slot && typeof ref === "string" && ref) {
+        slot.holder[slot.key] = await vaultNameByRef(ctx, ref, base);
+      }
     }
-    if (settings.tts.credentialRef) {
-      settings.tts = {
-        ...settings.tts,
-        credentialRef: await vaultNameByRef(
-          ctx,
-          settings.tts.credentialRef,
-          base,
-        ),
-      };
-    }
-    return ok({ agentId: agent.id, settings });
+    // The unified debug-mode warning, including the tenant-level switch that lives on another
+    // surface; one extra read here avoids a second copy of the condition.
+    const debugModes = readDebugModes(
+      agent.settings,
+      await getTenantSettings(ctx, base),
+    );
+    return ok({
+      agentId: agent.id,
+      settings,
+      debugModes: {
+        ...debugModes,
+        fullDetailUntil: debugModes.fullDetailUntil?.toISOString() ?? null,
+      },
+    });
   } catch (e) {
     if (e instanceof AppError) return err(e.message);
+    if (e instanceof ZodError) return err(zodIssuesMessage(e));
     throw e;
   }
 }
@@ -468,30 +572,32 @@ export async function agentSettingsSet(
   const ctx = gate(principal);
   if ("ok" in ctx) return ctx;
 
-  let agentId: bigint;
-  try {
-    agentId = BigInt(args.agent_id);
-  } catch {
-    return err("invalid agent_id");
-  }
+  const agentId = parseMcpId(args.agent_id, "agent_id");
+  if (typeof agentId !== "bigint") return agentId;
 
+  // The keys come FROM THE SCHEMA, not from a list beside it, so a block published in the
+  // schema cannot be dropped here; the refusal below names the same set. The cast is safe: `args`
+  // was parsed against `BEHAVIOR_PATCH_SHAPE`, the shape that defines `patch`'s own type.
   const patch: BehaviorSettingsPatch = {};
-  if (args.debounce !== undefined) patch.debounce = args.debounce;
-  if (args.stt !== undefined) patch.stt = args.stt;
-  if (args.tts !== undefined) patch.tts = args.tts;
-  if (args.vision !== undefined) patch.vision = args.vision;
-  if (args.split !== undefined) patch.split = args.split;
-  if (args.serviceWindow !== undefined)
-    patch.serviceWindow = args.serviceWindow;
-  if (args.grounding !== undefined) patch.grounding = args.grounding;
-  if (args.followUp !== undefined) patch.followUp = args.followUp;
-  if (args.handoff !== undefined) patch.handoff = args.handoff;
-  if (args.limits !== undefined) patch.limits = args.limits;
-  if (args.channelRedirect !== undefined)
-    patch.channelRedirect = args.channelRedirect;
+  const patchable = Object.keys(
+    BEHAVIOR_PATCH_SHAPE,
+  ) as (keyof BehaviorSettingsPatch)[];
+  for (const key of patchable) {
+    const value = (args as unknown as Record<string, unknown>)[key];
+    if (value !== undefined) {
+      (patch as Record<string, unknown>)[key] = value;
+    }
+  }
+  // NOTE: a `__proto__` key is lost before this function runs (zod's loose-object rebuild in the
+  // SDK's argument parse drops it), so it cannot be refused by name. No stored bag can hold one
+  // either, so there is nothing to delete; docs/mcp.md has the reasoning and the tests that pin it.
   if (Object.keys(patch).length === 0) {
+    // `filter`, not `slice`: the astral-cap sweep reads every bare `.slice(` in src/ as a possible
+    // surrogate cut, and a list of keys is not worth an entry in that registry.
+    const last = patchable.at(-1);
+    const rest = patchable.filter((k) => k !== last);
     return err(
-      "no updatable fields provided (debounce, stt, tts, vision, split, serviceWindow, followUp, handoff, limits, channelRedirect and/or grounding)",
+      `no updatable fields provided (${rest.join(", ")} and/or ${last})`,
     );
   }
 
@@ -500,41 +606,149 @@ export async function agentSettingsSet(
     // A `vault:<id>` ref is validated directly; a plain name goes through resolveVaultRefByName
     // so ambiguity (multiple kinds sharing the same name) surfaces as an explicit error rather
     // than a silent wrong-entry selection.
-    for (const key of ["stt", "tts", "vision"] as const) {
-      const block = patch[key];
-      if (
-        block &&
-        typeof block.credentialRef === "string" &&
-        block.credentialRef
-      ) {
-        const raw = block.credentialRef;
-        if (isVaultIdRef(raw)) {
+    // NOTE: PATHS, not one field per block: `tts` carries a second credential for the speech
+    // normalizer's own model, and `memory` carries one two levels down, on `compaction`. A loop that
+    // only knows `credentialRef`, or that only looks one level deep, lets those through as raw names
+    // — which then fail to resolve at turn time instead of here.
+    for (const { path } of SETTINGS_CREDENTIAL_PATHS) {
+      // Re-read inside the loop: two fields of the same block are rewritten in sequence.
+      const slot = credRefSlot(patch as Record<string, unknown>, path);
+      const value = slot?.holder[slot.key];
+      if (slot && typeof value === "string" && value) {
+        if (isVaultIdRef(value)) {
           // Caller passed a stable ref directly — just validate it resolves in this tenant.
-          const name = await vaultNameByRef(ctx, raw, base);
-          if (!name) return err(`credential ref "${raw}" not found`);
+          const name = await vaultNameByRef(ctx, value, base);
+          if (!name) return err(`credential ref "${value}" not found`);
           // Store as-is (already in vault:<id> form).
         } else {
-          const resolution = await resolveVaultRefByName(ctx, raw, null, base);
+          const resolution = await resolveVaultRefByName(
+            ctx,
+            value,
+            null,
+            base,
+          );
           if (resolution.status === "not_found") {
-            return err(`credential "${raw}" not found`);
+            return err(`credential "${value}" not found`);
           }
           if (resolution.status === "ambiguous") {
             const typeList = resolution.kinds.join(", ");
             return err(
-              `credential "${raw}" is ambiguous (types: ${typeList}); pass the vault:<id> ref or rename one of the entries`,
+              `credential "${value}" is ambiguous (types: ${typeList}); pass the vault:<id> ref or rename one of the entries`,
             );
           }
-          patch[key] = { ...block, credentialRef: resolution.ref };
+          slot.holder[slot.key] = resolution.ref;
         }
       }
     }
     const current = await getAgent(ctx, agentId, base);
-    const before = readBehaviorSettings(current.settings);
+    const before = dropOutputOnlyInputFields(
+      readBehaviorSettings(current.settings),
+    );
+    // On the PATCH, before the merge: mergeBehaviorSettings re-reads each touched block through its
+    // typed reader, so by the time the merged bag exists an over-cap note has already been clamped
+    // and there is nothing left to refuse. Before the dry run too, not only before the apply — a
+    // preview that promises a write the apply would refuse is worse than no preview. Against the
+    // stored bag, so re-sending a legacy value untouched is not a refusal.
+    assertSettingsTextSizes(patch, current.settings);
+    assertSettingsDebugWindow(patch, current.settings);
+    assertSettingsModelFallback(patch, current.settings, "merge");
+    // NOTE: on the PATCH and before the merge, as above, and also because this reader is a FILTER:
+    // a condition that does not parse is DROPPED, so after the merge the call would answer ok
+    // having replaced a working guard with nothing.
+    assertSettingsToolPreconditions(patch, current.settings);
+    // NOTE: same reason: the contactAuth reader drops a rule it cannot parse.
+    assertSettingsContactAuthRule(patch, current.settings);
+    // NOTE: same reason (the reader drops a writable field outside context), but asked of the block as
+    // it will be stored: a patch naming only `writable` is checked against the stored `context`.
+    if (patch.contactFields) {
+      const stored = (current.settings as Record<string, unknown> | null)
+        ?.contactFields;
+      assertSettingsContactFields(
+        {
+          contactFields: {
+            ...(stored && typeof stored === "object" ? stored : {}),
+            ...patch.contactFields,
+          },
+        },
+        current.settings,
+      );
+    }
+    // NOTE: same reason: `mergeBehaviorSettings` normalizes through readers that no longer know the
+    // retired taxonomy keys, so they would vanish and both halves answer ok for configuration that
+    // does nothing. Asked of the PATCH, the only place the key still exists.
+    assertSettingsRetiredLabelKeys(patch);
+    assertSettingsRemovedFields(patch);
+    // NOTE: same reason: the service window's reader drops an unknown kind, a bad offset and a
+    // malformed choice, so after the merge `templates.followup: { name: "" }` would remove the
+    // override and answer ok.
+    if (patch.serviceWindow) {
+      const stored = (current.settings as Record<string, unknown> | null)
+        ?.serviceWindow;
+      assertSettingsServiceWindow(
+        {
+          serviceWindow: mergeBlock(
+            stored && typeof stored === "object"
+              ? (stored as Record<string, unknown>)
+              : {},
+            patch.serviceWindow as Record<string, unknown>,
+          ),
+        },
+        current.settings,
+      );
+    }
+    assertSettingsProtectedLabels(patch, current.settings);
+    // A delay's range follows its unit, which the arguments cannot publish and a patch may name only
+    // half of: asked of the raw block before the merge, whose readers would clamp `40` under a stored
+    // `days` to 30 and answer ok.
+    for (const block of [
+      "followUp",
+      "snoozedFollowUp",
+      "channelRedirect",
+    ] as const) {
+      if (patch[block] === undefined) continue;
+      const stored = (current.settings as Record<string, unknown> | null)?.[
+        block
+      ];
+      assertSettingsClosedValues(
+        {
+          [block]: {
+            ...(stored && typeof stored === "object" ? stored : {}),
+            ...patch[block],
+          },
+        },
+        current.settings,
+      );
+    }
     const nextBag = mergeBehaviorSettings(
       (current.settings ?? {}) as Record<string, unknown>,
       patch,
     );
-    const afterPreview = readBehaviorSettings(nextBag);
+    // The server-owned id on the voice provider, as the apply keeps it (`updateAgent`): the preview's
+    // diff would otherwise promise a change the write ignores.
+    keepCallsSystemFields(nextBag, current.settings);
+    // On the MERGED bag, not the patch: fields merge within a block, so a stored fence survives a
+    // patch that touches the same block, and the preview must refuse what the apply would.
+    assertResolveLabelsNotProtected(nextBag);
+    // The blocks refined only whole (monitoring's decisions block, guardrails' classifier against
+    // its actions) are asked merged here, where the preview can refuse what the apply's write
+    // boundary would.
+    for (const block of ["monitoring", "guardrails"] as const) {
+      if (patch[block] !== undefined) {
+        assertSettingsClosedValues(
+          { [block]: nextBag[block] },
+          current.settings,
+        );
+      }
+    }
+    // The rewrite's cap against the agent's turn limit, which may come from the stored bag or this
+    // same patch: only the merged bag holds both.
+    assertSettingsReviseToolCalls(nextBag, current.settings);
+    // PROJECTED, like the read — the same question asked in a third place. A client is expected to
+    // reuse the preview's `after` (that is what a dry run is for), so a diff carrying the fields the
+    // write refuses hands back a document that the apply rejects.
+    const afterPreview = dropOutputOnlyInputFields(
+      readBehaviorSettings(nextBag),
+    );
     const target = `agent:${agentId}`;
     // Diff only the touched blocks (normalized before → normalized after).
     const beforeProj: Record<string, unknown> = {};
@@ -545,8 +759,32 @@ export async function agentSettingsSet(
     }
     const diff = diffFields(beforeProj, afterProj);
 
-    // dry-run is the default: apply ONLY when dry_run is explicitly false.
+    // dry-run is the default: apply ONLY when dry_run is explicitly false. The credential kinds are
+    // asked first, as the apply asks them, so the preview refuses what the apply refuses.
     if (args.dry_run !== false) {
+      await assertCredentialRefsUsable(ctx, { settings: nextBag }, base, {
+        settings: current.settings,
+      });
+      await assertDecisionActionArgsUsable(
+        ctx,
+        nextBag,
+        current.settings,
+        base,
+      );
+      await assertReferenceKnowledgeBasesUsable(
+        ctx,
+        nextBag,
+        current.settings,
+        base,
+      );
+      await assertServiceWindowTemplatesUsable(
+        ctx,
+        agentId,
+        nextBag,
+        current.settings,
+        {},
+        base,
+      );
       return ok({ dryRun: true, target, diff });
     }
 
@@ -556,27 +794,23 @@ export async function agentSettingsSet(
       { settings: nextBag },
       base,
     );
-    const afterApplied = readBehaviorSettings(updated.settings);
+    const afterApplied = dropOutputOnlyInputFields(
+      readBehaviorSettings(updated.settings),
+    );
     const afterAppliedProj: Record<string, unknown> = {};
     for (const key of Object.keys(patch) as (keyof BehaviorSettingsPatch)[]) {
       afterAppliedProj[key] = afterApplied[key];
     }
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.agent_settings_set",
-      target,
-      before: truncForAudit(beforeProj),
-      after: truncForAudit(afterAppliedProj),
-    });
     return ok({
       dryRun: false,
       applied: true,
       target,
       diff: diffFields(beforeProj, afterAppliedProj),
+      ...(await configHealthAfterWrite(ctx, agentId, base)),
     });
   } catch (e) {
     if (e instanceof AppError) return err(e.message);
+    if (e instanceof ZodError) return err(zodIssuesMessage(e));
     throw e;
   }
 }
@@ -612,6 +846,9 @@ export async function tenantUpdate(
     const target = `tenant:${tenantId}`;
 
     if (args.dry_run !== false) {
+      // NOTE: the core's own question, asked INSIDE the branch because the apply reaches the core,
+      // which asks it again; above the branch it would be a second lookup that can disagree.
+      assertTenantUpdatable(patch);
       const previewAfter = {
         name: patch.name ?? current.name,
       };
@@ -622,20 +859,15 @@ export async function tenantUpdate(
       });
     }
 
+    // The row is `updateTenant`'s to write, in its own transaction and under the tenant it
+    // changed, which is not necessarily this context's.
     const updated = await updateTenant(ctx, tenantId, patch, base);
     const afterProj = { name: updated.name };
     const diff = diffFields(beforeProj, afterProj);
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.tenant_update",
-      target,
-      before: truncForAudit(beforeProj),
-      after: truncForAudit(afterProj),
-    });
     return ok({ dryRun: false, applied: true, target, diff });
   } catch (e) {
     if (e instanceof AppError) return err(e.message);
+    if (e instanceof ZodError) return err(zodIssuesMessage(e));
     throw e;
   }
 }
@@ -646,13 +878,16 @@ export interface BrandingSetArgs {
   brand_color?: string | null;
   tokens_light?: Record<string, unknown>;
   tokens_dark?: Record<string, unknown>;
+  site_url?: string | null;
+  support_email?: string | null;
+  hide_github_link?: boolean;
   dry_run?: boolean;
 }
 
 // branding_set: update the GLOBAL app identity colors. This is FLEET-level (NOT tenant-scoped), so
 // unlike the other write tools it does not require/accept a tenant target — it requires the
 // mcp:admin scope, the privileged tier only SUPER_ADMIN tokens hold (the role check below is
-// defense-in-depth, in case mcp:admin is ever granted more broadly). Logo/favicon are uploaded via
+// defense-in-depth, in case mcp:admin is ever granted more broadly). Logo/favicon/mark are uploaded via
 // branding_asset_set (below). The apply is audited at the fleet level (tenant_id NULL). Dry-run by default.
 export async function brandingSet(
   principal: VerifiedToken,
@@ -673,26 +908,38 @@ export async function brandingSet(
   if (args.brand_color !== undefined) update.brandColor = args.brand_color;
   if (args.tokens_light !== undefined) update.tokensLight = args.tokens_light;
   if (args.tokens_dark !== undefined) update.tokensDark = args.tokens_dark;
+  if (args.site_url !== undefined) update.siteUrl = args.site_url;
+  if (args.support_email !== undefined) {
+    update.supportEmail = args.support_email;
+  }
+  if (args.hide_github_link !== undefined) {
+    update.hideGithubLink = args.hide_github_link;
+  }
   if (Object.keys(update).length === 0) {
     return err(
-      "no updatable fields provided (brand_name, color_mode, brand_color, tokens_light and/or tokens_dark)",
+      "no updatable fields provided (brand_name, color_mode, brand_color, tokens_light, tokens_dark, site_url, support_email and/or hide_github_link)",
     );
   }
 
   try {
-    const before = await getGlobalBranding();
+    const before = await getGlobalBranding(base);
     const beforeProj = {
       brandName: before.brandName,
       colorMode: before.colorMode,
       brandColor: before.brandColor,
       tokensLight: before.tokensLight,
       tokensDark: before.tokensDark,
+      siteUrl: before.siteUrl,
+      supportEmail: before.supportEmail,
+      hideGithubLink: before.hideGithubLink,
     };
     const target = "branding:global";
 
     // dry-run is the default: apply ONLY when dry_run is explicitly false.
     if (args.dry_run !== false) {
-      // Preview reflects the requested patch (sanitization is applied on apply).
+      // NOTE: the core's own question, asked INSIDE the branch because the apply reaches the core,
+      // which asks it again; above the branch it would be a second lookup that can disagree.
+      assertBrandingColorsUpdatable(update);
       const previewAfter = {
         brandName:
           update.brandName === undefined
@@ -711,6 +958,15 @@ export async function brandingSet(
           string,
           unknown
         >,
+        siteUrl:
+          update.siteUrl === undefined
+            ? before.siteUrl
+            : update.siteUrl || null,
+        supportEmail:
+          update.supportEmail === undefined
+            ? before.supportEmail
+            : update.supportEmail || null,
+        hideGithubLink: update.hideGithubLink ?? before.hideGithubLink,
       };
       return ok({
         dryRun: true,
@@ -719,27 +975,28 @@ export async function brandingSet(
       });
     }
 
-    const after = await updateBrandingColors(update);
+    // `updateBrandingColors` records its own fleet-level row (tenant_id NULL) inside the
+    // asSuperAdmin transaction that writes the identity.
+    const after = await updateBrandingColors(
+      {
+        tenantId: null,
+        userId: principal.userId,
+        role: "SUPER_ADMIN",
+        actorType: "mcp",
+      },
+      update,
+      base,
+    );
     const afterProj = {
       brandName: after.brandName,
       colorMode: after.colorMode,
       brandColor: after.brandColor,
       tokensLight: after.tokensLight,
       tokensDark: after.tokensDark,
+      siteUrl: after.siteUrl,
+      supportEmail: after.supportEmail,
+      hideGithubLink: after.hideGithubLink,
     };
-    // Fleet-level audit (tenant_id NULL); the write tx runs asSuperAdmin.
-    await recordMcpAudit(
-      { tenantId: null, userId: principal.userId, role: "SUPER_ADMIN" },
-      base,
-      {
-        actorId: principal.userId,
-        actorType: "mcp",
-        action: "mcp.branding_set",
-        target,
-        before: truncForAudit(beforeProj),
-        after: truncForAudit(afterProj),
-      },
-    );
     return ok({
       dryRun: false,
       applied: true,
@@ -748,6 +1005,7 @@ export async function brandingSet(
     });
   } catch (e) {
     if (e instanceof AppError) return err(e.message);
+    if (e instanceof ZodError) return err(zodIssuesMessage(e));
     throw e;
   }
 }
@@ -760,7 +1018,7 @@ export interface BrandingAssetSetArgs {
   dry_run?: boolean;
 }
 
-// branding_asset_set: upload a GLOBAL branding asset (logo/favicon) over MCP. Same fleet-level gate as
+// branding_asset_set: upload a GLOBAL branding asset (logo/favicon/mark) over MCP. Same fleet-level gate as
 // branding_set (mcp:admin + SUPER_ADMIN). The image arrives base64-encoded; we rebuild a Blob — which
 // satisfies setBrandingAsset's structural { type, size, arrayBuffer() } — so the SAME service validation
 // (MIME allowlist + per-kind size cap) and disk+DB write run, no multipart needed. All the cheap
@@ -777,8 +1035,8 @@ export async function brandingAssetSet(
   if (principal.role !== "SUPER_ADMIN") {
     return err("forbidden: global branding requires a SUPER_ADMIN token");
   }
-  if (args.kind !== "logo" && args.kind !== "favicon") {
-    return err('invalid kind: expected "logo" or "favicon"');
+  if (args.kind !== "logo" && args.kind !== "favicon" && args.kind !== "mark") {
+    return err('invalid kind: expected "logo", "favicon" or "mark"');
   }
   if (args.variant !== "dark" && args.variant !== "light") {
     return err('invalid variant: expected "dark" or "light"');
@@ -812,7 +1070,7 @@ export async function brandingAssetSet(
 
   const target = `branding:asset:${kind}:${variant}`;
   try {
-    const before = await getGlobalBranding();
+    const before = await getGlobalBranding(base);
     const replacingExisting = before[kind][variant];
 
     // dry-run is the default: a binary has no field-level diff, so preview the metadata that WOULD
@@ -832,28 +1090,19 @@ export async function brandingAssetSet(
     }
 
     // A Blob satisfies setBrandingAsset's structural type, so the multipart UI path and this MCP path
-    // share the exact same validation + write.
+    // share the exact same validation + write, and now the same audit row, from inside it.
     const blob = new Blob([bytes], { type: mime });
-    const after = await setBrandingAsset(kind, variant, blob);
-
-    await recordMcpAudit(
-      { tenantId: null, userId: principal.userId, role: "SUPER_ADMIN" },
-      base,
+    const after = await setBrandingAsset(
       {
-        actorId: principal.userId,
+        tenantId: null,
+        userId: principal.userId,
+        role: "SUPER_ADMIN",
         actorType: "mcp",
-        action: "mcp.branding_asset_set",
-        target,
-        // Metadata only — never the image bytes.
-        before: truncForAudit({ kind, variant, present: replacingExisting }),
-        after: truncForAudit({
-          kind,
-          variant,
-          present: after[kind][variant],
-          mime,
-          bytes: bytes.byteLength,
-        }),
       },
+      kind,
+      variant,
+      blob,
+      base,
     );
     return ok({
       dryRun: false,
@@ -870,6 +1119,7 @@ export async function brandingAssetSet(
     });
   } catch (e) {
     if (e instanceof AppError) return err(e.message);
+    if (e instanceof ZodError) return err(zodIssuesMessage(e));
     throw e;
   }
 }

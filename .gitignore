@@ -38,6 +38,8 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 
 tmp/*
 !tmp/.keep
+# Throwaway scripts at the root (benchmarks, profiles)
+.tmp-*
 
 /generated/prisma
 
@@ -60,3 +62,6 @@ __pycache__/
 .context/runtime/
 .context/**/archive/
 
+# Local review-loop adjudications (findings reviewed and rejected, with the reason).
+# Read from the repo root by the review tooling; kept out of version control.
+.codex-review-waived

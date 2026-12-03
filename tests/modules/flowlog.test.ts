@@ -13,6 +13,9 @@ import {
 import { listExecutionLogs } from "@/modules/flowlog/read";
 import type { FlowContext } from "@/modules/flowlog/service";
 import { withFlowStage } from "@/modules/flowlog/service";
+import { dbProbeFailed } from "@/tests/db-gate";
+import { flowLogRow } from "../utils/flowlog";
+import { outboundUrl } from "../utils/outbound";
 
 // withFlowStage control flow is pure when no flow context is wired (zero overhead, just runs fn).
 describe("withFlowStage (no context)", () => {
@@ -46,8 +49,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -100,27 +103,27 @@ describe.skipIf(!dbUp)("flowlog", () => {
       {
         name: "Ops",
         type: "discord",
-        url: "https://discord.com/api/webhooks/123/secret-token",
+        url: outboundUrl("/api/webhooks/123/secret-token"),
       },
       appDb,
     );
-    expect(dto.urlMasked).toContain("discord.com");
+    expect(dto.urlMasked).toContain("203.0.113");
     expect(dto.urlMasked).not.toContain("secret-token");
     // Stored value is an encrypted blob, not the URL.
     const raw = await suDb.alertChannel.findUnique({
       where: { id: BigInt(dto.id) },
       select: { url: true },
     });
-    expect(raw?.url).not.toContain("discord.com");
+    expect(raw?.url).not.toContain("203.0.113");
     expect(decryptJson<string>(raw?.url ?? "")).toBe(
-      "https://discord.com/api/webhooks/123/secret-token",
+      outboundUrl("/api/webhooks/123/secret-token"),
     );
   });
 
   test("update + delete + RLS isolation for channels", async () => {
     const a = await createAlertChannel(
       ctx(tenantA),
-      { name: "A", type: "webhook", url: "https://example.com/hook" },
+      { name: "A", type: "webhook", url: outboundUrl("/hook") },
       appDb,
     );
     // Tenant B cannot see or update tenant A's channel (RLS → NotFound).
@@ -150,7 +153,7 @@ describe.skipIf(!dbUp)("flowlog", () => {
       {
         name: "all",
         type: "discord",
-        url: "https://discord.com/api/webhooks/x",
+        url: outboundUrl("/api/webhooks/x"),
       },
       appDb,
     );
@@ -159,7 +162,7 @@ describe.skipIf(!dbUp)("flowlog", () => {
       {
         name: "stt",
         type: "discord",
-        url: "https://discord.com/api/webhooks/y",
+        url: outboundUrl("/api/webhooks/y"),
         stages: ["stt"],
       },
       appDb,
@@ -188,6 +191,39 @@ describe.skipIf(!dbUp)("flowlog", () => {
     });
     expect(after2).toHaveLength(1);
     expect(after2[0]?.count).toBe(2);
+  });
+
+  // NOTE: The ledger row is what the worker posts, so the body has to be right THERE, not only in the
+  // function that builds it.
+  test("a delivery for a line with no error text carries why it was raised", async () => {
+    const ch = await createAlertChannel(
+      ctx(tenantB),
+      {
+        name: "why",
+        type: "discord",
+        url: outboundUrl("/api/webhooks/why"),
+        minLevel: "warn",
+      },
+      appDb,
+    );
+    await dispatchAlertsForEvent(
+      flow(tenantB),
+      {
+        stage: "observe",
+        level: "warn",
+        status: "skipped",
+        provider: "openai",
+        detail: { reason: "burst", skipped: "superseded", messagesRead: 4 },
+      },
+      appDb,
+    );
+    const rows = await suDb.alertDelivery.findMany({
+      where: { tenantId: tenantB, channelId: BigInt(ch.id) },
+      select: { summary: true },
+    });
+    expect(rows.map((r) => r.summary)).toEqual([
+      "[observe via openai] skipped: superseded",
+    ]);
   });
 
   test("listExecutionLogs: source default, filters and keyset pagination", async () => {
@@ -262,7 +298,8 @@ describe.skipIf(!dbUp)("flowlog", () => {
     // emit is fire-and-forget → poll until the row lands.
     let row: { level: string; status: string | null } | null = null;
     for (let i = 0; i < 100 && !row; i++) {
-      row = await suDb.executionLog.findFirst({
+      row = await flowLogRow(suDb, {
+        orderBy: { id: "asc" },
         where: { tenantId: tenantA, turnId: "b8-warn", stage: "tts" },
         select: { level: true, status: true },
       });

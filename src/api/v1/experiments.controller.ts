@@ -1,12 +1,16 @@
 import { Elysia, t } from "elysia";
 import { doc, errors } from "@/api/lib/openapi";
+import { tRanged } from "@/api/lib/ranged";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
+import config from "@/config";
+import { optionalDbId, requireDbId } from "@/lib/db-id";
 import { ForbiddenError, TenantTargetRequiredError } from "@/lib/errors";
 import { instanceIdentity } from "@/lib/instance";
 import type { TenantContext } from "@/lib/tenancy";
 import {
   createExperiment,
   deleteExperiment,
+  EXPERIMENT_WEIGHT_RANGE,
   experimentResults,
   getExperiment,
   listExperiments,
@@ -14,13 +18,22 @@ import {
   type Variant,
 } from "@/modules/experiments/service";
 
+// The error catalog this controller's routes answer with. `bun i18n:extract` materialises
+// src/api/locales/*.json from these lines and prunes anything nothing references, and
+// `ErrorTranslationKey` (src/lib/errors.ts) makes a key that is missing here a type error at the
+// throw site rather than an English sentence on a pt-BR caller's screen.
+// translate('errors.experimentNotFound', 'Experiment not found.')
+// translate('errors.invalidExperimentName', 'Name must be 1 to {{max}} characters and cannot be blank')
+// translate('errors.experimentAgentNotFound', 'That experiment names no agent of this tenant')
+// translate('errors.experimentAgentRequired', 'An experiment applies to one agent, and this write names none')
+
 // Prompt A/B experiments (per-tenant). TENANT_ADMIN. Variant assignment is deterministic per
 // thread; /results joins assignments with ConversionEvents for the win-rate breakdown.
 
-function tid(ctx: TenantContext | null): bigint {
+function ctxOrThrow(ctx: TenantContext | null): TenantContext {
   if (!ctx) throw new ForbiddenError();
   if (ctx.tenantId === null) throw new TenantTargetRequiredError();
-  return ctx.tenantId;
+  return ctx;
 }
 
 function ser(e: {
@@ -45,16 +58,15 @@ const variantSchemaT = t.Object({
     description: "Stable identifier for this variant within the experiment.",
   }),
   weight: t.Optional(
-    t.Number({
-      minimum: 0,
+    tRanged(EXPERIMENT_WEIGHT_RANGE, {
       description:
         "Relative assignment weight; higher means more threads land on this variant.",
     }),
   ),
   systemPrompt: t.Optional(
     t.String({
-      description:
-        "System prompt override applied when this variant is assigned.",
+      maxLength: config.agent.promptMaxChars,
+      description: `System prompt override applied when this variant is assigned (up to ${config.agent.promptMaxChars} characters, the same ceiling the agent's own prompt is held to).`,
     }),
   ),
 });
@@ -68,7 +80,7 @@ export const experimentsController = new Elysia({
     "/",
     async ({ tenantContext }) => ({
       instance: instanceIdentity,
-      experiments: (await listExperiments(tid(tenantContext))).map(ser),
+      experiments: (await listExperiments(ctxOrThrow(tenantContext))).map(ser),
     }),
     {
       requireRole: "TENANT_ADMIN",
@@ -76,7 +88,7 @@ export const experimentsController = new Elysia({
         "List experiments",
         "List all prompt A/B experiments for the current tenant.",
       ),
-      response: errors(401, 403),
+      response: errors(401, 403, 404),
     },
   )
   .get(
@@ -84,7 +96,7 @@ export const experimentsController = new Elysia({
     async ({ tenantContext, params }) => ({
       instance: instanceIdentity,
       experiment: ser(
-        await getExperiment(tid(tenantContext), BigInt(params.id)),
+        await getExperiment(ctxOrThrow(tenantContext), requireDbId(params.id)),
       ),
     }),
     {
@@ -100,7 +112,10 @@ export const experimentsController = new Elysia({
     "/:id/results",
     async ({ tenantContext, params }) => ({
       instance: instanceIdentity,
-      results: await experimentResults(tid(tenantContext), BigInt(params.id)),
+      results: await experimentResults(
+        ctxOrThrow(tenantContext),
+        requireDbId(params.id),
+      ),
     }),
     {
       requireRole: "TENANT_ADMIN",
@@ -119,14 +134,14 @@ export const experimentsController = new Elysia({
     async ({ tenantContext, body }) => {
       const b = body as {
         name: string;
-        agentId?: string | null;
+        agentId: string;
         variants: Variant[];
         enabled?: boolean;
       };
       const created = await createExperiment({
-        tenantId: tid(tenantContext),
+        ctx: ctxOrThrow(tenantContext),
         name: b.name,
-        agentId: b.agentId ? BigInt(b.agentId) : undefined,
+        agentId: requireDbId(b.agentId, "agentId"),
         variants: b.variants,
         enabled: b.enabled,
       });
@@ -138,19 +153,17 @@ export const experimentsController = new Elysia({
         "Create experiment",
         "Create a prompt A/B experiment with one or more variants.",
       ),
-      response: errors(400, 401, 403),
+      response: errors(400, 401, 403, 404, 422),
       body: t.Object({
         name: t.String({
           minLength: 1,
           maxLength: 200,
           description: "Human-readable name of the experiment.",
         }),
-        agentId: t.Optional(
-          t.Union([t.String(), t.Null()], {
-            description:
-              "Agent this experiment applies to (BigInt as a string), or null for any agent.",
-          }),
-        ),
+        agentId: t.String({
+          description:
+            "The agent this experiment applies to (BigInt as a string). Required: variants are resolved for one agent, so an experiment that names none is one that overrides no turn.",
+        }),
         variants: t.Array(variantSchemaT, {
           description:
             "The variants under test; assignment is deterministic per conversation thread.",
@@ -174,15 +187,10 @@ export const experimentsController = new Elysia({
         enabled?: boolean;
       };
       const updated = await updateExperiment({
-        tenantId: tid(tenantContext),
-        id: BigInt(params.id),
+        ctx: ctxOrThrow(tenantContext),
+        id: requireDbId(params.id),
         name: b.name,
-        agentId:
-          b.agentId === undefined
-            ? undefined
-            : b.agentId
-              ? BigInt(b.agentId)
-              : null,
+        agentId: optionalDbId(b.agentId, "agentId"),
         variants: b.variants,
         enabled: b.enabled,
       });
@@ -194,7 +202,7 @@ export const experimentsController = new Elysia({
         "Update experiment",
         "Update an experiment name, target agent, variants, or enabled flag.",
       ),
-      response: errors(400, 401, 403, 404),
+      response: errors(400, 401, 403, 404, 422),
       params: t.Object({
         id: t.String({ description: "Experiment id (BigInt as a string)." }),
       }),
@@ -207,9 +215,9 @@ export const experimentsController = new Elysia({
           }),
         ),
         agentId: t.Optional(
-          t.Union([t.String(), t.Null()], {
+          t.String({
             description:
-              "New target agent (BigInt as a string), or null to apply to any agent.",
+              "Move the experiment to this agent (BigInt as a string). Omit to leave the current one; there is no value that means every agent.",
           }),
         ),
         variants: t.Optional(
@@ -229,7 +237,7 @@ export const experimentsController = new Elysia({
   .delete(
     "/:id",
     async ({ tenantContext, params }) => {
-      await deleteExperiment(tid(tenantContext), BigInt(params.id));
+      await deleteExperiment(ctxOrThrow(tenantContext), requireDbId(params.id));
       return { instance: instanceIdentity, success: true };
     },
     {

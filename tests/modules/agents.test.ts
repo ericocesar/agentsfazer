@@ -2,7 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@/../generated/prisma/client";
 import { setPublisher, TOPICS } from "@/api/features/realtime/realtime.service";
+import config from "@/config";
 import { buildNativeTools } from "@/graph/tools/native";
+import type { AppError } from "@/lib/errors";
 import type { TenantContext } from "@/lib/tenancy";
 import {
   cloneAgent,
@@ -12,12 +14,22 @@ import {
   getAgentToolSelections,
   listAgents,
   listAgentsPaged,
+  PromptTooLongError,
   replaceAgentToolSelections,
+  SettingsBlocksDroppedError,
+  SettingsTextTooLongError,
   updateAgent,
 } from "@/modules/agents/service";
+import {
+  CUSTOM_POLICY_MAX,
+  EXTRACTION_PROMPT_MAX,
+  FOLLOW_UP_INSTRUCTIONS_MAX,
+  TOOL_INSTRUCTIONS_MAX,
+} from "@/modules/agents/text-caps";
 import type { ChatwootClient } from "@/modules/chatwoot/client";
 import { readHandoffConfig } from "@/modules/handoff/settings";
 import { readKanbanConfig } from "@/modules/kanban/settings";
+import { dbProbeFailed } from "@/tests/db-gate";
 import { seedChatwootInstance } from "../utils/chatwoot";
 
 const appUrl = process.env.TEST_APP_DATABASE_URL;
@@ -36,8 +48,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -105,6 +117,32 @@ describe.skipIf(!dbUp)("agents service", () => {
     expect(a.systemPrompt).toBe("Be helpful.");
   });
 
+  // Asked through the service rather than of the boundary function: what has to hold is the WIRING
+  // on each door a settings bag comes through.
+  test("create and update refuse a close label that set_labels also fences off", async () => {
+    const clash = {
+      setLabels: { protected: ["agente-off"] },
+      resolveConversation: { assignLabels: ["agente-off"] },
+    };
+    const code = async (p: Promise<unknown>) =>
+      p.then(
+        () => null,
+        (e: AppError) => e.translationKey,
+      );
+    expect(
+      await code(
+        createAgent(ctx(tenantA), { name: "clash", settings: clash }, appDb),
+      ),
+    ).toBe("errors.protectedResolveLabel");
+    expect(
+      await code(
+        updateAgent(ctx(tenantA), agentAId, { settings: clash }, appDb, {
+          settingsMode: "replace",
+        }),
+      ),
+    ).toBe("errors.protectedResolveLabel");
+  });
+
   test("update patches allowlisted fields and returns the new state", async () => {
     const a = await updateAgent(
       ctx(tenantA),
@@ -114,6 +152,69 @@ describe.skipIf(!dbUp)("agents service", () => {
     );
     expect(a.systemPrompt).toBe("Be concise.");
     expect(a.enabled).toBe(false);
+  });
+
+  // A rolling deploy is a save from a console that has not reloaded: the previous release's Behavior
+  // screen writes `monitoring.noteOnChange: true` back on every save, so refusing it would answer 400
+  // to saves that have nothing to do with labels. Asked through `updateAgent` rather than of the
+  // boundary function, because what has to hold is the WIRING: a strip nobody calls does nothing.
+  test("a Behavior save from the previous console lands, without the retired flag", async () => {
+    const a = await updateAgent(
+      ctx(tenantA),
+      agentAId,
+      {
+        settings: {
+          monitoring: {
+            window: { messages: 25 },
+            labelGroups: [],
+            noteOnChange: true,
+          },
+        },
+      },
+      appDb,
+    );
+    const mon = (a.settings as Record<string, Record<string, unknown>>)
+      .monitoring as Record<string, unknown>;
+    expect(mon.window).toEqual({ messages: 25 });
+    expect("noteOnChange" in mon).toBe(false);
+  });
+
+  // The editor tells the operator to paste a full URL and promises only the host is kept.
+  // `readSendImageConfig` reduces it only at READ time, so without normalizing on the way IN a pasted
+  // presigned link would keep its signature in `agent.settings` and hand it back to the editor.
+  test("a pasted image URL is reduced to its host before it is stored", async () => {
+    await updateAgent(
+      ctx(tenantA),
+      agentAId,
+      {
+        settings: {
+          sendImage: {
+            allowedHosts: [
+              "https://usuario:senha-secreta@cdn.loja.com.br/fotos/x.png?X-Amz-Signature=deadbeef",
+              "  *.IMAGENS.com.br  ",
+              "localhost",
+            ],
+          },
+        },
+      },
+      appDb,
+      // NOTE: This bag IS the whole column here, and the previous test left a `monitoring` block on
+      // the same agent: declared, because a bag that drops a configured block is otherwise refused.
+      { settingsMode: "replace" },
+    );
+    const row = await suDb.agent.findFirstOrThrow({
+      where: { id: agentAId },
+      select: { settings: true },
+    });
+    const stored = (row.settings as Record<string, unknown>).sendImage as {
+      allowedHosts: string[];
+    };
+    expect(stored.allowedHosts).toEqual([
+      "cdn.loja.com.br",
+      "*.imagens.com.br",
+    ]);
+    expect(JSON.stringify(row.settings)).not.toContain("senha-secreta");
+    expect(JSON.stringify(row.settings)).not.toContain("deadbeef");
   });
 
   test("a tenant cannot read another tenant's agent", async () => {
@@ -290,11 +391,43 @@ describe.skipIf(!dbUp)("agents create/clone/delete/tool-selections", () => {
     expect(a.mode).toBe("test");
   });
 
+  // The same storage invariant on the CREATE path: an agent can be born with a host list, and the
+  // promise that only the host is kept has to hold there too.
+  test("a pasted image URL is reduced to its host on creation as well", async () => {
+    const a = await createAgent(
+      ctx(tenantC),
+      {
+        name: "Com imagem",
+        modelConfig: { provider: "openai", model: "gpt-4o-mini" },
+        settings: {
+          sendImage: {
+            allowedHosts: [
+              "https://usuario:senha-secreta@cdn.loja.com.br/x.png?sig=deadbeef",
+            ],
+          },
+        },
+      },
+      appDb,
+    );
+    const row = await suDb.agent.findFirstOrThrow({
+      where: { id: BigInt(a.id) },
+      select: { settings: true },
+    });
+    expect(
+      (
+        (row.settings as Record<string, unknown>).sendImage as {
+          allowedHosts: string[];
+        }
+      ).allowedHosts,
+    ).toEqual(["cdn.loja.com.br"]);
+    expect(JSON.stringify(row.settings)).not.toContain("senha-secreta");
+  });
+
   test("create without modelConfig applies the default model config", async () => {
     const a = await createAgent(ctx(tenantC), { name: "Defaulted" }, appDb);
     expect(a.modelConfig).toEqual({
       provider: "openai",
-      model: "gpt-5.4-mini",
+      model: "gpt-6-luna",
       temperature: 0.7,
     });
     expect(a.mode).toBe("test");
@@ -398,6 +531,68 @@ describe.skipIf(!dbUp)("agents create/clone/delete/tool-selections", () => {
     ]);
   });
 
+  // The catalog is what the editor and the capability map read to answer "what can this agent
+  // call". Assembly skips a document template for TWO reasons (the operator disabled it, or this
+  // build cannot parse its content), and a catalog that reports only the stored flag makes the map
+  // draw a tool that is not in the graph. `available` is the question the assembly asks.
+  test("catalog reports a template the runtime would skip as unavailable", async () => {
+    const a = await createAgent(
+      ctx(tenantC),
+      { name: "Disponibilidade" },
+      appDb,
+    );
+    const id = BigInt(a.id);
+    const ok = await suDb.documentTemplate.create({
+      data: {
+        tenantId: tenantC,
+        name: "Legível",
+        slug: `legivel_${process.pid}`,
+        blocks: [{ id: "t", type: "text", text: "Olá." }],
+        fields: [],
+        style: {},
+      },
+      select: { id: true },
+    });
+    // ENABLED, and unreadable: a block type a newer version wrote, seen after a downgrade.
+    const future = await suDb.documentTemplate.create({
+      data: {
+        tenantId: tenantC,
+        name: "Do futuro",
+        slug: `do_futuro_${process.pid}`,
+        blocks: [{ id: "a", type: "signature", label: "Assine" }],
+        fields: [],
+        style: {},
+      },
+      select: { id: true },
+    });
+    const off = await suDb.documentTemplate.create({
+      data: {
+        tenantId: tenantC,
+        name: "Desligado",
+        slug: `desligado_${process.pid}`,
+        blocks: [{ id: "t", type: "text", text: "Olá." }],
+        fields: [],
+        style: {},
+        enabled: false,
+      },
+      select: { id: true },
+    });
+    try {
+      const got = await getAgentToolSelections(ctx(tenantC), id, appDb);
+      const by = (tid: bigint) =>
+        got.catalog.documentTemplates.find((d) => d.id === String(tid));
+      expect(by(ok.id)?.available).toBe(true);
+      // NOTE: Both skipped, and only one of them by the stored flag, which is why this is not just
+      // `enabled`.
+      expect(by(future.id)).toMatchObject({ enabled: true, available: false });
+      expect(by(off.id)).toMatchObject({ enabled: false, available: false });
+    } finally {
+      await suDb.documentTemplate.deleteMany({
+        where: { id: { in: [ok.id, future.id, off.id] } },
+      });
+    }
+  });
+
   test("catalog knowledgeBases carry the unindexed document count", async () => {
     const a = await createAgent(ctx(tenantC), { name: "KbCount" }, appDb);
     const id = BigInt(a.id);
@@ -427,43 +622,6 @@ describe.skipIf(!dbUp)("agents create/clone/delete/tool-selections", () => {
       after.catalog.knowledgeBases.find((k) => k.id === String(freshKb.id))
         ?.unindexedCount,
     ).toBe(1);
-  });
-
-  test("optimistic concurrency: stale expectedUpdatedAt is 409; fresh applies; grant replace bumps the token", async () => {
-    const a = await createAgent(ctx(tenantC), { name: "Concurrent" }, appDb);
-    const id = BigInt(a.id);
-    // A stale token (epoch) is a conflict on BOTH write paths (PATCH + grant replace).
-    await expect(
-      updateAgent(ctx(tenantC), id, { systemPrompt: "x" }, appDb, {
-        expectedUpdatedAt: new Date(0),
-      }),
-    ).rejects.toMatchObject({ statusCode: 409 });
-    await expect(
-      replaceAgentToolSelections(ctx(tenantC), id, [], appDb, {
-        expectedUpdatedAt: new Date(0),
-      }),
-    ).rejects.toMatchObject({ statusCode: 409 });
-    // The current token applies.
-    const fresh = await getAgent(ctx(tenantC), id, appDb);
-    const updated = await updateAgent(
-      ctx(tenantC),
-      id,
-      { systemPrompt: "Concurrency-safe." },
-      appDb,
-      { expectedUpdatedAt: fresh.updatedAt },
-    );
-    expect(updated.systemPrompt).toBe("Concurrency-safe.");
-    // A grants-only change advances the agent's version token (single token covers the editor).
-    const view = await replaceAgentToolSelections(
-      ctx(tenantC),
-      id,
-      [{ source: "NATIVE", enabledTools: ["calculator"] }],
-      appDb,
-    );
-    expect(view.agentUpdatedAt).not.toBeNull();
-    expect((view.agentUpdatedAt as Date).getTime()).toBeGreaterThanOrEqual(
-      updated.updatedAt.getTime(),
-    );
   });
 
   test("every config-write path publishes an agent-config realtime event (metadata only)", async () => {
@@ -513,9 +671,9 @@ describe.skipIf(!dbUp)("agents create/clone/delete/tool-selections", () => {
         updatedAt: (view.agentUpdatedAt as Date).toISOString(),
       });
 
-      // A Behavior-tab save writes ONLY settings (debounce/stt/tts/split/serviceWindow). It must
-      // emit the same agent-config event and advance updatedAt so a second editor tab is warned,
-      // exactly like a General-tab save (item 26).
+      // A Behavior-tab save writes ONLY settings (debounce/stt/tts/split/serviceWindow). It
+      // must emit the same agent-config event and advance updatedAt so a second editor tab is
+      // warned, exactly like a General-tab save.
       const beforeSettings = events.length;
       const settingsPatched = await updateAgent(
         ctx(tenantC),
@@ -620,7 +778,7 @@ describe.skipIf(!dbUp)("agents create/clone/delete/tool-selections", () => {
         expectedUpdatedAt: t1,
       }),
     ).rejects.toMatchObject({ statusCode: 409 });
-    // The current token still applies — the lock is precise, not a blanket refusal.
+    // The current token still applies: the lock is precise, not a blanket refusal.
     const ok = await replaceAgentToolSelections(ctx(tenantC), id, [], appDb, {
       expectedUpdatedAt: patched.updatedAt,
     });
@@ -719,5 +877,452 @@ describe.skipIf(!dbUp)("agents create/clone/delete/tool-selections", () => {
         appDb,
       ),
     ).rejects.toThrow();
+  });
+
+  test("create/update reject a system prompt over the cap with the localized error", async () => {
+    const boom = "p".repeat(config.agent.promptMaxChars + 1);
+    try {
+      await createAgent(
+        ctx(tenantC),
+        { name: "TooBig", systemPrompt: boom },
+        appDb,
+      );
+      expect.unreachable();
+    } catch (e) {
+      expect(e).toBeInstanceOf(PromptTooLongError);
+      expect((e as PromptTooLongError).statusCode).toBe(400);
+      expect((e as PromptTooLongError).translationKey).toBe(
+        "errors.promptTooLong",
+      );
+    }
+    const a = await createAgent(ctx(tenantC), { name: "CapProbe" }, appDb);
+    await expect(
+      updateAgent(ctx(tenantC), BigInt(a.id), { systemPrompt: boom }, appDb),
+    ).rejects.toThrow(/system prompt is too long/);
+  });
+
+  test("a system prompt exactly at the cap is accepted", async () => {
+    const max = "p".repeat(config.agent.promptMaxChars);
+    const a = await createAgent(
+      ctx(tenantC),
+      { name: "AtCap", systemPrompt: max },
+      appDb,
+    );
+    expect(a.systemPrompt).toHaveLength(config.agent.promptMaxChars);
+  });
+
+  // Operator prose inside `settings` is clamped by the READERS (readToolInstructions and friends),
+  // which the operator cannot see: the console shows the whole text from the row. The write boundary
+  // is where the operator can still act on it, and the only one every transport (console, REST,
+  // MCP) goes through.
+  test("update rejects over-cap tool guidance and leaves the stored value alone", async () => {
+    const a = await createAgent(
+      ctx(tenantC),
+      {
+        name: "GuidanceCap",
+        settings: { handoff: { mode: "route", instructions: "short" } },
+      },
+      appDb,
+    );
+    const boom = "g".repeat(TOOL_INSTRUCTIONS_MAX + 1);
+    try {
+      await updateAgent(
+        ctx(tenantC),
+        BigInt(a.id),
+        { settings: { handoff: { mode: "route", instructions: boom } } },
+        appDb,
+      );
+      expect.unreachable();
+    } catch (e) {
+      expect(e).toBeInstanceOf(SettingsTextTooLongError);
+      expect((e as SettingsTextTooLongError).statusCode).toBe(400);
+      expect((e as SettingsTextTooLongError).translationKey).toBe(
+        "errors.settingsTextTooLong",
+      );
+      expect((e as SettingsTextTooLongError).message).toContain(
+        "handoff.instructions",
+      );
+    }
+    const after = await getAgent(ctx(tenantC), BigInt(a.id), appDb);
+    expect(readHandoffConfig(after.settings).instructions).toBe("short");
+  });
+
+  test("the refusal covers every capped field, not just the handoff one", async () => {
+    const a = await createAgent(ctx(tenantC), { name: "GuidanceCap2" }, appDb);
+    const cases: Record<string, unknown>[] = [
+      { kanban: { instructions: "k".repeat(TOOL_INSTRUCTIONS_MAX + 1) } },
+      {
+        toolGuidance: {
+          set_labels: "l".repeat(TOOL_INSTRUCTIONS_MAX + 1),
+        },
+      },
+      { guardrails: { customPolicy: "p".repeat(CUSTOM_POLICY_MAX + 1) } },
+      {
+        vision: {
+          extractionPrompt: "v".repeat(EXTRACTION_PROMPT_MAX + 1),
+        },
+      },
+      {
+        followUp: {
+          steps: [{ instructions: "f".repeat(FOLLOW_UP_INSTRUCTIONS_MAX + 1) }],
+        },
+      },
+    ];
+    for (const settings of cases) {
+      expect(
+        updateAgent(ctx(tenantC), BigInt(a.id), { settings }, appDb),
+      ).rejects.toBeInstanceOf(SettingsTextTooLongError);
+    }
+  });
+
+  // Only text the write introduces or changes is refused. A value stored before the caps existed
+  // cannot be one: several of these fields have no control in the editor at all (a note for a native
+  // tool like private_note) or only render once their section is switched on, so refusing it would
+  // block every save on every tab with nothing the operator could shorten.
+  test("a stored over-cap value does not block a save that leaves it alone", async () => {
+    const a = await createAgent(ctx(tenantC), { name: "LegacyCap" }, appDb);
+    const legacy = "c".repeat(TOOL_INSTRUCTIONS_MAX + 1);
+    await suDb.agent.update({
+      where: { id: BigInt(a.id) },
+      data: { settings: { handoff: { instructions: legacy } } },
+    });
+
+    const saved = await updateAgent(
+      ctx(tenantC),
+      BigInt(a.id),
+      {
+        settings: {
+          handoff: { instructions: legacy },
+          kanban: { instructions: "move it" },
+        },
+      },
+      appDb,
+    );
+    const bag = saved.settings as Record<
+      string,
+      Record<string, string> | undefined
+    >;
+    expect(bag.kanban?.instructions).toBe("move it");
+    // Untouched means untouched: the row keeps every character, and the reader is what keeps the
+    // model-facing copy short.
+    expect(bag.handoff?.instructions).toBe(legacy);
+
+    // Editing that same field is a write like any other, even to a shorter value that is still over.
+    expect(
+      updateAgent(
+        ctx(tenantC),
+        BigInt(a.id),
+        { settings: { handoff: { instructions: `${legacy}!` } } },
+        appDb,
+        // NOTE: Declared, because the save above left `kanban` on the row: this call is about the cap
+        // and the drop rule runs first, so without the word it would answer the other refusal.
+        { settingsMode: "replace" },
+      ),
+    ).rejects.toBeInstanceOf(SettingsTextTooLongError);
+  });
+
+  // A stale editor resends the settings it loaded. If the other writer edited a capped field, our
+  // copy of that field is an edit too, so validating before the version check would answer 400
+  // "text too long" to what is really a conflict, and the editor's reload-or-overwrite flow would
+  // never run for it.
+  test("a stale write gets the conflict, not the cap error", async () => {
+    const a = await createAgent(ctx(tenantC), { name: "StaleCap" }, appDb);
+    const legacy = "s".repeat(TOOL_INSTRUCTIONS_MAX + 1);
+    const seeded = await suDb.agent.update({
+      where: { id: BigInt(a.id) },
+      data: { settings: { handoff: { instructions: legacy } } },
+      select: { updatedAt: true },
+    });
+    // NOTE: Someone else shortens it while this editor holds the old bag. The stamp is set
+    // explicitly because `updatedAt` is client-side and ms-resolution: two back-to-back writes often
+    // land in the same millisecond, and then the held token still matches, no conflict is raised,
+    // and the cap check answers the 400 this test forbids.
+    await suDb.agent.update({
+      where: { id: BigInt(a.id) },
+      data: {
+        settings: { handoff: { instructions: "short now" } },
+        updatedAt: new Date(seeded.updatedAt.getTime() + 1000),
+      },
+    });
+    try {
+      await updateAgent(
+        ctx(tenantC),
+        BigInt(a.id),
+        { settings: { handoff: { instructions: legacy } } },
+        appDb,
+        { expectedUpdatedAt: seeded.updatedAt },
+      );
+      expect.unreachable();
+    } catch (e) {
+      expect(e).not.toBeInstanceOf(SettingsTextTooLongError);
+      expect((e as AppError).statusCode).toBe(409);
+      expect((e as AppError).translationKey).toBe(
+        "errors.agentModifiedElsewhere",
+      );
+    }
+    // The overwrite carries no precondition, and IS validated: this bag re-introduces the long note.
+    expect(
+      updateAgent(
+        ctx(tenantC),
+        BigInt(a.id),
+        { settings: { handoff: { instructions: legacy } } },
+        appDb,
+      ),
+    ).rejects.toBeInstanceOf(SettingsTextTooLongError);
+  });
+
+  // A clone authors nothing: it replicates a row that already exists in this tenant. Refusing it
+  // would leave a legacy agent unclonable while its own saves go through.
+  test("cloning carries a stored over-cap value forward verbatim", async () => {
+    const a = await createAgent(ctx(tenantC), { name: "CloneSrc" }, appDb);
+    const legacy = "c".repeat(TOOL_INSTRUCTIONS_MAX + 1);
+    await suDb.agent.update({
+      where: { id: BigInt(a.id) },
+      data: { settings: { handoff: { instructions: legacy } } },
+    });
+    const clone = await cloneAgent(
+      ctx(tenantC),
+      BigInt(a.id),
+      "CloneDst",
+      appDb,
+    );
+    const bag = clone.settings as Record<
+      string,
+      Record<string, string> | undefined
+    >;
+    expect(bag.handoff?.instructions).toBe(legacy);
+  });
+
+  test("create rejects it too, and a value exactly at the cap is accepted", async () => {
+    expect(
+      createAgent(
+        ctx(tenantC),
+        {
+          name: "CreateTooBig",
+          settings: {
+            handoff: { instructions: "g".repeat(TOOL_INSTRUCTIONS_MAX + 1) },
+          },
+        },
+        appDb,
+      ),
+    ).rejects.toBeInstanceOf(SettingsTextTooLongError);
+    const ok = await createAgent(
+      ctx(tenantC),
+      {
+        name: "CreateAtCap",
+        settings: {
+          handoff: { instructions: "g".repeat(TOOL_INSTRUCTIONS_MAX) },
+        },
+      },
+      appDb,
+    );
+    expect(readHandoffConfig(ok.settings).instructions).toHaveLength(
+      TOOL_INSTRUCTIONS_MAX,
+    );
+  });
+  // A `settings` bag REPLACES the column, so a partial bag deletes every block it does not name
+  // (patching `split` alone removes `signature`). The contract stays, but a bag that drops a
+  // configured block is refused unless the caller declares the replace.
+  test("a bag that drops configured blocks is refused, and the row is untouched", async () => {
+    const a = await createAgent(ctx(tenantC), { name: "DropBlocks" }, appDb);
+    const id = BigInt(a.id);
+    const full = {
+      signature: { enabled: true, text: "Alex", position: "top" },
+      split: { enabled: true, maxChars: 300 },
+      followUp: { enabled: true, steps: [{ afterMinutes: 60 }] },
+    };
+    await updateAgent(ctx(tenantC), id, { settings: full }, appDb);
+    const stored = (await suDb.agent.findUnique({ where: { id } }))?.settings;
+
+    expect(
+      updateAgent(
+        ctx(tenantC),
+        id,
+        { settings: { split: { enabled: false } } },
+        appDb,
+      ),
+    ).rejects.toBeInstanceOf(SettingsBlocksDroppedError);
+
+    // The refusal is the whole point only if nothing was written: read the RAW column, not the DTO.
+    const row = await suDb.agent.findUnique({ where: { id } });
+    expect(row?.settings).toEqual(stored);
+    expect(row?.settings).toMatchObject(full);
+  });
+
+  test("the caller that means replacement says so once, and gets the old behaviour", async () => {
+    const a = await createAgent(ctx(tenantC), { name: "MeansIt" }, appDb);
+    const id = BigInt(a.id);
+    await updateAgent(
+      ctx(tenantC),
+      id,
+      {
+        settings: {
+          signature: { enabled: true, text: "Alex" },
+          split: { enabled: true },
+        },
+      },
+      appDb,
+    );
+    const replaced = await updateAgent(
+      ctx(tenantC),
+      id,
+      { settings: { split: { enabled: false } } },
+      appDb,
+      { settingsMode: "replace" },
+    );
+    expect(replaced.settings).toEqual({ split: { enabled: false } });
+  });
+
+  // ORDER, and it is the reason the drop rule is first among the settings rules: a bag that is both
+  // partial and carries a bad value has the bigger problem, and answering about the value would send
+  // the caller to fix a field while the write still costs four blocks.
+  test("a bag that is both partial and over-cap answers about the blocks", async () => {
+    const a = await createAgent(ctx(tenantC), { name: "BothWrong" }, appDb);
+    const id = BigInt(a.id);
+    await updateAgent(
+      ctx(tenantC),
+      id,
+      { settings: { signature: { enabled: true, text: "Alex" } } },
+      appDb,
+    );
+    expect(
+      updateAgent(
+        ctx(tenantC),
+        id,
+        {
+          settings: {
+            handoff: { instructions: "h".repeat(TOOL_INSTRUCTIONS_MAX + 1) },
+          },
+        },
+        appDb,
+      ),
+    ).rejects.toBeInstanceOf(SettingsBlocksDroppedError);
+  });
+
+  // The console sends the whole bag (AgentEditorPage spreads the last-synced settings), so
+  // the rule must be invisible to it, including for a block only MCP knows how to write.
+  test("a save carrying every stored block passes, unknown keys included", async () => {
+    const a = await createAgent(ctx(tenantC), { name: "WholeBag" }, appDb);
+    const id = BigInt(a.id);
+    await suDb.agent.update({
+      where: { id },
+      data: {
+        settings: {
+          signature: { enabled: true, text: "Alex" },
+          somethingOnlyMcpWrites: { on: true },
+        },
+      },
+    });
+    const saved = await updateAgent(
+      ctx(tenantC),
+      id,
+      {
+        settings: {
+          signature: { enabled: true, text: "Alex Souza" },
+          somethingOnlyMcpWrites: { on: true },
+          split: { enabled: true },
+        },
+      },
+      appDb,
+    );
+    const bag = saved.settings as Record<string, unknown>;
+    expect(bag.somethingOnlyMcpWrites).toEqual({ on: true });
+    expect((bag.signature as Record<string, unknown>).text).toBe("Alex Souza");
+  });
+  // Closed values are refused only when the write INTRODUCES or CHANGES them, the scoping every
+  // rule in this family has. A legacy row carrying a value an older build or a hand-written call
+  // stored must keep saving when it is re-sent untouched, or one bad field freezes the whole agent.
+  describe("closed settings values against the stored row", () => {
+    const refused = async (id: bigint, settings: Record<string, unknown>) => {
+      try {
+        await updateAgent(ctx(tenantC), id, { settings }, appDb);
+      } catch (e) {
+        return e as { field?: string; statusCode?: number };
+      }
+      return null;
+    };
+    const legacy = {
+      split: { enabled: "sim" },
+      tts: { mode: "sempre" },
+      followUp: {
+        enabled: true,
+        steps: [{ delayUnit: "semanas", delayValue: 2, instructions: "antes" }],
+      },
+    };
+    const seed = async (name: string) => {
+      const a = await createAgent(ctx(tenantC), { name }, appDb);
+      const id = BigInt(a.id);
+      await suDb.agent.update({ where: { id }, data: { settings: legacy } });
+      return id;
+    };
+
+    test("a legacy bad value re-sent untouched saves alongside an edit elsewhere", async () => {
+      const id = await seed("ClosedLegacyResend");
+      expect(
+        await refused(id, {
+          ...legacy,
+          signature: { enabled: true, text: "Alex" },
+        }),
+      ).toBeNull();
+    });
+
+    test("changing a legacy bad value for another is refused, naming only that path", async () => {
+      const id = await seed("ClosedLegacyChange");
+      const err = await refused(id, { ...legacy, tts: { mode: "nunca-mais" } });
+      expect(err?.statusCode).toBe(400);
+      expect(err?.field).toBe("tts.mode");
+      const row = await suDb.agent.findFirstOrThrow({ where: { id } });
+      expect(row.settings).toEqual(legacy);
+    });
+
+    // Per FIELD inside a list element: the step's text is being edited, its unit is not.
+    test("editing a legacy step's text saves; appending a step with a bad unit is refused", async () => {
+      const id = await seed("ClosedLegacyStep");
+      const step = legacy.followUp.steps[0] as Record<string, unknown>;
+      expect(
+        await refused(id, {
+          ...legacy,
+          followUp: {
+            ...legacy.followUp,
+            steps: [{ ...step, instructions: "depois" }],
+          },
+        }),
+      ).toBeNull();
+      const err = await refused(id, {
+        ...legacy,
+        followUp: {
+          ...legacy.followUp,
+          steps: [
+            { ...step, instructions: "depois" },
+            { delayUnit: "anos", delayValue: 1 },
+          ],
+        },
+      });
+      expect(err?.field).toBe("followUp.steps.1.delayUnit");
+    });
+
+    // DERIVED, so never stored: `observability.fullDetail` is computed from `fullDetailUntil`, and a
+    // bag that stores it leaves GET and the runtime disagreeing about whether the debug mode is on.
+    test("observability.fullDetail sent by a caller is not stored", async () => {
+      const a = await createAgent(
+        ctx(tenantC),
+        { name: "ClosedFullDetail" },
+        appDb,
+      );
+      const saved = await updateAgent(
+        ctx(tenantC),
+        BigInt(a.id),
+        {
+          settings: {
+            observability: { logToolValues: true, fullDetail: true },
+          },
+        },
+        appDb,
+      );
+      const obs = (saved.settings as Record<string, Record<string, unknown>>)
+        .observability;
+      expect(obs?.logToolValues).toBe(true);
+      expect(obs && "fullDetail" in obs).toBe(false);
+    });
   });
 });

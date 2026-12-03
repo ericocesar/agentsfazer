@@ -7,17 +7,45 @@ export const NATIVE_TOOL_NAMES = [
   "handoff_to_human",
   "private_note",
   "set_custom_attribute",
-  "assign_label",
+  "set_labels",
   "resolve_conversation",
   "kanban_move_card",
   "update_kanban_task",
   "set_voice_preference",
+  "update_contact",
   "react_to_message",
+  "send_image",
+  "open_case_in_inbox",
   "skip_reply",
   "calculator",
   "get_current_time",
 ] as const;
 export type NativeToolName = (typeof NATIVE_TOOL_NAMES)[number];
+
+// Natives that were renamed, old name to new one. A migration repairs existing rows, but nothing
+// repairs a bundle exported earlier: read as an unknown native, the old name would be dropped and the
+// capability lost from the restored agent. A removed name (`run_code`) is not listed, since dropping
+// it is correct. Only the IMPORT boundary consults this; the API refuses the old name.
+export const RENAMED_NATIVE_TOOLS: Readonly<Record<string, NativeToolName>> =
+  Object.freeze({
+    assign_label: "set_labels",
+  });
+
+// The new name for a legacy one, or the name itself when it was never renamed.
+export function currentNativeToolName(name: string): string {
+  return Object.hasOwn(RENAMED_NATIVE_TOOLS, name)
+    ? (RENAMED_NATIVE_TOOLS[name] as string)
+    : name;
+}
+
+// A name in the list above is RESERVED: the assembly drops any other tool that claims it
+// (unique-names.ts), the HTTP tool writers refuse it, and an import renames a bundled tool that
+// carries it. None of those reaches a row written BEFORE the name was native, so a name added here
+// ships with a `*_rename_http_tools_named_after_natives` migration moving such rows to the first free
+// `<name>_N` (enforced by tests/prisma/native-tool-names-renamed-by-migration.test.ts).
+export function isNativeToolName(name: string): name is NativeToolName {
+  return (NATIVE_TOOL_NAMES as readonly string[]).includes(name);
+}
 
 // Native tools split into two families: `conversation` tools act on the current Chatwoot
 // conversation (handoff/note/resolve/…) and need a live client + conversation id; `utility` tools
@@ -29,16 +57,30 @@ export const NATIVE_TOOL_CATEGORY: Record<NativeToolName, NativeToolCategory> =
     handoff_to_human: "conversation",
     private_note: "conversation",
     set_custom_attribute: "conversation",
-    assign_label: "conversation",
+    set_labels: "conversation",
     resolve_conversation: "conversation",
     kanban_move_card: "conversation",
     update_kanban_task: "conversation",
     set_voice_preference: "conversation",
+    update_contact: "conversation",
     react_to_message: "conversation",
+    send_image: "conversation",
+    open_case_in_inbox: "conversation",
     skip_reply: "conversation",
     calculator: "utility",
     get_current_time: "utility",
   };
+
+// Natives granted by their own configuration rather than by the allowlist: update_contact exists
+// when the agent marks a contact field writable (agent.settings.contactFields). A grant toggle for
+// it would be a control that changes nothing, so the grant catalog leaves it out.
+export const CONFIG_GRANTED_NATIVE_TOOL_NAMES: readonly NativeToolName[] = [
+  "update_contact",
+];
+
+export const GRANTABLE_NATIVE_TOOL_NAMES = NATIVE_TOOL_NAMES.filter(
+  (n) => !CONFIG_GRANTED_NATIVE_TOOL_NAMES.includes(n),
+);
 
 export const UTILITY_NATIVE_TOOL_NAMES = NATIVE_TOOL_NAMES.filter(
   (n) => NATIVE_TOOL_CATEGORY[n] === "utility",
@@ -50,31 +92,33 @@ export const CONVERSATION_NATIVE_TOOL_NAMES = NATIVE_TOOL_NAMES.filter(
   (n) => NATIVE_TOOL_CATEGORY[n] === "conversation",
 );
 
+// The tool that opens the customer's case in another inbox.
+export const OPEN_CASE_TOOL_NAME = "open_case_in_inbox";
+// The sentence that tool's result carries when it handed the conversation to people instead (its
+// failure fallback, or the output check's policy), read by the hand-back rule (graph/handback.ts)
+// the way `HANDOFF_DONE_PREFIX` is read off `handoff_to_human`.
+export const OPEN_CASE_HANDED_MARK =
+  "This conversation was handed to the human team";
+
+// Built by configuration rather than granted (`tts.textChoice`), so not in the native catalog; named
+// here, in a module with no imports, so the console can ask about it without loading the tool.
+export const REPLY_AS_TEXT_TOOL = "reply_as_text";
+
 export const RAG_TOOL_NAMES = ["search_knowledge", "suggest_kb_entry"] as const;
 export type RagToolName = (typeof RAG_TOOL_NAMES)[number];
 
-export type RiskTier = "low" | "medium" | "high";
+// The immediate close's own result, shared so a reader asking "did this turn close the
+// conversation" matches the same literal the tool writes.
+export const RESOLVE_DONE = "Conversation resolved.";
 
-// Declared risk of each built-in tool (surfaced in the tool-selection UI as a badge). Native tools
-// are conversation-scoped and low/medium; RAG reads/proposes (proposals need human approval), so
-// low. Toolpack tool risk is declared per-pack (Toolpack.toolRisk); custom HTTP tools carry their
-// own ToolDefinition.riskTier.
-export const NATIVE_TOOL_RISK: Record<NativeToolName, RiskTier> = {
-  handoff_to_human: "low",
-  private_note: "low",
-  set_custom_attribute: "low",
-  assign_label: "low",
-  resolve_conversation: "medium",
-  kanban_move_card: "medium",
-  update_kanban_task: "medium",
-  set_voice_preference: "low",
-  react_to_message: "low",
-  skip_reply: "low",
-  calculator: "low",
-  get_current_time: "low",
-};
+// What a successful `handoff_to_human` leaves in the thread, named once because two places compare
+// against it. The AI message carrying the call is checkpointed before the tool runs, so only this
+// TOOL RESULT separates a transfer that happened from one that threw or was refused by a
+// precondition. The hand-back decision (../handback.ts) matches this prefix.
+export const HANDOFF_DONE_PREFIX = "Handed off to a human";
 
-export const RAG_TOOL_RISK: Record<RagToolName, RiskTier> = {
-  search_knowledge: "low",
-  suggest_kb_entry: "low",
-};
+// The tool that produces it. A result is only that tool's result if the tool node says so, and the
+// NAME is a native's identity: not renameable, not namespaced, and reserved by the assembly even when
+// unbuilt (../tools/unique-names.ts). Without the name, any external tool returning text that opens
+// with the prefix above would announce a hand-back that never happened.
+export const HANDOFF_TOOL_NAME = "handoff_to_human";

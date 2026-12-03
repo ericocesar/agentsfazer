@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ExternalLink,
+  Eye,
   Inbox as InboxIcon,
   KeyRound,
   Loader2,
@@ -13,14 +14,17 @@ import {
   SlidersHorizontal,
   Trash2,
   Unplug,
+  X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router";
 import {
   Badge,
   Button,
   Card,
+  ConfirmDialog,
+  type ConfirmPayload,
   DataBoundary,
   EmptyState,
   FormField,
@@ -37,10 +41,18 @@ import {
 } from "@/client/components";
 import { ServiceLogo } from "@/client/components/icons/ServiceLogo";
 import { useAuth } from "@/client/contexts/AuthContext";
+import { useFieldRefusal } from "@/client/hooks/useFieldRefusal";
 import { api } from "@/client/lib/api";
+import { apiErrorMessage } from "@/client/lib/apiError";
 import { chatwootInboxNewUrl } from "@/client/lib/chatwootLinks";
+import {
+  foreignAgentBotRefusal,
+  replaceForeignBotConfirm,
+} from "@/client/lib/foreignAgentBot";
 import { cn } from "@/client/lib/utils";
 import { isValidHttpUrl } from "@/client/lib/validation";
+import { takesCalls } from "@/modules/voice-call/channel";
+import { AdvancedAddresses } from "./channels/AdvancedAddresses";
 
 type DeploymentData = Awaited<
   ReturnType<typeof api.api.v1.chatwoot.deployment.get>
@@ -58,12 +70,236 @@ type ReachableData = Awaited<
 >["data"];
 type ReachableAccount = NonNullable<ReachableData>["accounts"][number];
 
-// NOTE: Static keys so the skeleton rows don't key off the array index.
+// Static keys so the skeleton rows don't key off the array index.
 const CHANNELS_ACCOUNT_KEYS = ["acct-0", "acct-1"];
 const CHANNELS_INBOX_KEYS = ["inbox-0", "inbox-1", "inbox-2"];
 
+// EVERY agent, not the first page: this page resolves the ids bound to or observing an inbox, so an
+// agent past the first page would read as no agent at all. `/agents` caps a page at 100, so the pages
+// are walked to the total the first one reports.
+const AGENTS_PAGE_SIZE = 100;
+
+// The reconcile answers `${inboxId}:${agentId}`; the strip asks by agent, for one inbox.
+function observerStatusFor(
+  statuses: Record<string, "active" | "missing">,
+  inboxId: string,
+): Record<string, "active" | "missing"> {
+  const prefix = `${inboxId}:`;
+  const out: Record<string, "active" | "missing"> = {};
+  for (const [key, value] of Object.entries(statuses)) {
+    if (key.startsWith(prefix)) out[key.slice(prefix.length)] = value;
+  }
+  return out;
+}
+
+// One walk of the roster. Null on a failed page; `changed` when the roster moved underneath it, so
+// the caller can start over rather than render what came back.
+async function walkAgentsOnce(): Promise<
+  { agents: AgentLite[] } | "changed" | null
+> {
+  // BY CREATION, ascending: the default ordering is `updatedAt`, which another admin can move while
+  // the pages are being walked — a row sliding from a later page into the first one is read twice
+  // and another is never read at all, which here is an observer whose chip and remove button
+  // disappear. `createdAt` does not move, and an agent created meanwhile lands at the end.
+  const query = { orderBy: "createdAt" as const, order: "asc" as const };
+  const first = await api.api.v1.agents.get({
+    query: { ...query, page: 1, pageSize: AGENTS_PAGE_SIZE },
+  });
+  if (!first.data) return null;
+  const agents: AgentLite[] = [...first.data.agents];
+  const seen = new Set(agents.map((a) => a.id));
+  const total = first.data.total;
+  // The freshest total the walk saw. A deletion on an already-read page slides every later row
+  // one offset forward, so the walk skips one while the counts still add up; only the total moving
+  // detects it.
+  let latestTotal = total;
+  for (
+    let page = 2;
+    agents.length < latestTotal && first.data.agents.length > 0;
+    page += 1
+  ) {
+    const next = await api.api.v1.agents.get({
+      query: { ...query, page, pageSize: AGENTS_PAGE_SIZE },
+    });
+    // A page that failed makes the list INCOMPLETE, and a partial list here is not a smaller list:
+    // it is a bound responder rendered as "No agent" and an observer whose chip and remove button
+    // are gone. The page says it could not load instead.
+    if (next.error) return null;
+    if (!next.data) break;
+    if (next.data.total !== total) return "changed";
+    latestTotal = next.data.total;
+    // An EMPTY page with the total unchanged is the end of the roster.
+    if (next.data.agents.length === 0) break;
+    for (const a of next.data.agents) {
+      if (seen.has(a.id)) continue;
+      seen.add(a.id);
+      agents.push(a);
+    }
+  }
+  // A short walk against a total that never moved is a page that quietly returned less than it
+  // should have. Same answer: do not render a roster with holes in it.
+  return agents.length < total ? "changed" : { agents };
+}
+
+const AGENTS_WALK_ATTEMPTS = 3;
+
+async function loadAllAgents(): Promise<AgentLite[] | null> {
+  for (let attempt = 0; attempt < AGENTS_WALK_ATTEMPTS; attempt += 1) {
+    const walk = await walkAgentsOnce();
+    if (walk === null) return null;
+    if (walk !== "changed") return walk.agents;
+  }
+  // A roster that moved under three consecutive walks is not one this page can render honestly.
+  return null;
+}
+
 const pickerItemCls =
   "flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-text-secondary outline-none transition-colors data-[highlighted]:bg-bg-hover data-[highlighted]:text-text-primary";
+
+// The inbox's OBSERVERS: monitoring agents attached on Chatwoot that receive every event and answer
+// nothing. Both calls reach Chatwoot, so the list is controlled by the row's `observerAgentIds`,
+// which only moves on success.
+function InboxObserversStrip({
+  observerAgentIds,
+  responderAgentId,
+  statusByAgentId,
+  agents,
+  canAdd = true,
+  onObserve,
+  onUnobserve,
+}: {
+  observerAgentIds: string[];
+  // The inbox's answering agent, which cannot observe it too (the two bindings are exclusive per
+  // inbox and agent), so the menu does not offer what the write refuses.
+  responderAgentId: string | null;
+  // Each observer's bot on Chatwoot, from the live reconcile: "missing" is one whose bot was deleted
+  // out-of-band, which stops its deliveries silently. Absent = unverified (assume ok).
+  statusByAgentId: Record<string, "active" | "missing">;
+  agents: AgentLite[];
+  // False on a disconnected account: observing needs the account (it provisions and attaches a bot
+  // upstream), removal does not, and the strip is the only place an observer can be removed from.
+  // The reconnect on a missing chip is an observe too, so it goes with it: `observeInbox` answers
+  // 409 on a disconnected instance, and an action guaranteed to fail is worse than none.
+  canAdd?: boolean;
+  onObserve: (agentId: string) => Promise<void>;
+  onUnobserve: (agentId: string) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [pending, setPending] = useState(false);
+  const observing = observerAgentIds
+    .map((id) => agents.find((a) => a.id === id))
+    .filter((a): a is AgentLite => a !== undefined);
+  // An inbox carries several watchers: the menu offers every monitoring agent not already on it,
+  // in either role.
+  const candidates = agents.filter(
+    (a) =>
+      a.mode === "monitoring" &&
+      a.id !== responderAgentId &&
+      !observerAgentIds.includes(a.id),
+  );
+
+  async function run(action: () => Promise<void>) {
+    setPending(true);
+    try {
+      await action();
+    } catch {
+      // handled by the caller (toast); the list only moves on success
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <div className="flex w-56 shrink-0 flex-wrap items-center justify-end gap-1">
+      {observing.map((a) => {
+        const missing = statusByAgentId[a.id] === "missing";
+        return (
+          <Badge
+            key={a.id}
+            variant="secondary"
+            className="inline-flex items-center gap-1"
+          >
+            <Eye
+              className={`h-3 w-3 ${missing ? "text-danger" : ""}`}
+              aria-hidden="true"
+            />
+            <span
+              className={`max-w-32 truncate ${missing ? "text-danger" : ""}`}
+            >
+              {a.name}
+            </span>
+            {missing && canAdd ? (
+              <button
+                type="button"
+                disabled={pending}
+                aria-label={t(
+                  "channels.reconnectObserver",
+                  "Reconnect observer {{name}}: its bot no longer exists on Chatwoot, so it receives nothing",
+                  { name: a.name },
+                )}
+                className="text-text-muted hover:text-text-primary rounded disabled:opacity-60"
+                onClick={() => run(() => onObserve(a.id))}
+              >
+                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              disabled={pending}
+              aria-label={t(
+                "channels.removeObserver",
+                "Remove observer {{name}}",
+                {
+                  name: a.name,
+                },
+              )}
+              className="text-text-muted hover:text-text-primary rounded disabled:opacity-60"
+              onClick={() => run(() => onUnobserve(a.id))}
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
+          </Badge>
+        );
+      })}
+      {canAdd && candidates.length > 0 ? (
+        <DropdownMenuPrimitive.Root>
+          <DropdownMenuPrimitive.Trigger asChild>
+            <button
+              type="button"
+              disabled={pending || candidates.length === 0}
+              aria-label={t("channels.addObserver", "Add observer")}
+              className="border-border text-text-muted hover:text-text-primary flex items-center gap-1 rounded-md border border-dashed px-2 py-1 text-xs disabled:opacity-60"
+            >
+              {pending ? (
+                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+              ) : (
+                <Eye className="h-3 w-3" aria-hidden="true" />
+              )}
+              {t("channels.addObserver", "Add observer")}
+            </button>
+          </DropdownMenuPrimitive.Trigger>
+          <DropdownMenuPrimitive.Portal>
+            <DropdownMenuPrimitive.Content
+              align="end"
+              sideOffset={4}
+              className="border-border bg-bg-secondary z-50 max-h-72 w-56 overflow-y-auto rounded-lg border p-1 shadow-lg"
+            >
+              {candidates.map((a) => (
+                <DropdownMenuPrimitive.Item
+                  key={a.id}
+                  className={pickerItemCls}
+                  onSelect={() => run(() => onObserve(a.id))}
+                >
+                  <span className="truncate">{a.name}</span>
+                </DropdownMenuPrimitive.Item>
+              ))}
+            </DropdownMenuPrimitive.Content>
+          </DropdownMenuPrimitive.Portal>
+        </DropdownMenuPrimitive.Root>
+      ) : null}
+    </div>
+  );
+}
 
 // Custom value-picker (Radix dropdown) for the inbox → answering-agent binding. Binding is a network
 // call (it lazily provisions + connects the bot on Chatwoot), so the trigger shows a spinner while
@@ -103,19 +339,19 @@ function InboxAgentPicker({
           type="button"
           disabled={pending}
           aria-label={label}
-          className="flex w-56 shrink-0 items-center justify-between gap-2 rounded-lg border border-border bg-bg-tertiary px-3 py-2 text-sm text-text-primary focus:border-border-focus focus:outline-none disabled:opacity-60"
+          className="border-border-hover bg-bg-tertiary text-text-primary focus:border-border-focus focus:ring-accent-soft flex min-h-8 w-56 shrink-0 items-center justify-between gap-2 rounded-md border px-2.5 py-1 text-sm transition-colors focus:ring-2 focus:outline-none disabled:opacity-60"
         >
           <span className={cn("truncate", { "text-text-muted": !current })}>
             {current ? current.name : t("channels.noAgent", "No agent")}
           </span>
           {pending ? (
             <Loader2
-              className="h-4 w-4 shrink-0 animate-spin text-text-muted"
+              className="text-text-muted h-4 w-4 shrink-0 animate-spin"
               aria-hidden="true"
             />
           ) : (
             <ChevronDown
-              className="h-4 w-4 shrink-0 text-text-muted"
+              className="text-text-muted h-4 w-4 shrink-0"
               aria-hidden="true"
             />
           )}
@@ -125,7 +361,7 @@ function InboxAgentPicker({
         <DropdownMenuPrimitive.Content
           align="end"
           sideOffset={4}
-          className="z-50 max-h-72 w-56 overflow-y-auto rounded-lg border border-border bg-bg-secondary p-1 shadow-lg"
+          className="border-border bg-bg-secondary z-50 max-h-72 w-56 overflow-y-auto rounded-lg border p-1 shadow-lg"
         >
           <DropdownMenuPrimitive.Item
             className={pickerItemCls}
@@ -136,7 +372,7 @@ function InboxAgentPicker({
             </span>
             {value === null && (
               <Check
-                className="h-4 w-4 shrink-0 text-accent"
+                className="text-accent h-4 w-4 shrink-0"
                 aria-hidden="true"
               />
             )}
@@ -150,7 +386,7 @@ function InboxAgentPicker({
               <span className="flex-1 truncate">{a.name}</span>
               {value === a.id && (
                 <Check
-                  className="h-4 w-4 shrink-0 text-accent"
+                  className="text-accent h-4 w-4 shrink-0"
                   aria-hidden="true"
                 />
               )}
@@ -189,7 +425,7 @@ function ChannelsSkeleton() {
             {CHANNELS_INBOX_KEYS.map((key) => (
               <li
                 key={key}
-                className="flex items-center justify-between gap-4 border-border border-b px-4 py-3 last:border-b-0"
+                className="border-border flex items-center justify-between gap-4 border-b px-4 py-3 last:border-b-0"
               >
                 <div className="flex min-w-0 flex-col gap-1.5">
                   <Skeleton className="h-4 w-40" />
@@ -204,6 +440,22 @@ function ChannelsSkeleton() {
     </div>
   );
 }
+
+// Three writes on this page, three forms. The names are the keys of each body, which is what the
+// route refuses by (`refused body.baseUrl`, `refused body.accountIds.0`).
+const CONNECT_FIELDS = [
+  "baseUrl",
+  "adminToken",
+  "webhookBaseUrl",
+  "publicUrl",
+] as const;
+const TOKEN_FIELDS = [
+  "baseUrl",
+  "adminToken",
+  "webhookBaseUrl",
+  "publicUrl",
+] as const;
+const ACCOUNTS_FIELDS = ["accountIds"] as const;
 
 export function ChannelsPage() {
   const { t } = useTranslation();
@@ -225,10 +477,27 @@ export function ChannelsPage() {
   // Strong confirmation (backup warning + re-typed name + password) for the two irreversible,
   // SUPER_ADMIN-only actions: tearing down the whole instance, and removing one account (to move it).
   const strongConfirm = useModalController<StrongConfirmPayload>();
+  const confirm = useModalController<ConfirmPayload>();
+  const replaceBotConfirm = useModalController<ConfirmPayload>();
 
   // Connect form (base URL + admin token, entered once).
   const [baseUrl, setBaseUrl] = useState("");
   const [adminToken, setAdminToken] = useState("");
+  // The connection's two optional addresses, in both the connect and the edit form: the base this
+  // Chatwoot calls the agents on, and the address people open it on. Empty means the default.
+  const [webhookBaseUrl, setWebhookBaseUrl] = useState("");
+  const [publicUrl, setPublicUrl] = useState("");
+  // Three writes, three forms, three holders: the connect modal, the token modal, and the account
+  // picker each save on their own, and a refusal about one must not mark another's input.
+  const connectRefusal = useFieldRefusal(
+    connectModal.isOpen ? CONNECT_FIELDS : [],
+  );
+  const tokenRefusal = useFieldRefusal(tokenModal.isOpen ? TOKEN_FIELDS : []);
+  const accountsRefusal = useFieldRefusal(
+    manageModal.isOpen ? ACCOUNTS_FIELDS : [],
+  );
+  const connectRef = useRef({ baseUrl, adminToken, webhookBaseUrl, publicUrl });
+  connectRef.current = { baseUrl, adminToken, webhookBaseUrl, publicUrl };
   const [connecting, setConnecting] = useState(false);
 
   // Every account the deployment's token can reach (from /profile), listed inline under the instance
@@ -241,6 +510,12 @@ export function ChannelsPage() {
 
   // Rotate-token modal.
   const [newToken, setNewToken] = useState("");
+  const newTokenRef = useRef(newToken);
+  newTokenRef.current = newToken;
+  // The base URL as typed in "Edit connection": a new address of the same Chatwoot.
+  const [editBaseUrl, setEditBaseUrl] = useState("");
+  const editBaseUrlRef = useRef(editBaseUrl);
+  editBaseUrlRef.current = editBaseUrl;
   const [savingToken, setSavingToken] = useState(false);
 
   // Per-inbox bot existence on Chatwoot (live reconcile). "missing" = bound here but the persona's
@@ -248,12 +523,34 @@ export function ChannelsPage() {
   const [botStatus, setBotStatus] = useState<
     Record<string, "active" | "missing">
   >({});
+  // The same reading for each observer binding, keyed `${inboxId}:${agentId}`: an observer's bot
+  // deleted out-of-band stops the deliveries the same way, and observing again repairs it.
+  const [observerStatus, setObserverStatus] = useState<
+    Record<string, "active" | "missing">
+  >({});
   const [reconnecting, setReconnecting] = useState<string | null>(null);
+  const [removingInbox, setRemovingInbox] = useState<string | null>(null);
+
+  // Marks ONLY the binding the operation attached. A re-provisioned bot serves every binding of
+  // its agent, but reattaching the siblings is best-effort (a failure is logged and the call still
+  // succeeds), and the reconcile asks whether the bot exists, not the attachment. Marking them all
+  // would hide an inbox receiving nothing; an extra Reconnect is an idempotent no-op click.
+  // TODO: have the reconcile check the attachment per binding rather than the bot.
+  const markBindingActive = useCallback(
+    (key: string, kind: "responder" | "observer") => {
+      const set = kind === "responder" ? setBotStatus : setObserverStatus;
+      set((prev) => ({ ...prev, [key]: "active" }));
+    },
+    [],
+  );
 
   const loadBotStatus = useCallback(async () => {
     try {
       const { data } = await api.api.v1.chatwoot.inboxes["bot-status"].get();
-      if (data) setBotStatus({ ...data.statuses });
+      if (data) {
+        setBotStatus({ ...data.statuses });
+        setObserverStatus({ ...data.observerStatuses });
+      }
     } catch {
       // ignore — leave statuses unverified
     }
@@ -287,6 +584,53 @@ export function ChannelsPage() {
     void loadBotStatus();
   }, [loadBotStatus]);
 
+  // Accounts with a sync request in flight, shared by the load-time auto-sync and the manual button
+  // so the same account is never synced twice concurrently (the server reconcile is race-hardened;
+  // skipping here just avoids redundant Chatwoot calls).
+  const syncInFlight = useRef<Set<string>>(new Set());
+
+  // An inbox created in Chatwoot is invisible here until a sync pulls it into the local mirror, and
+  // nothing does that automatically after the account's first connect — so the screen revalidates on
+  // load: the mirror renders immediately, every connected account syncs in the background, then the
+  // list refreshes. Silent on failure (Chatwoot down / non-admin role just keeps the mirror as-is);
+  // the toast fires only when a NEW inbox actually appeared.
+  const autoSyncInboxes = useCallback(
+    async (accts: Account[]) => {
+      const targets = accts.filter((a) => !syncInFlight.current.has(a.id));
+      if (targets.length === 0) return;
+      for (const a of targets) syncInFlight.current.add(a.id);
+      let created = 0;
+      let synced = false;
+      try {
+        const results = await Promise.allSettled(
+          targets.map((a) =>
+            api.api.v1.chatwoot.instances({ id: a.id })["sync-inboxes"].post(),
+          ),
+        );
+        for (const r of results) {
+          if (r.status !== "fulfilled" || r.value.error || !r.value.data)
+            continue;
+          synced = true;
+          created += r.value.data.result.created;
+        }
+      } finally {
+        for (const a of targets) syncInFlight.current.delete(a.id);
+      }
+      if (created > 0) {
+        showToast(
+          t(
+            "channels.autoSynced",
+            "{{count}} new inbox(es) synced from Chatwoot.",
+            { count: created },
+          ),
+          "success",
+        );
+      }
+      if (synced) await refreshInboxes();
+    },
+    [refreshInboxes, showToast, t],
+  );
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(false);
@@ -294,7 +638,7 @@ export function ChannelsPage() {
       const [dep, inb, ag] = await Promise.all([
         api.api.v1.chatwoot.deployment.get(),
         api.api.v1.chatwoot.inboxes.get(),
-        api.api.v1.agents.get(),
+        loadAllAgents(),
       ]);
       if (dep.error || !dep.data) {
         setError(true);
@@ -303,7 +647,16 @@ export function ChannelsPage() {
       setDeployment(dep.data.deployment);
       setAccounts([...dep.data.accounts]);
       if (inb.data) setInboxes([...inb.data.inboxes]);
-      if (ag.data) setAgents([...ag.data.agents]);
+      if (ag === null) {
+        setError(true);
+        return;
+      }
+      setAgents(ag);
+      // Only active accounts: a soft-disconnected account must not be re-synced (its mirror is
+      // frozen until it is reconnected).
+      void autoSyncInboxes(
+        dep.data.accounts.filter((a) => a.disconnectedAt === null),
+      );
     } catch {
       setError(true);
     } finally {
@@ -311,7 +664,7 @@ export function ChannelsPage() {
     }
     void loadBotStatus();
     void loadReachable();
-  }, [loadBotStatus, loadReachable]);
+  }, [autoSyncInboxes, loadBotStatus, loadReachable]);
 
   useEffect(() => {
     void load();
@@ -334,6 +687,10 @@ export function ChannelsPage() {
           : `https://${connectParam}`,
       );
       setAdminToken("");
+      setWebhookBaseUrl("");
+      setPublicUrl("");
+      // The component outlives the dialog, so a mark from the last session is still held here.
+      connectRefusal.clear();
       connectModal.open();
     }
     setSearchParams(
@@ -346,7 +703,8 @@ export function ChannelsPage() {
     );
   }, [connectParam, loading, isSuperAdmin, deployment]);
 
-  const baseUrl0 = deployment?.baseUrl ?? "";
+  // Links a person follows go to the address people open this Chatwoot on, not to a private base.
+  const baseUrl0 = deployment?.publicUrl || deployment?.baseUrl || "";
   // The host the operator must re-type to confirm a teardown (e.g. "chat.example.com").
   const deploymentHost = (() => {
     if (!deployment) return "";
@@ -360,6 +718,12 @@ export function ChannelsPage() {
   function openConnect() {
     setBaseUrl("");
     setAdminToken("");
+    setWebhookBaseUrl("");
+    setPublicUrl("");
+    // Every opening, not just the one driven by `?connect=`. The mark expires by VALUE, so a holder
+    // carried across a cancel comes back the moment the operator retypes the URL that was refused —
+    // an old server sentence under a box, before anything has been sent.
+    connectRefusal.clear();
     connectModal.open();
   }
 
@@ -370,25 +734,41 @@ export function ChannelsPage() {
     if (!baseUrl.trim() || !adminToken.trim()) return;
     setConnecting(true);
     try {
-      const { data, error: err } = await api.api.v1.chatwoot.deployment.post({
+      const sent = {
         baseUrl: baseUrl.trim(),
         adminToken: adminToken.trim(),
-      });
+        webhookBaseUrl: webhookBaseUrl.trim() || null,
+        publicUrl: publicUrl.trim() || null,
+      };
+      const { data, error: err } =
+        await api.api.v1.chatwoot.deployment.post(sent);
       if (err || !data) {
         const status =
           typeof err === "object" && err && "status" in err
             ? (err as { status?: number }).status
             : undefined;
+        // Asked first, and only for WHERE: the toast below words the 409 better than the server
+        // does (it names the affordance — disconnect first — which the server cannot know about),
+        // so the fallback here is never shown. A null answer means the sentence is already on the
+        // input and the toast must stay silent.
+        const placed = connectRefusal.capture(err, "", sent, {
+          baseUrl: connectRef.current.baseUrl.trim(),
+          adminToken: connectRef.current.adminToken.trim(),
+          webhookBaseUrl: connectRef.current.webhookBaseUrl.trim() || null,
+          publicUrl: connectRef.current.publicUrl.trim() || null,
+        });
+        if (placed === null) return;
         showToast(
-          status === 409
-            ? t(
-                "channels.connectDifferent",
-                "This tenant is already connected to a different Chatwoot. Disconnect it first to switch servers.",
-              )
-            : t(
-                "channels.connectError",
-                "Could not connect. Check the URL and token.",
-              ),
+          apiErrorMessage(err) ||
+            (status === 409
+              ? t(
+                  "channels.connectDifferent",
+                  "This tenant is already connected to a different Chatwoot. Disconnect it first to switch servers.",
+                )
+              : t(
+                  "channels.connectError",
+                  "Could not connect. Check the URL and token.",
+                )),
           "error",
         );
         return;
@@ -425,12 +805,13 @@ export function ChannelsPage() {
         t("channels.accountsResynced", "Account list updated."),
         "success",
       );
-    } catch {
+    } catch (e) {
       showToast(
-        t(
-          "channels.accountsError",
-          "Could not list accounts. Check the URL and token.",
-        ),
+        apiErrorMessage(e) ||
+          t(
+            "channels.accountsError",
+            "Could not list accounts. Check the URL and token.",
+          ),
         "error",
       );
     } finally {
@@ -443,6 +824,8 @@ export function ChannelsPage() {
   // removing happens from the list (a hard, slot-freeing delete that returns the account to this picker).
   function openManage() {
     setSelected(new Set());
+    // The component outlives the dialog, so a mark from the last session is still held here.
+    accountsRefusal.clear();
     manageModal.open();
     void loadReachable();
   }
@@ -459,11 +842,22 @@ export function ChannelsPage() {
   // Enable the newly-picked accounts. Sends the UNION of the already-active ids and the selection, so the
   // diff applier only ever CONNECTS here (it never drops an active account — removal is the explicit
   // hard-delete on the list). Connecting syncs each account's inboxes.
+  // The list the picker would send: the accounts already active, plus whatever is checked. Computed
+  // where it is also READ, so the mark keyed by this value matches what the save carried.
+  const wantedAccountIds = [
+    ...new Set([
+      ...accounts.filter((a) => !a.disconnectedAt).map((a) => a.accountId),
+      ...selected,
+    ]),
+  ];
+  // Readable from inside a PUT that started before it. The rows stay live while the save is out, so
+  // the list the request carried and the list the checkboxes hold are two different answers — which
+  // is the whole of what the staleness check compares.
+  const wantedRef = useRef(wantedAccountIds);
+  wantedRef.current = wantedAccountIds;
+
   async function applySelection() {
-    const activeIds = accounts
-      .filter((a) => !a.disconnectedAt)
-      .map((a) => a.accountId);
-    const wanted = [...new Set([...activeIds, ...selected])];
+    const wanted = wantedAccountIds;
     setApplying(true);
     try {
       const { data, error: err } =
@@ -471,16 +865,20 @@ export function ChannelsPage() {
           accountIds: wanted,
         });
       if (err || !data) throw err ?? new Error("no data");
+      accountsRefusal.clear();
       setAccounts([...data.accounts]);
       await refreshInboxes();
       manageModal.close();
       setSelected(new Set());
       showToast(t("channels.accountsEnabled", "Accounts updated."), "success");
-    } catch {
-      showToast(
+    } catch (e) {
+      const toast = accountsRefusal.capture(
+        e,
         t("channels.accountsSaveError", "Could not update the accounts."),
-        "error",
+        { accountIds: wanted },
+        { accountIds: wantedRef.current },
       );
+      if (toast) showToast(toast, "error");
     } finally {
       setApplying(false);
     }
@@ -488,25 +886,66 @@ export function ChannelsPage() {
 
   function openToken() {
     setNewToken("");
+    setEditBaseUrl(deployment?.baseUrl ?? "");
+    setWebhookBaseUrl(deployment?.webhookBaseUrl ?? "");
+    setPublicUrl(deployment?.publicUrl ?? "");
+    // The component outlives the dialog, so a mark from the last session is still held here.
+    tokenRefusal.clear();
     tokenModal.open();
   }
 
   async function saveToken() {
-    if (!newToken.trim()) return;
+    if (!connectionDirty) return;
     setSavingToken(true);
+    // Only what changed goes out: an untouched address is not re-sent, and an empty token field keeps
+    // the stored token.
+    const sent = {
+      ...(baseUrlMoved ? { baseUrl: editBaseUrl.trim() } : {}),
+      ...(newToken.trim() ? { adminToken: newToken.trim() } : {}),
+      ...(webhookBaseUrl.trim() !== (deployment?.webhookBaseUrl ?? "")
+        ? { webhookBaseUrl: webhookBaseUrl.trim() || null }
+        : {}),
+      ...(publicUrl.trim() !== (deployment?.publicUrl ?? "")
+        ? { publicUrl: publicUrl.trim() || null }
+        : {}),
+    };
     try {
-      const { error: err } = await api.api.v1.chatwoot.deployment.patch({
-        adminToken: newToken.trim(),
-      });
+      const { error: err } = await api.api.v1.chatwoot.deployment.patch(sent);
       if (err) throw err;
-      showToast(t("channels.tokenSaved", "Token updated."), "success");
+      tokenRefusal.clear();
+      showToast(
+        t("channels.connectionSaved", "Connection updated."),
+        "success",
+      );
       tokenModal.close();
       void load();
-    } catch {
-      showToast(
-        t("channels.tokenSaveError", "Could not update the token (check it)."),
-        "error",
+    } catch (e) {
+      const toast = tokenRefusal.capture(
+        e,
+        t(
+          "channels.connectionSaveError",
+          "Could not update the connection (check the token and the addresses).",
+        ),
+        sent,
+        {
+          ...("baseUrl" in sent
+            ? { baseUrl: editBaseUrlRef.current.trim() }
+            : {}),
+          ...(newTokenRef.current.trim()
+            ? { adminToken: newTokenRef.current.trim() }
+            : {}),
+          ...("webhookBaseUrl" in sent
+            ? {
+                webhookBaseUrl:
+                  connectRef.current.webhookBaseUrl.trim() || null,
+              }
+            : {}),
+          ...("publicUrl" in sent
+            ? { publicUrl: connectRef.current.publicUrl.trim() || null }
+            : {}),
+        },
       );
+      if (toast) showToast(toast, "error");
     } finally {
       setSavingToken(false);
     }
@@ -520,7 +959,7 @@ export function ChannelsPage() {
       title: t("channels.disconnectInstance", "Disconnect instance"),
       warning: t(
         "channels.teardownWarning",
-        "This permanently deletes the local mirror of this Chatwoot: every conversation, contact, inbox and the dashboard analytics for this instance. It cannot be undone. The data in Chatwoot itself is not touched.",
+        "This permanently deletes all conversations, contacts, inboxes, and dashboard data for this Chatwoot from fazer.ai. Nothing is deleted from Chatwoot.",
       ),
       backupNote: t(
         "channels.teardownBackup",
@@ -538,10 +977,11 @@ export function ChannelsPage() {
         });
         if (err) {
           showToast(
-            t(
-              "channels.teardownError",
-              "Could not disconnect. Check your password and try again.",
-            ),
+            apiErrorMessage(err) ||
+              t(
+                "channels.teardownError",
+                "Could not disconnect. Check your password and try again.",
+              ),
             "error",
           );
           throw err; // keep the dialog open
@@ -567,7 +1007,7 @@ export function ChannelsPage() {
       title: t("channels.removeAccountTitle", "Remove account"),
       warning: t(
         "channels.removeAccountWarning",
-        "This permanently deletes this account's local mirror: its conversations, inboxes, bots and analytics. It cannot be undone, and frees the account to be connected by another tenant. The data in Chatwoot itself is not touched.",
+        "This permanently deletes this account's conversations, inboxes, bots, and dashboard data from fazer.ai. The account can then be connected elsewhere. Nothing is deleted from Chatwoot.",
       ),
       backupNote: t(
         "channels.teardownBackup",
@@ -586,10 +1026,11 @@ export function ChannelsPage() {
           .remove.post({ confirmName: phrase, password });
         if (err) {
           showToast(
-            t(
-              "channels.removeAccountError",
-              "Could not remove the account. Check your password and try again.",
-            ),
+            apiErrorMessage(err) ||
+              t(
+                "channels.removeAccountError",
+                "Could not remove the account. Check your password and try again.",
+              ),
             "error",
           );
           throw err; // keep the dialog open
@@ -604,6 +1045,8 @@ export function ChannelsPage() {
   }
 
   async function syncInboxesFor(account: Account) {
+    if (syncInFlight.current.has(account.id)) return; // auto-sync already on it
+    syncInFlight.current.add(account.id);
     setBusy(true);
     try {
       const { data, error: err } = await api.api.v1.chatwoot
@@ -618,9 +1061,14 @@ export function ChannelsPage() {
         "success",
       );
       await refreshInboxes();
-    } catch {
-      showToast(t("channels.syncError", "Could not sync inboxes."), "error");
+    } catch (e) {
+      showToast(
+        apiErrorMessage(e) ||
+          t("channels.syncError", "Could not sync inboxes."),
+        "error",
+      );
     } finally {
+      syncInFlight.current.delete(account.id);
       setBusy(false);
     }
   }
@@ -628,13 +1076,27 @@ export function ChannelsPage() {
   // Binding an inbox to an agent lazily provisions + connects the Chatwoot bot; unbinding (null)
   // disconnects it. Non-optimistic: update local state only on success, rethrow on failure so the
   // row's picker stops its spinner without changing the displayed value.
-  async function bindInbox(inboxId: string, agentId: string | null) {
+  async function bindInbox(
+    inboxId: string,
+    agentId: string | null,
+    replaceForeignBot = false,
+  ) {
     const { error: err } = await api.api.v1.chatwoot
       .inboxes({ id: inboxId })
-      .patch({ agentId });
+      .patch({ agentId, ...(replaceForeignBot && { replaceForeignBot }) });
     if (err) {
+      const foreignBot = replaceForeignBot ? null : foreignAgentBotRefusal(err);
+      if (foreignBot) {
+        replaceBotConfirm.open(
+          replaceForeignBotConfirm(t, foreignBot, () =>
+            bindInbox(inboxId, agentId, true),
+          ),
+        );
+        return;
+      }
       showToast(
-        t("channels.bindError", "Could not update the inbox."),
+        apiErrorMessage(err) ||
+          t("channels.bindError", "Could not update the inbox."),
         "error",
       );
       throw err;
@@ -648,7 +1110,91 @@ export function ChannelsPage() {
       else delete next[inboxId];
       return next;
     });
+
     showToast(t("channels.bound", "Inbox updated."), "success");
+  }
+
+  // The voice binding: which voice agent answers the inbox's calls, beside the responder.
+  async function bindVoiceAgent(inboxId: string, agentId: string | null) {
+    const { data, error: err } = await api.api.v1.chatwoot
+      .inboxes({ id: inboxId })
+      ["voice-agent"].put({ agentId });
+    if (err || !data) {
+      // A 502 saved the binding and only missed Chatwoot: the row shows what is stored, so the
+      // previous agent can be picked again to put it back.
+      void refreshInboxes();
+      showToast(
+        apiErrorMessage(err) ||
+          t("channels.voiceBindError", "Could not change the inbox's calls."),
+        "error",
+      );
+      throw err;
+    }
+    setInboxes((prev) =>
+      prev.map((i) =>
+        i.id === inboxId ? { ...i, voiceAgentId: data.voiceAgentId } : i,
+      ),
+    );
+    showToast(t("channels.bound", "Inbox updated."), "success");
+  }
+
+  // The observer binding: both calls reach Chatwoot, and the row's list moves only on success, like
+  // the responder binding above.
+  async function observeInbox(inboxId: string, agentId: string) {
+    const { data, error: err } = await api.api.v1.chatwoot
+      .inboxes({ id: inboxId })
+      .observers.post({ agentId });
+    if (err || !data) {
+      showToast(
+        apiErrorMessage(err) ||
+          t("channels.observeError", "Could not add the observer."),
+        "error",
+      );
+      throw err;
+    }
+    const next = data.inbox.observerAgentIds;
+    setInboxes((prev) =>
+      prev.map((i) =>
+        i.id === inboxId ? { ...i, observerAgentIds: next } : i,
+      ),
+    );
+    // NOTE: The call also re-provisions a missing bot, so it is the reconnect for an observer the
+    // reconcile reported missing; the chip clears without waiting for the next status read. Only this
+    // binding is marked, see `markBindingActive`.
+    setObserverStatus((prev) => ({
+      ...prev,
+      [`${inboxId}:${agentId}`]: "active",
+    }));
+    markBindingActive(`${inboxId}:${agentId}`, "observer");
+    showToast(t("channels.observed", "Observer added."), "success");
+  }
+
+  async function unobserveInbox(inboxId: string, agentId: string) {
+    const { data, error: err } = await api.api.v1.chatwoot
+      .inboxes({ id: inboxId })
+      .observers({ agentId })
+      .delete();
+    if (err || !data) {
+      showToast(
+        apiErrorMessage(err) ||
+          t("channels.unobserveError", "Could not remove the observer."),
+        "error",
+      );
+      throw err;
+    }
+    const next = data.inbox.observerAgentIds;
+    setInboxes((prev) =>
+      prev.map((i) =>
+        i.id === inboxId ? { ...i, observerAgentIds: next } : i,
+      ),
+    );
+    // Forgotten with the binding, so a later re-add does not inherit the verdict about the binding
+    // that was removed.
+    setObserverStatus((prev) => {
+      const { [`${inboxId}:${agentId}`]: _gone, ...rest } = prev;
+      return rest;
+    });
+    showToast(t("channels.unobserved", "Observer removed."), "success");
   }
 
   async function reconnectBot(inboxId: string) {
@@ -659,10 +1205,12 @@ export function ChannelsPage() {
         .reconnect.post();
       if (err) throw err;
       setBotStatus((prev) => ({ ...prev, [inboxId]: "active" }));
+
       showToast(t("channels.reconnected", "Bot reconnected."), "success");
-    } catch {
+    } catch (e) {
       showToast(
-        t("channels.reconnectError", "Could not reconnect the bot."),
+        apiErrorMessage(e) ||
+          t("channels.reconnectError", "Could not reconnect the bot."),
         "error",
       );
     } finally {
@@ -670,8 +1218,70 @@ export function ChannelsPage() {
     }
   }
 
+  // Remove one inbox's local mirror. Only ever succeeds for an inbox that no longer exists in
+  // Chatwoot; a live one comes back 409 and the toast says so, which is the only place an operator
+  // learns why the row is still there. Kept out of the agent editor's Channels tab on purpose.
+  function removeInboxMirror(inbox: { id: string; name: string }) {
+    confirm.open({
+      title: t("channels.removeInboxTitle", "Remove inbox mirror"),
+      message: t(
+        "channels.removeInboxWarning",
+        "This removes an inbox from fazer.ai after it has been deleted in Chatwoot. Past conversations remain but no longer show the inbox; usage data and Logs also remain. It only works after deletion in Chatwoot and cannot be undone.",
+      ),
+      danger: true,
+      confirmLabel: t("channels.removeInboxAction", "Remove mirror"),
+      onConfirm: async () => {
+        setRemovingInbox(inbox.id);
+        try {
+          const { error: err } = await api.api.v1.chatwoot
+            .inboxes({ id: inbox.id })
+            .delete();
+          if (err) throw err;
+          setInboxes((prev) => prev.filter((i) => i.id !== inbox.id));
+          showToast(
+            t("channels.removedInbox", "Inbox mirror removed."),
+            "success",
+          );
+        } catch (e) {
+          // The server's own sentence, because it is the one that TEACHES: a live inbox comes back
+          // 409 "This inbox still exists in Chatwoot. Delete it there first.", already localized. The
+          // fallback covers a transport failure with no server behind it, which is the case a bare
+          // `if (err)` never reaches — the await rejects before `err` is ever assigned (docs/ui.md).
+          showToast(
+            apiErrorMessage(e) ??
+              t("channels.removeInboxError", "Could not remove the inbox."),
+            "error",
+          );
+          throw e;
+        } finally {
+          setRemovingInbox(null);
+        }
+      },
+    });
+  }
+
   const baseUrlInvalid = !isValidHttpUrl(baseUrl);
-  const connectDirty = baseUrl.trim() !== "" || adminToken.trim() !== "";
+  // The two optional addresses: empty is fine (the default), anything else must be a clean http(s)
+  // base, the same rule the server applies.
+  const optionalUrlInvalid = (v: string) =>
+    v.trim() !== "" && (!isValidHttpUrl(v) || /[?#]/.test(v));
+  const webhookBaseUrlInvalid = optionalUrlInvalid(webhookBaseUrl);
+  const publicUrlInvalid = optionalUrlInvalid(publicUrl);
+  // Compared the way the server stores it, so a trailing slash alone is not a move.
+  const baseUrlMoved =
+    editBaseUrl.trim().replace(/\/+$/, "") !==
+    (deployment?.baseUrl ?? "").replace(/\/+$/, "");
+  const editBaseUrlInvalid = !isValidHttpUrl(editBaseUrl);
+  const connectionDirty =
+    baseUrlMoved ||
+    newToken.trim() !== "" ||
+    webhookBaseUrl.trim() !== (deployment?.webhookBaseUrl ?? "") ||
+    publicUrl.trim() !== (deployment?.publicUrl ?? "");
+  const connectDirty =
+    baseUrl.trim() !== "" ||
+    adminToken.trim() !== "" ||
+    webhookBaseUrl.trim() !== "" ||
+    publicUrl.trim() !== "";
 
   // Accounts are ordered alphabetically by name (the #id breaks ties / orders the unnamed), so the
   // page list and the manage modal show the same, stable order regardless of connection order.
@@ -728,12 +1338,12 @@ export function ChannelsPage() {
   return (
     <PageContainer className="flex flex-col gap-6">
       <header className="flex items-center gap-3">
-        <RadioTower className="h-6 w-6 text-accent" aria-hidden="true" />
+        <RadioTower className="text-accent h-6 w-6" aria-hidden="true" />
         <div>
-          <h1 className="font-semibold text-text-primary text-xl">
+          <h1 className="text-text-primary text-xl font-semibold">
             {t("channels.title", "Channels")}
           </h1>
-          <p className="mt-0.5 text-sm text-text-muted">
+          <p className="text-text-muted mt-0.5 text-sm">
             {t(
               "channels.subtitle",
               "Connect Chatwoot accounts and decide which agent answers each inbox.",
@@ -749,8 +1359,8 @@ export function ChannelsPage() {
         skeleton={<ChannelsSkeleton />}
       >
         <section className="flex flex-col gap-3">
-          <h2 className="flex items-center gap-2 font-medium text-text-primary">
-            <Plug className="h-4 w-4 text-accent" aria-hidden="true" />
+          <h2 className="text-text-primary flex items-center gap-2 font-medium">
+            <Plug className="text-accent h-4 w-4" aria-hidden="true" />
             {t("channels.instance", "Chatwoot instance")}
           </h2>
 
@@ -784,27 +1394,27 @@ export function ChannelsPage() {
             // The deployment is the section container; its accounts are nested sub-rows inside the
             // same card so they read as belonging to this one Chatwoot instance.
             <Card className="overflow-hidden p-0">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-border border-b bg-bg-tertiary/40 px-4 py-3">
+              <div className="border-border bg-bg-tertiary/40 flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
                 <div className="flex min-w-0 items-center gap-2">
                   <ServiceLogo
                     service="chatwoot"
-                    className="h-5 w-5 shrink-0 text-text-secondary"
+                    className="text-text-secondary h-5 w-5 shrink-0"
                   />
-                  <span className="truncate font-medium text-text-primary">
+                  <span className="text-text-primary truncate font-medium">
                     {deployment.baseUrl}
                   </span>
                   <Tooltip
                     content={t("channels.openInChatwoot", "Open in Chatwoot")}
                   >
                     <a
-                      href={deployment.baseUrl.replace(/\/+$/, "")}
+                      href={baseUrl0.replace(/\/+$/, "")}
                       target="_blank"
                       rel="noopener noreferrer"
                       aria-label={t(
                         "channels.openInChatwoot",
                         "Open in Chatwoot",
                       )}
-                      className="inline-flex shrink-0 items-center justify-center rounded p-1 text-text-muted transition-colors hover:bg-bg-hover hover:text-text-primary"
+                      className="text-text-muted hover:bg-bg-hover hover:text-text-primary inline-flex shrink-0 items-center justify-center rounded p-1 transition-colors"
                     >
                       <ExternalLink
                         className="h-3.5 w-3.5"
@@ -824,7 +1434,7 @@ export function ChannelsPage() {
                     </Button>
                     <Button variant="secondary" size="sm" onClick={openToken}>
                       <KeyRound className="h-4 w-4" aria-hidden="true" />
-                      {t("channels.editToken", "Edit token")}
+                      {t("channels.editConnection", "Edit connection")}
                     </Button>
                     <Button
                       variant="danger"
@@ -843,7 +1453,7 @@ export function ChannelsPage() {
 
               {activeAccounts.length === 0 ? (
                 <div className="flex flex-col items-center gap-3 px-4 py-8 text-center">
-                  <p className="text-sm text-text-muted">
+                  <p className="text-text-muted text-sm">
                     {isSuperAdmin
                       ? t(
                           "channels.noActiveAccounts",
@@ -869,10 +1479,10 @@ export function ChannelsPage() {
                   {activeAccounts.map((acct) => (
                     <li
                       key={acct.id}
-                      className="flex items-center justify-between gap-4 border-border border-b py-3 pr-4 pl-8 last:border-b-0"
+                      className="border-border flex items-center justify-between gap-4 border-b py-3 pr-4 pl-8 last:border-b-0"
                     >
                       <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <span className="truncate text-sm text-text-primary">
+                        <span className="text-text-primary truncate text-sm">
                           {accountLabel(acct.accountName, acct.accountId)}
                         </span>
                         <Badge variant="secondary">{`#${acct.accountId}`}</Badge>
@@ -890,7 +1500,7 @@ export function ChannelsPage() {
                               "channels.openDashboard",
                               "Open dashboard in Chatwoot",
                             )}
-                            className="inline-flex shrink-0 items-center justify-center rounded p-1 text-text-muted transition-colors hover:bg-bg-hover hover:text-text-primary"
+                            className="text-text-muted hover:bg-bg-hover hover:text-text-primary inline-flex shrink-0 items-center justify-center rounded p-1 transition-colors"
                           >
                             <ExternalLink
                               className="h-3.5 w-3.5"
@@ -912,7 +1522,7 @@ export function ChannelsPage() {
                               "channels.createInbox",
                               "Create inbox in Chatwoot",
                             )}
-                            className="inline-flex shrink-0 items-center justify-center rounded p-1 text-text-muted transition-colors hover:bg-bg-hover hover:text-text-primary"
+                            className="text-text-muted hover:bg-bg-hover hover:text-text-primary inline-flex shrink-0 items-center justify-center rounded p-1 transition-colors"
                           >
                             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                           </a>
@@ -930,7 +1540,7 @@ export function ChannelsPage() {
                               "channels.syncInboxes",
                               "Sync inboxes",
                             )}
-                            className="inline-flex shrink-0 items-center justify-center rounded p-1 text-text-muted transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-50"
+                            className="text-text-muted hover:bg-bg-hover hover:text-text-primary inline-flex shrink-0 items-center justify-center rounded p-1 transition-colors disabled:opacity-50"
                           >
                             <RefreshCw className="h-4 w-4" aria-hidden="true" />
                           </button>
@@ -950,7 +1560,7 @@ export function ChannelsPage() {
                                 "channels.removeAccountTitle",
                                 "Remove account",
                               )}
-                              className="inline-flex shrink-0 items-center justify-center rounded p-1 text-text-muted transition-colors hover:bg-error/10 hover:text-error disabled:opacity-50"
+                              className="text-text-muted hover:bg-error/10 hover:text-error inline-flex shrink-0 items-center justify-center rounded p-1 transition-colors disabled:opacity-50"
                             >
                               <Trash2 className="h-4 w-4" aria-hidden="true" />
                             </button>
@@ -967,11 +1577,11 @@ export function ChannelsPage() {
 
         <section className="flex flex-col gap-3">
           <div>
-            <h2 className="flex items-center gap-2 font-medium text-text-primary">
-              <InboxIcon className="h-4 w-4 text-accent" aria-hidden="true" />
+            <h2 className="text-text-primary flex items-center gap-2 font-medium">
+              <InboxIcon className="text-accent h-4 w-4" aria-hidden="true" />
               {t("channels.inboxes", "Inboxes")}
             </h2>
-            <p className="mt-0.5 text-text-muted text-xs">
+            <p className="text-text-muted mt-0.5 text-xs">
               {t(
                 "channels.inboxesHelp",
                 'Assigning an agent connects the bot to that inbox; "No agent" leaves it silent.',
@@ -997,7 +1607,7 @@ export function ChannelsPage() {
               return (
                 <div key={acct.id} className="flex flex-col gap-1.5">
                   {showAccountHeaders && (
-                    <div className="flex items-center gap-1.5 px-1 text-text-muted text-xs">
+                    <div className="text-text-muted flex items-center gap-1.5 px-1 text-xs">
                       <ServiceLogo
                         service="chatwoot"
                         className="h-3.5 w-3.5 shrink-0"
@@ -1034,21 +1644,99 @@ export function ChannelsPage() {
                           }
                           reconnecting={reconnecting === ib.id}
                           onReconnect={() => reconnectBot(ib.id)}
+                          removing={removingInbox === ib.id}
+                          onRemove={() => removeInboxMirror(ib)}
                         >
                           {disconnected ? (
-                            <span className="shrink-0 text-text-muted text-xs">
-                              {t(
-                                "channels.accountDisconnectedOff",
-                                "Account disconnected",
-                              )}
-                            </span>
+                            // NOTE: A disconnect keeps the observers it finds, and removing one
+                            // stays allowed while it lasts (`unobserveInbox` asks no account) —
+                            // while `updateAgent` and `deleteAgent` refuse the agent until its
+                            // rows are gone. So the chips and their remove buttons stay here;
+                            // only adding, which needs the account, does not.
+                            <div className="flex flex-col items-end gap-1.5">
+                              <span className="text-text-muted shrink-0 text-xs">
+                                {t(
+                                  "channels.accountDisconnectedOff",
+                                  "Account disconnected",
+                                )}
+                              </span>
+                              {ib.observerAgentIds.length > 0 ? (
+                                <InboxObserversStrip
+                                  observerAgentIds={ib.observerAgentIds}
+                                  responderAgentId={ib.agentId}
+                                  statusByAgentId={observerStatusFor(
+                                    observerStatus,
+                                    ib.id,
+                                  )}
+                                  agents={agents}
+                                  canAdd={false}
+                                  onObserve={(agentId) =>
+                                    observeInbox(ib.id, agentId)
+                                  }
+                                  onUnobserve={(agentId) =>
+                                    unobserveInbox(ib.id, agentId)
+                                  }
+                                />
+                              ) : null}
+                            </div>
                           ) : (
-                            <InboxAgentPicker
-                              value={ib.agentId}
-                              agents={agents}
-                              label={t("channels.bindLabel", "Answering agent")}
-                              onChange={(agentId) => bindInbox(ib.id, agentId)}
-                            />
+                            <div className="flex flex-col items-end gap-1.5">
+                              <InboxAgentPicker
+                                value={ib.agentId}
+                                // NOTE: Without this inbox's observers: the two bindings are exclusive per (inbox, agent), so
+                                // `bindInbox` refuses an agent that already observes it. The current responder is never among
+                                // them, so nothing selectable is lost.
+                                // A voice agent answers calls, through its own picker below.
+                                agents={agents.filter(
+                                  (a) =>
+                                    a.kind !== "voice" &&
+                                    !ib.observerAgentIds.includes(a.id),
+                                )}
+                                label={t(
+                                  "channels.bindLabel",
+                                  "Answering agent",
+                                )}
+                                onChange={(agentId) =>
+                                  bindInbox(ib.id, agentId)
+                                }
+                              />
+                              {/* An inbox that takes no calls keeps a picker only while a voice
+                                  agent is still bound, offering just that agent, to unbind it. */}
+                              {(ib.voiceAgentId !== null ||
+                                (takesCalls(ib) &&
+                                  agents.some((a) => a.kind === "voice"))) && (
+                                <InboxAgentPicker
+                                  value={ib.voiceAgentId}
+                                  agents={agents.filter((a) =>
+                                    takesCalls(ib)
+                                      ? a.kind === "voice"
+                                      : a.id === ib.voiceAgentId,
+                                  )}
+                                  label={t(
+                                    "channels.voiceBindLabel",
+                                    "Calls agent",
+                                  )}
+                                  onChange={(agentId) =>
+                                    bindVoiceAgent(ib.id, agentId)
+                                  }
+                                />
+                              )}
+                              <InboxObserversStrip
+                                observerAgentIds={ib.observerAgentIds}
+                                responderAgentId={ib.agentId}
+                                statusByAgentId={observerStatusFor(
+                                  observerStatus,
+                                  ib.id,
+                                )}
+                                agents={agents}
+                                onObserve={(agentId) =>
+                                  observeInbox(ib.id, agentId)
+                                }
+                                onUnobserve={(agentId) =>
+                                  unobserveInbox(ib.id, agentId)
+                                }
+                              />
+                            </div>
                           )}
                         </InboxRow>
                       ))}
@@ -1077,7 +1765,13 @@ export function ChannelsPage() {
             <Button
               onClick={connectDeployment}
               loading={connecting}
-              disabled={!baseUrl.trim() || baseUrlInvalid || !adminToken.trim()}
+              disabled={
+                !baseUrl.trim() ||
+                baseUrlInvalid ||
+                !adminToken.trim() ||
+                webhookBaseUrlInvalid ||
+                publicUrlInvalid
+              }
             >
               {t("common.connect", "Connect")}
             </Button>
@@ -1088,10 +1782,10 @@ export function ChannelsPage() {
           <div className="flex justify-center">
             <ServiceLogo
               service="chatwoot"
-              className="h-8 w-8 text-text-secondary"
+              className="text-text-secondary h-8 w-8"
             />
           </div>
-          <p className="text-center text-sm text-text-muted">
+          <p className="text-text-muted text-center text-sm">
             {t(
               "channels.connectDesc",
               "Enter your Chatwoot URL and admin token once. We validate them and then let you pick which accounts to answer.",
@@ -1103,7 +1797,7 @@ export function ChannelsPage() {
             error={
               baseUrlInvalid && baseUrl.trim()
                 ? t("common.invalidUrl", "Must be a valid http(s) URL.")
-                : null
+                : connectRefusal.at("baseUrl", baseUrl.trim())
             }
           >
             <Input
@@ -1119,21 +1813,48 @@ export function ChannelsPage() {
               "channels.adminTokenHint",
               "Stored encrypted, never shown again.",
             )}
+            error={connectRefusal.at("adminToken", adminToken.trim())}
           >
             <Input
               type="password"
               showPasswordToggle
+              secret
               value={adminToken}
               onChange={(e) => setAdminToken(e.target.value)}
             />
           </FormField>
+          <AdvancedAddresses
+            webhookBaseUrl={webhookBaseUrl}
+            publicUrl={publicUrl}
+            onWebhookBaseUrl={setWebhookBaseUrl}
+            onPublicUrl={setPublicUrl}
+            webhookBaseUrlError={
+              webhookBaseUrlInvalid
+                ? t(
+                    "channels.addressInvalid",
+                    "Must be an http(s) address with no query or fragment.",
+                  )
+                : connectRefusal.at(
+                    "webhookBaseUrl",
+                    webhookBaseUrl.trim() || null,
+                  )
+            }
+            publicUrlError={
+              publicUrlInvalid
+                ? t(
+                    "channels.addressInvalid",
+                    "Must be an http(s) address with no query or fragment.",
+                  )
+                : connectRefusal.at("publicUrl", publicUrl.trim() || null)
+            }
+          />
         </div>
       </Modal>
 
       <Modal
         modal={tokenModal}
-        unsavedChanges={newToken.trim() !== ""}
-        title={t("channels.editTokenTitle", "Edit admin token")}
+        unsavedChanges={connectionDirty}
+        title={t("channels.editConnectionTitle", "Edit Chatwoot connection")}
         footer={
           <div className="flex justify-end gap-2">
             <Button
@@ -1146,7 +1867,12 @@ export function ChannelsPage() {
             <Button
               onClick={saveToken}
               loading={savingToken}
-              disabled={!newToken.trim()}
+              disabled={
+                !connectionDirty ||
+                editBaseUrlInvalid ||
+                webhookBaseUrlInvalid ||
+                publicUrlInvalid
+              }
             >
               {t("common.save", "Save")}
             </Button>
@@ -1154,27 +1880,71 @@ export function ChannelsPage() {
         }
       >
         <div className="flex flex-col gap-4">
-          <p className="text-sm text-text-muted">
+          <p className="text-text-muted text-sm">
             {t(
-              "channels.editTokenDesc",
-              "Paste a new admin token. It is validated against your Chatwoot and shared by every account.",
+              "channels.editConnectionDesc",
+              "A new admin token is validated against your Chatwoot and shared by every account. Leave it empty to keep the current one.",
             )}
           </p>
           <FormField
+            label={t("channels.baseUrl", "Base URL")}
+            description={t(
+              "channels.editBaseUrlHint",
+              "For a new address of this same Chatwoot (same token user and accounts). To use another Chatwoot, create a new connection.",
+            )}
+            error={
+              editBaseUrlInvalid
+                ? t("common.invalidUrl", "Must be a valid http(s) URL.")
+                : tokenRefusal.at("baseUrl", editBaseUrl.trim())
+            }
+          >
+            <Input
+              value={editBaseUrl}
+              onChange={(e) => setEditBaseUrl(e.target.value)}
+              placeholder="https://chat.example.com"
+            />
+          </FormField>
+          <FormField
             label={t("channels.adminToken", "Admin access token")}
-            required
             description={t(
               "channels.adminTokenHint",
               "Stored encrypted, never shown again.",
             )}
+            error={tokenRefusal.at("adminToken", newToken.trim())}
           >
             <Input
               type="password"
               showPasswordToggle
+              secret
               value={newToken}
               onChange={(e) => setNewToken(e.target.value)}
             />
           </FormField>
+          <AdvancedAddresses
+            webhookBaseUrl={webhookBaseUrl}
+            publicUrl={publicUrl}
+            onWebhookBaseUrl={setWebhookBaseUrl}
+            onPublicUrl={setPublicUrl}
+            webhookBaseUrlError={
+              webhookBaseUrlInvalid
+                ? t(
+                    "channels.addressInvalid",
+                    "Must be an http(s) address with no query or fragment.",
+                  )
+                : tokenRefusal.at(
+                    "webhookBaseUrl",
+                    webhookBaseUrl.trim() || null,
+                  )
+            }
+            publicUrlError={
+              publicUrlInvalid
+                ? t(
+                    "channels.addressInvalid",
+                    "Must be an http(s) address with no query or fragment.",
+                  )
+                : tokenRefusal.at("publicUrl", publicUrl.trim() || null)
+            }
+          />
         </div>
       </Modal>
 
@@ -1204,7 +1974,7 @@ export function ChannelsPage() {
       >
         <div className="flex flex-col gap-3">
           <div className="flex items-start justify-between gap-3">
-            <p className="text-sm text-text-muted">
+            <p className="text-text-muted text-sm">
               {t(
                 "channels.manageDesc",
                 "Pick which of this Chatwoot's accounts this workspace answers. Active ones are managed from the list; removing one there frees it for another workspace.",
@@ -1220,8 +1990,13 @@ export function ChannelsPage() {
               {t("channels.resync", "Resync")}
             </Button>
           </div>
+          {accountsRefusal.at("accountIds", wantedAccountIds) && (
+            <p className="text-error text-xs">
+              {accountsRefusal.at("accountIds", wantedAccountIds)}
+            </p>
+          )}
           {manageRows.length === 0 ? (
-            <p className="py-6 text-center text-sm text-text-muted">
+            <p className="text-text-muted py-6 text-center text-sm">
               {t(
                 "channels.noAccounts",
                 "No accounts found. Make sure your Chatwoot user is a member of the account.",
@@ -1245,7 +2020,7 @@ export function ChannelsPage() {
                       className={cn(
                         "flex w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed",
                         checked
-                          ? "border-accent bg-accent/5"
+                          ? "border-accent bg-accent-soft"
                           : "border-border bg-bg-tertiary hover:bg-bg-hover",
                         { "opacity-60": disabled },
                       )}
@@ -1254,7 +2029,7 @@ export function ChannelsPage() {
                         className={cn(
                           "flex h-5 w-5 shrink-0 items-center justify-center rounded border",
                           checked
-                            ? "border-accent bg-accent text-accent-foreground"
+                            ? "border-accent-solid bg-accent-solid text-accent-foreground"
                             : "border-border",
                         )}
                       >
@@ -1262,12 +2037,12 @@ export function ChannelsPage() {
                           <Check className="h-3.5 w-3.5" aria-hidden="true" />
                         )}
                       </span>
-                      <span className="min-w-0 flex-1 truncate text-sm text-text-primary">
+                      <span className="text-text-primary min-w-0 flex-1 truncate text-sm">
                         {row.name}
                       </span>
                       <Badge variant="secondary">{`#${row.id}`}</Badge>
                       {active && (
-                        <span className="shrink-0 text-text-muted text-xs">
+                        <span className="text-text-muted shrink-0 text-xs">
                           {t("channels.statusActive", "Active")}
                         </span>
                       )}
@@ -1295,6 +2070,8 @@ export function ChannelsPage() {
       </Modal>
 
       <StrongConfirmModal modal={strongConfirm} />
+      <ConfirmDialog modal={confirm} />
+      <ConfirmDialog modal={replaceBotConfirm} />
     </PageContainer>
   );
 }

@@ -1,5 +1,5 @@
 import { KeyRound, Link2, Plus, Search, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import {
@@ -15,6 +15,7 @@ import {
 } from "@/client/components";
 import { ServiceLogo } from "@/client/components/icons/ServiceLogo";
 import { api } from "@/client/lib/api";
+import { apiErrorMessage } from "@/client/lib/apiError";
 import { secretTypeService } from "@/client/lib/secretTypes";
 import { cn } from "@/client/lib/utils";
 import { invalidateVault } from "@/client/lib/vaultCache";
@@ -44,8 +45,10 @@ type VaultEntry = NonNullable<
 // t('vault.secretType.deepseek', 'DeepSeek')
 // t('vault.secretType.openrouter', 'OpenRouter')
 // t('vault.secretType.openai_compatible', 'OpenAI-compatible')
+// t('vault.secretType.typesafe', 'TypeSafe')
 // t('vault.secretType.elevenlabs', 'ElevenLabs')
 // t('vault.secretType.asaas', 'Asaas')
+// t('vault.secretType.resend', 'Resend')
 // t('vault.secretType.google_oauth', 'Google OAuth2')
 // t('vault.secretType.mcp_oauth', 'MCP OAuth2')
 // t('vault.secretType.mcp_env', 'MCP env var')
@@ -67,6 +70,7 @@ export function VaultPanel() {
     kind?: string | null;
     baseUrl?: string | null;
     paramName?: string | null;
+    fieldNames?: string[] | null;
     // "fill" mode: completing a PENDING entry (reference created without a secret). Opened via the
     // ?fill=<id> deeplink; behaves like update but the secret value becomes mandatory.
     fill?: boolean;
@@ -99,24 +103,45 @@ export function VaultPanel() {
     void load();
   }, [load]);
 
-  // Deeplink: /resources/vault?fill=<id> opens the fill modal for a pending entry once the list is
-  // loaded, then strips the param so a re-render / back-nav doesn't re-open it.
+  // Deeplink /resources/vault?fill=<id> opens the fill modal for a pending entry once the
+  // list is loaded, then strips the param so a re-render / back-nav doesn't re-open it.
+  //
+  // A MISS keeps the parameter and says so: the console resolves the tenant from localStorage, so a
+  // link built for another tenant finds nothing here, and keeping it lets the operator switch
+  // tenant in the header (a full reload) and resolve the same URL.
   const [searchParams, setSearchParams] = useSearchParams();
   const fillId = searchParams.get("fill");
+  const missReported = useRef<string | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs once per fill target; clearing the param makes fillId null so it won't re-fire.
   useEffect(() => {
     if (!fillId || loading) return;
+    // A failed load leaves `entries` empty, which is indistinguishable from "the tenant does not
+    // have it" and is not the same claim at all. Say nothing and leave the parameter: the panel's
+    // own error state is already on screen with its retry, and it is the honest diagnosis.
+    if (error) return;
     const entry = entries.find((e) => e.id === fillId);
-    if (entry) {
-      editModal.open({
-        id: entry.id,
-        name: entry.name,
-        kind: entry.kind,
-        baseUrl: entry.baseUrl,
-        paramName: entry.paramName,
-        fill: true,
-      });
+    if (!entry) {
+      if (missReported.current !== fillId) {
+        missReported.current = fillId;
+        showToast(
+          t(
+            "vault.fillLinkNotHere",
+            "That credential is not in the tenant you have open. Switch tenant and follow the link again.",
+          ),
+          "error",
+        );
+      }
+      return;
     }
+    editModal.open({
+      id: entry.id,
+      name: entry.name,
+      kind: entry.kind,
+      baseUrl: entry.baseUrl,
+      paramName: entry.paramName,
+      fieldNames: entry.fieldNames,
+      fill: true,
+    });
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
@@ -125,7 +150,7 @@ export function VaultPanel() {
       },
       { replace: true },
     );
-  }, [fillId, loading, entries]);
+  }, [fillId, loading, entries, error]);
 
   function openCreate() {
     editModal.open({});
@@ -137,6 +162,7 @@ export function VaultPanel() {
       kind: e.kind,
       baseUrl: e.baseUrl,
       paramName: e.paramName,
+      fieldNames: e.fieldNames,
       // A pending entry opens straight into "fill" mode (the secret becomes mandatory).
       fill: e.status === "pending",
     });
@@ -169,7 +195,10 @@ export function VaultPanel() {
     try {
       const { error: err } = await api.api.v1.vault({ id }).delete();
       if (err) {
-        showToast(t("vault.deleteError", "Could not delete."), "error");
+        showToast(
+          apiErrorMessage(err) || t("vault.deleteError", "Could not delete."),
+          "error",
+        );
         return;
       }
       showToast(t("vault.deleted", "Secret deleted."), "success");
@@ -184,7 +213,7 @@ export function VaultPanel() {
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-text-muted">
+        <p className="text-text-muted text-sm">
           {t(
             "vault.subtitle",
             "API keys and tokens your agents and integrations use.",
@@ -193,7 +222,7 @@ export function VaultPanel() {
         {entries.length > 0 && (
           <div className="relative w-64 max-w-xs">
             <Search
-              className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-text-muted"
+              className="text-text-muted pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2"
               aria-hidden="true"
             />
             <input
@@ -208,7 +237,7 @@ export function VaultPanel() {
                 "Search by name or type…",
               )}
               className={cn(
-                "w-full rounded-lg border border-border bg-bg-tertiary py-1.5 pl-9 text-sm text-text-primary placeholder-text-placeholder focus:border-border-focus focus:outline-none",
+                "border-border-hover bg-bg-tertiary text-text-primary placeholder-text-placeholder focus:border-border-focus focus:ring-accent-soft h-8 w-full rounded-md border pl-8 text-sm transition-colors focus:ring-2 focus:outline-none",
                 { "pr-8": !!query, "pr-4": !query },
               )}
             />
@@ -216,7 +245,7 @@ export function VaultPanel() {
               <button
                 type="button"
                 onClick={() => setQuery("")}
-                className="absolute top-1/2 right-3 -translate-y-1/2 text-text-muted hover:text-text-primary"
+                className="text-text-muted hover:text-text-primary absolute top-1/2 right-3 -translate-y-1/2"
                 aria-label={t("common.clearSearch", "Clear search")}
               >
                 <X className="h-4 w-4" aria-hidden="true" />
@@ -271,7 +300,7 @@ export function VaultPanel() {
 
             if (q && filtered.length === 0) {
               return (
-                <p className="px-4 py-3 text-sm text-text-muted">
+                <p className="text-text-muted px-4 py-3 text-sm">
                   {t("vault.noSearchResults", "No secrets match your search.")}
                 </p>
               );
@@ -282,19 +311,19 @@ export function VaultPanel() {
                 {filtered.map((e) => (
                   <li
                     key={e.id}
-                    className="flex items-center justify-between gap-3 border-border border-b px-4 py-3 last:border-b-0"
+                    className="border-border flex items-center justify-between gap-3 border-b px-4 py-3 last:border-b-0"
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <ServiceLogo
                         service={secretTypeService(e.kind)}
-                        className="h-4 w-4 shrink-0 text-text-muted"
+                        className="text-text-muted h-4 w-4 shrink-0"
                       />
                       <div className="min-w-0">
-                        <span className="truncate font-mono text-sm text-text-primary">
+                        <span className="text-text-primary truncate font-mono text-sm">
                           {e.name}
                         </span>
                         {e.baseUrl && (
-                          <p className="truncate text-text-muted text-xs">
+                          <p className="text-text-muted truncate text-xs">
                             {e.baseUrl}
                           </p>
                         )}
@@ -364,6 +393,7 @@ export function VaultPanel() {
           initialKind={editModal.payload?.kind ?? "generic"}
           initialBaseUrl={editModal.payload?.baseUrl ?? undefined}
           initialParamName={editModal.payload?.paramName ?? undefined}
+          initialFieldNames={editModal.payload?.fieldNames}
           onSaved={() => {
             editModal.close();
             invalidateVault();
@@ -384,7 +414,7 @@ export function VaultPanel() {
         modal={deleteModal}
         size="sm"
         title={t("vault.deleteTitle", "Delete secret")}
-        onCloseRequest={deleting ? () => undefined : undefined}
+        busy={deleting}
         footer={
           <div className="flex justify-end gap-2">
             <Button
@@ -401,7 +431,7 @@ export function VaultPanel() {
         }
       >
         <div className="flex flex-col gap-3">
-          <p className="text-sm text-text-secondary">
+          <p className="text-text-secondary text-sm">
             {t(
               "vault.deleteMessage",
               'Delete "{{name}}"? Anything using it will stop working.',
@@ -420,7 +450,7 @@ function RefList({ refs }: { refs: References | null }) {
   const { t } = useTranslation();
   if (!refs) {
     return (
-      <p className="text-sm text-text-muted">
+      <p className="text-text-muted text-sm">
         {t("common.loading", "Loading…")}
       </p>
     );
@@ -431,6 +461,8 @@ function RefList({ refs }: { refs: References | null }) {
     refs.integrations.length === 0 &&
     refs.agents.length === 0 &&
     refs.webhooks.length === 0 &&
+    refs.alertChannels.length === 0 &&
+    refs.dashboardSources.length === 0 &&
     refs.tenantSettings.length === 0;
   return (
     <div className="flex flex-col gap-3 text-sm">
@@ -475,12 +507,31 @@ function RefList({ refs }: { refs: References | null }) {
         }))}
       />
       <RefGroup
+        label={t("vault.refAlertChannels", "Alert channels")}
+        items={refs.alertChannels.map((n) => ({
+          key: n,
+          label: n,
+          to: "/webhooks",
+        }))}
+      />
+      <RefGroup
+        label={t("vault.refDashboardSources", "Dashboard data sources")}
+        items={refs.dashboardSources.map((n) => ({
+          key: n,
+          label: n,
+          to: "/dashboards/_sources",
+        }))}
+      />
+      <RefGroup
         label={t("vault.refTenantSettings", "Tenant settings")}
         items={refs.tenantSettings.map((k) => ({
           key: k,
           // biome-ignore lint/plugin/no-dynamic-i18n-key: tenant-setting keys registered via magic comments
           label: t(`vault.tenantSetting.${k}`, k),
-          to: "/resources/advanced",
+          to:
+            k === "occurrences"
+              ? "/resources/occurrences"
+              : "/resources/advanced",
         }))}
       />
       {empty && (
@@ -494,6 +545,7 @@ function RefList({ refs }: { refs: References | null }) {
 
 // Magic comments register the dynamic tenant-setting keys for the i18n extractor.
 // t('vault.tenantSetting.embedding', 'Knowledge base embeddings')
+// t('vault.tenantSetting.occurrences', 'Occurrence monitor')
 // t('vault.tenantSetting.langfuse', 'Observability (Langfuse)')
 
 interface RefItem {
@@ -508,7 +560,7 @@ function RefGroup({ label, items }: { label: string; items: RefItem[] }) {
   if (items.length === 0) return null;
   return (
     <div>
-      <p className="mb-1 font-medium text-text-secondary text-xs uppercase">
+      <p className="text-text-secondary mb-1 text-xs font-medium uppercase">
         {label}
       </p>
       <div className="flex flex-wrap gap-1.5">
@@ -517,7 +569,7 @@ function RefGroup({ label, items }: { label: string; items: RefItem[] }) {
             <Link key={i.key} to={i.to}>
               <Badge
                 variant="secondary"
-                className="transition-colors hover:bg-bg-hover"
+                className="hover:bg-bg-hover transition-colors"
               >
                 {i.label}
               </Badge>

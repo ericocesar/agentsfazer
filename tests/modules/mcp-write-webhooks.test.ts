@@ -1,15 +1,20 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@/../generated/prisma/client";
-import { encryptJson } from "@/api/lib/crypto";
+import { decryptJson, encryptJson } from "@/api/lib/crypto";
 import { listCatalog } from "@/modules/integrations/service";
 import type { VerifiedToken } from "@/modules/mcp/oauth/tokens";
 import {
   alertChannelCreate,
+  alertChannelTest,
+  alertChannelUpdate,
   integrationCreate,
+  integrationUpdate,
   webhookCreate,
   webhookDelete,
 } from "@/modules/mcp/write-webhooks";
+import { dbProbeFailed } from "@/tests/db-gate";
+import { outboundUrl } from "../utils/outbound";
 
 // Webhook/alert/integration write tools: gate is DB-free; dry-run, secret-by-reference, and the
 // DB-only apply paths (create/delete) need a real Postgres. External delivery (webhook_test) is
@@ -30,7 +35,7 @@ function principal(over: Partial<VerifiedToken>): VerifiedToken {
 describe("MCP webhooks/alerts/integrations gate (no DB)", () => {
   test("webhook_create without mcp:write → insufficient_scope", async () => {
     const r = await webhookCreate(principal({ scopes: ["mcp:read"] }), {
-      url: "https://x.example.com",
+      url: outboundUrl(),
       events: ["heartbeat"],
     });
     expect(r.ok).toBe(false);
@@ -39,11 +44,33 @@ describe("MCP webhooks/alerts/integrations gate (no DB)", () => {
 
   test("webhook_create with unknown event → error", async () => {
     const r = await webhookCreate(principal({}), {
-      url: "https://x.example.com",
+      url: outboundUrl(),
       events: ["not.a.real.event"],
     });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error).toContain("unknown event");
+  });
+
+  // NOTE: `dry_run` DEFAULTS to true here, so the preview is the operator's FIRST answer, and it must not
+  // echo the config back as approved when the apply would refuse it. A preview that answers only from
+  // its own arguments is not a preview of anything.
+  test("integration_create's dry run refuses a header name the apply would refuse", async () => {
+    const r = await integrationCreate(principal({}), {
+      catalog_type: "ASAAS",
+      name: "hdr-dry",
+      config: { authHeader: "asaas-access-token " },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("config.authHeader");
+  });
+
+  test("integration_create's dry run refuses a Sheets integration sent with no config", async () => {
+    const r = await integrationCreate(principal({}), {
+      catalog_type: "GOOGLE_SHEETS",
+      name: "sheets-dry",
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("config.spreadsheetId");
   });
 
   test("integration_create with unknown catalog_type → error", async () => {
@@ -72,8 +99,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -108,7 +135,7 @@ describe.skipIf(!dbUp)("MCP webhooks/alerts/integrations tools (DB)", () => {
         tenantId: tenantA,
         name: "discord-url",
         kind: "generic",
-        secret: encryptJson("https://discord.com/api/webhooks/123/abcdefTOKEN"),
+        secret: encryptJson(outboundUrl("/api/webhooks/123/abcdefTOKEN")),
       },
     });
   });
@@ -142,7 +169,7 @@ describe.skipIf(!dbUp)("MCP webhooks/alerts/integrations tools (DB)", () => {
     const r = await webhookCreate(
       p,
       {
-        url: "https://example.com/in",
+        url: outboundUrl("/in"),
         events: ["conversation.created"],
         secret_ref: "wh-secret",
         dry_run: false,
@@ -151,11 +178,11 @@ describe.skipIf(!dbUp)("MCP webhooks/alerts/integrations tools (DB)", () => {
     );
     expect(r.ok).toBe(true);
     const row = await suDb.webhookSubscription.findFirst({
-      where: { tenantId: tenantA, url: "https://example.com/in" },
+      where: { tenantId: tenantA, url: outboundUrl("/in") },
     });
     expect(row?.secretRef).toBe(`vault:${secretId}`);
     const audits = await suDb.auditLog.count({
-      where: { tenantId: tenantA, action: "mcp.webhook_create" },
+      where: { tenantId: tenantA, action: "webhook.create" },
     });
     expect(audits).toBe(1);
   });
@@ -204,6 +231,296 @@ describe.skipIf(!dbUp)("MCP webhooks/alerts/integrations tools (DB)", () => {
     expect(row).toBeNull();
   });
 
+  // NOTE: ── the test send on this transport ──
+  //
+  // `alert_channel_test` sits beside `webhook_test` and takes the same shape: one argument, no
+  // `dry_run`, acts on the call. A preview of a test would be a preview of a preview, and the whole
+  // value of the thing is that it ACTUALLY reaches the destination.
+
+  async function withStubbedFetch<T>(
+    reply: () => Response,
+    fn: (sent: string[]) => Promise<T>,
+  ): Promise<T> {
+    const sent: string[] = [];
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (url: string) => {
+      sent.push(String(url));
+      return reply();
+    }) as unknown as typeof fetch;
+    try {
+      return await fn(sent);
+    } finally {
+      globalThis.fetch = real;
+    }
+  }
+
+  // NOTE: ── the destination URL passed raw, write-only ──
+  //
+  // A Discord webhook URL embeds the bot token, so every answer the tool gives (preview, apply,
+  // refusal, test) and every audit row is searched for the token itself.
+
+  const RAW_TOKEN = "rawURLtoken1696";
+
+  async function auditText(tenantId: bigint): Promise<string> {
+    const rows = await suDb.auditLog.findMany({ where: { tenantId } });
+    return JSON.stringify(rows, (_k, v) =>
+      typeof v === "bigint" ? v.toString() : v,
+    );
+  }
+
+  test("alert_channel_create takes the URL raw, stores it encrypted, and no answer or audit row carries it", async () => {
+    const p = principal({ tenantId: tenantA });
+    const url = outboundUrl(`/api/webhooks/1696/${RAW_TOKEN}`);
+    const preview = await alertChannelCreate(
+      p,
+      { name: "raw-url", type: "discord", url },
+      { base: appDb },
+    );
+    expect(preview.ok).toBe(true);
+    expect(JSON.stringify(preview)).not.toContain(RAW_TOKEN);
+    if (preview.ok) {
+      const shown = preview.data.preview as Record<string, unknown>;
+      expect(shown.urlMasked).toBe("https://203.0.113.10/…");
+    }
+    expect(
+      await suDb.alertChannel.count({
+        where: { tenantId: tenantA, name: "raw-url" },
+      }),
+    ).toBe(0);
+
+    const applied = await alertChannelCreate(
+      p,
+      { name: "raw-url", type: "discord", url, dry_run: false },
+      { base: appDb },
+    );
+    expect(applied.ok).toBe(true);
+    expect(JSON.stringify(applied)).not.toContain(RAW_TOKEN);
+    const row = await suDb.alertChannel.findFirstOrThrow({
+      where: { tenantId: tenantA, name: "raw-url" },
+    });
+    expect(row.url).not.toContain(RAW_TOKEN);
+    expect(decryptJson<string>(row.url)).toBe(url);
+    expect(await auditText(tenantA)).toContain("alert_channel.create");
+    expect(await auditText(tenantA)).not.toContain(RAW_TOKEN);
+
+    const tested = await withStubbedFetch(
+      () => new Response(null, { status: 204 }),
+      async (sent) => {
+        const r = await alertChannelTest(
+          p,
+          { channel_id: String(row.id) },
+          { base: appDb },
+        );
+        expect(sent).toEqual([url]);
+        return r;
+      },
+    );
+    expect(tested.ok).toBe(true);
+    expect(JSON.stringify(tested)).not.toContain(RAW_TOKEN);
+  });
+
+  test("alert_channel_create refuses url together with url_ref, and neither, without writing", async () => {
+    const p = principal({ tenantId: tenantA });
+    const url = outboundUrl(`/api/webhooks/1696/${RAW_TOKEN}`);
+    const both = await alertChannelCreate(
+      p,
+      {
+        name: "both",
+        type: "discord",
+        url,
+        url_ref: "discord-url",
+        dry_run: false,
+      },
+      { base: appDb },
+    );
+    expect(both.ok).toBe(false);
+    expect(JSON.stringify(both)).not.toContain(RAW_TOKEN);
+    const neither = await alertChannelCreate(
+      p,
+      { name: "neither", type: "discord", dry_run: false },
+      { base: appDb },
+    );
+    expect(neither.ok).toBe(false);
+    expect(
+      await suDb.alertChannel.count({
+        where: { tenantId: tenantA, name: { in: ["both", "neither"] } },
+      }),
+    ).toBe(0);
+  });
+
+  test("a refused raw URL is not echoed back", async () => {
+    const r = await alertChannelCreate(
+      principal({ tenantId: tenantA }),
+      {
+        name: "ftp",
+        type: "webhook",
+        url: `ftp://203.0.113.10/${RAW_TOKEN}`,
+      },
+      { base: appDb },
+    );
+    expect(r.ok).toBe(false);
+    expect(JSON.stringify(r)).not.toContain(RAW_TOKEN);
+  });
+
+  test("alert_channel_update rotates the URL raw: the preview applies nothing, the apply moves the destination, nothing carries it", async () => {
+    const p = principal({ tenantId: tenantA });
+    const created = await alertChannelCreate(
+      p,
+      {
+        name: "rotate-raw",
+        type: "discord",
+        url_ref: "discord-url",
+        dry_run: false,
+      },
+      { base: appDb },
+    );
+    expect(created.ok).toBe(true);
+    const row = await suDb.alertChannel.findFirstOrThrow({
+      where: { tenantId: tenantA, name: "rotate-raw" },
+    });
+    const next = outboundUrl(`/api/webhooks/1696/new${RAW_TOKEN}`, 11);
+
+    const preview = await alertChannelUpdate(
+      p,
+      { channel_id: String(row.id), url: next },
+      { base: appDb },
+    );
+    expect(preview.ok).toBe(true);
+    expect(JSON.stringify(preview)).not.toContain(RAW_TOKEN);
+    if (preview.ok) {
+      expect(preview.data.urlRotated).toBe(true);
+      expect(preview.data.urlMasked).toBe("https://203.0.113.11/…");
+    }
+    const unchanged = await suDb.alertChannel.findUniqueOrThrow({
+      where: { id: row.id },
+    });
+    expect(unchanged.url).toBe(row.url);
+
+    const both = await alertChannelUpdate(
+      p,
+      {
+        channel_id: String(row.id),
+        url: next,
+        url_ref: "discord-url",
+        dry_run: false,
+      },
+      { base: appDb },
+    );
+    expect(both.ok).toBe(false);
+    expect(
+      (await suDb.alertChannel.findUniqueOrThrow({ where: { id: row.id } }))
+        .url,
+    ).toBe(row.url);
+
+    const applied = await alertChannelUpdate(
+      p,
+      { channel_id: String(row.id), url: next, dry_run: false },
+      { base: appDb },
+    );
+    expect(applied.ok).toBe(true);
+    expect(JSON.stringify(applied)).not.toContain(RAW_TOKEN);
+    const after = await suDb.alertChannel.findUniqueOrThrow({
+      where: { id: row.id },
+    });
+    expect(decryptJson<string>(after.url)).toBe(next);
+    expect(await auditText(tenantA)).toContain("alert_channel.update");
+    expect(await auditText(tenantA)).not.toContain(RAW_TOKEN);
+
+    await withStubbedFetch(
+      () => new Response(null, { status: 204 }),
+      async (sent) => {
+        await alertChannelTest(
+          p,
+          { channel_id: String(row.id) },
+          { base: appDb },
+        );
+        expect(sent).toEqual([next]);
+      },
+    );
+  });
+
+  test("alert_channel_test sends on the call and returns the outcome", async () => {
+    const p = principal({ tenantId: tenantA });
+    const created = await alertChannelCreate(
+      p,
+      {
+        name: "mcp-tested",
+        type: "discord",
+        url_ref: "discord-url",
+        dry_run: false,
+      },
+      { base: appDb },
+    );
+    expect(created.ok).toBe(true);
+    const row = await suDb.alertChannel.findFirstOrThrow({
+      where: { tenantId: tenantA, name: "mcp-tested" },
+    });
+    await suDb.$executeRawUnsafe(
+      `DELETE FROM audit_logs WHERE tenant_id = ${tenantA}`,
+    );
+
+    const r = await withStubbedFetch(
+      () => new Response(null, { status: 204 }),
+      async (sent) => {
+        const res = await alertChannelTest(
+          p,
+          { channel_id: String(row.id) },
+          { base: appDb },
+        );
+        // One argument and it went out: no second call with an apply flag.
+        expect(sent).toHaveLength(1);
+        return res;
+      },
+    );
+
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      const result = (r.data as { result: Record<string, unknown> }).result;
+      expect(result.ok).toBe(true);
+      expect(result.status).toBe(204);
+      expect(typeof result.durationMs).toBe("number");
+      // The channel's URL embeds a Discord bot token, and this response is what an MCP client puts
+      // in a transcript.
+      expect(JSON.stringify(r.data)).not.toContain("abcdefTOKEN");
+    }
+    // Nothing recorded, same decision as `webhook_test`: the trail records changes.
+    expect(await suDb.auditLog.count({ where: { tenantId: tenantA } })).toBe(0);
+    expect(
+      await suDb.alertDelivery.count({ where: { channelId: row.id } }),
+    ).toBe(0);
+  });
+
+  test("alert_channel_test does not reach another tenant's channel", async () => {
+    const mine = await alertChannelCreate(
+      principal({ tenantId: tenantA }),
+      {
+        name: "mcp-fenced",
+        type: "discord",
+        url_ref: "discord-url",
+        dry_run: false,
+      },
+      { base: appDb },
+    );
+    expect(mine.ok).toBe(true);
+    const row = await suDb.alertChannel.findFirstOrThrow({
+      where: { tenantId: tenantA, name: "mcp-fenced" },
+    });
+
+    await withStubbedFetch(
+      () => new Response(null, { status: 204 }),
+      async (sent) => {
+        const r = await alertChannelTest(
+          principal({ tenantId: tenantB }),
+          { channel_id: String(row.id) },
+          { base: appDb },
+        );
+        expect(r.ok).toBe(false);
+        // And the refusal is a refusal, not a delivery to somebody else's destination.
+        expect(sent).toHaveLength(0);
+      },
+    );
+  });
+
   test("integration_create applies but never returns the raw route token", async () => {
     const p = principal({ tenantId: tenantA });
     const catalogType = listCatalog()[0]?.catalogType;
@@ -227,12 +544,59 @@ describe.skipIf(!dbUp)("MCP webhooks/alerts/integrations tools (DB)", () => {
     }
   });
 
+  // NOTE: The other half: the update tool has its own dry-run branch, and a rule enforced on only one of
+  // the two would let an operator edit an instance into exactly what create refuses.
+  test("integration_update's dry run refuses it too", async () => {
+    const p = principal({ tenantId: tenantA });
+    const created = await integrationCreate(
+      p,
+      { catalog_type: "ASAAS", name: "hdr-updatable", dry_run: false },
+      { base: appDb },
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const r = await integrationUpdate(
+      p,
+      {
+        integration_id: created.data.id as string,
+        config: { authHeader: "x tok" },
+      },
+      { base: appDb },
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("config.authHeader");
+  });
+
+  test("integration_create still takes a vault NAME, now that the column will not", async () => {
+    // The write boundary refuses anything that is not `vault:<id>`, and MCP is the transport that
+    // speaks names: it resolves them here, before the service ever sees the argument. This is the
+    // test that says the two decisions fit together: tightening the column did not make the tool
+    // that talks to a model start demanding numeric ids.
+    const r = await integrationCreate(
+      principal({ tenantId: tenantA }),
+      {
+        catalog_type: "ASAAS",
+        name: "named-secret-integration",
+        inbound_auth_strategy: "STATIC_HEADER",
+        inbound_secret_ref: "wh-secret",
+        dry_run: false,
+      },
+      { base: appDb },
+    );
+    expect(r.ok).toBe(true);
+    const row = await suDb.integrationInstance.findFirst({
+      where: { tenantId: tenantA, name: "named-secret-integration" },
+      select: { inboundSecretRef: true },
+    });
+    expect(row?.inboundSecretRef).toBe(`vault:${secretId}`);
+  });
+
   test("webhook_delete cross-tenant → not found", async () => {
     // Create a webhook in tenantA, then attempt deletion as tenantB.
     const own = await webhookCreate(
       principal({ tenantId: tenantA }),
       {
-        url: "https://example.com/fenced",
+        url: outboundUrl("/fenced"),
         events: ["heartbeat"],
         dry_run: false,
       },
@@ -240,7 +604,7 @@ describe.skipIf(!dbUp)("MCP webhooks/alerts/integrations tools (DB)", () => {
     );
     expect(own.ok).toBe(true);
     const row = await suDb.webhookSubscription.findFirst({
-      where: { tenantId: tenantA, url: "https://example.com/fenced" },
+      where: { tenantId: tenantA, url: outboundUrl("/fenced") },
     });
     const r = await webhookDelete(
       principal({ tenantId: tenantB }),

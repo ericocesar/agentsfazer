@@ -1,22 +1,52 @@
-import { MultiServerMCPClient } from "@langchain/mcp-adapters";
 import { z } from "zod";
 import type { PrismaClient } from "@/../generated/prisma/client";
+import logger from "@/api/lib/logger";
 import basePrisma from "@/api/lib/prisma";
 import config from "@/config";
-import { buildConnConfig } from "@/graph/tools/mcp";
-import { AppError, ConflictError, NotFoundError } from "@/lib/errors";
+import {
+  buildConnConfig,
+  discoverMcpServer,
+  httpErrorCode,
+} from "@/graph/tools/mcp";
+import {
+  AppError,
+  ConflictError,
+  NotFoundError,
+  quotingReason,
+} from "@/lib/errors";
 import {
   hasSafeStdioCommandChars,
   isMcpStdioLauncher,
   MCP_STDIO_LAUNCHERS,
   stdioCommandLauncher,
 } from "@/lib/mcp-launchers";
+import { parseInput } from "@/lib/parse-input";
 import { assertSafeOutboundUrl } from "@/lib/ssrf";
 import { runScopedOn, type ScopedDb, type TenantContext } from "@/lib/tenancy";
+import {
+  markUndisclosed,
+  redactEndpoint,
+  refForAudit,
+  undisclosedMoved,
+} from "@/modules/audit/projection";
+import { auditMutation, projectionMoved } from "@/modules/audit/service";
+import {
+  credentialHeaderName,
+  type McpHeaders,
+  mcpHeadersInput,
+  mcpHeadersProblem,
+  readMcpHeaders,
+} from "@/modules/mcp-connections/headers";
 import { ensureFreshGoogleAccessToken } from "@/modules/vault/google-oauth";
 import { ensureFreshMcpAccessToken } from "@/modules/vault/mcp-oauth";
 import { isManagedOAuthKind } from "@/modules/vault/secret-types";
-import { tryResolveVaultEntry } from "@/modules/vault/service";
+import {
+  readableVaultRef,
+  readVaultRefFacts,
+  readVaultRefId,
+  requireVaultRef,
+  tryResolveVaultEntry,
+} from "@/modules/vault/service";
 
 // MCP server connections (per-tenant). The connection is the transport + endpoint + a vault
 // credential reference; the per-agent allowlist of discovered tools lives in AgentToolSelection
@@ -32,6 +62,7 @@ export interface McpConnectionDto {
   url: string | null;
   command: string | null;
   credentialRef: string | null;
+  headers: McpHeaders;
   enabled: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -44,6 +75,7 @@ const SELECT = {
   url: true,
   command: true,
   credentialRef: true,
+  headers: true,
   enabled: true,
   createdAt: true,
   updatedAt: true,
@@ -56,12 +88,57 @@ function toDto(r: {
   url: string | null;
   command: string | null;
   credentialRef: string | null;
+  headers: unknown;
   enabled: boolean;
   createdAt: Date;
   updatedAt: Date;
 }): McpConnectionDto {
-  return { ...r, id: String(r.id) };
+  // NOTE: `credentialRef` is handed out only where it NAMES an entry: rows can predate
+  // `requireVaultRef` and hold a value no resolver matches, and `mcp_connection_list` returns this DTO
+  // under a scope narrower than the console's.
+  return {
+    ...r,
+    id: String(r.id),
+    credentialRef: readableVaultRef(r.credentialRef),
+    headers: readMcpHeaders(r.headers),
+  };
 }
+
+// What the audit row carries: identity, policy and shape are PROJECTED, the rest is in `UNDISCLOSED`
+// and compared without being carried (a column in neither changes without writing a row). `url` is
+// redacted to its origin and `command` projected as its launcher (`bunx`/`uvx`): both can carry a
+// token on an append-only row every tenant admin reads; both whole values are still compared. The raw
+// `credentialRef` is compared too, since two opaque values project identically and legacy rows can
+// hold them. `tests/modules/audit-config-families.test.ts` holds the fence over this model's columns.
+function auditProjection(r: {
+  name: string;
+  transport: string;
+  url: string | null;
+  command: string | null;
+  credentialRef: string | null;
+  headers: unknown;
+  enabled: boolean;
+}) {
+  const cred = refForAudit(r.credentialRef);
+  return {
+    name: r.name,
+    transport: r.transport,
+    urlMasked: r.url === null ? null : redactEndpoint(r.url),
+    commandLauncher:
+      r.command === null ? null : stdioCommandLauncher(r.command),
+    credentialRef: cred.ref,
+    credentialRefOpaque: cred.opaque,
+    headerNames: Object.keys(readMcpHeaders(r.headers)).sort(),
+    enabled: r.enabled,
+  };
+}
+
+// The columns the projection above may not publish, compared and never carried
+// (`@/modules/audit/projection`). All three are in BOTH halves: the row shows the URL's origin, the
+// stdio launcher and the readable ref, and the comparison sees the whole value, so a token moved
+// inside a path or an argument still records that the connection changed. `headers` shows its
+// names only: a value is a template, but an operator can still type a literal key into one.
+const UNDISCLOSED = ["url", "command", "credentialRef", "headers"] as const;
 
 export const mcpConnectionCreateSchema = z
   .object({
@@ -70,6 +147,7 @@ export const mcpConnectionCreateSchema = z
     url: z.string().url().max(2000).nullish(),
     command: z.string().min(1).max(2000).nullish(),
     credentialRef: z.string().min(1).max(128).nullish(),
+    headers: mcpHeadersInput.optional(),
     enabled: z.boolean().optional(),
   })
   .strict();
@@ -110,6 +188,7 @@ async function assertTransportValid(effective: {
         `stdio command must start with a supported launcher (${MCP_STDIO_LAUNCHERS.join(", ")})`,
         400,
         "errors.mcpLauncherInvalid",
+        { launchers: MCP_STDIO_LAUNCHERS.join(", ") },
       );
     }
     // Defense in depth: reject shell metacharacters / control chars / over-long input. The spawn is
@@ -132,6 +211,51 @@ async function assertTransportValid(effective: {
     );
   }
   await assertSafeOutboundUrl(effective.url);
+}
+
+export function assertHeadersFit(
+  headers: Record<string, unknown>,
+  transport: string,
+  credentialHeader: string | null,
+): asserts headers is McpHeaders {
+  const problem = mcpHeadersProblem(headers, transport, credentialHeader);
+  if (problem) {
+    const error = new AppError(
+      `invalid headers: ${problem.message}`,
+      400,
+      "errors.mcpHeadersInvalid",
+      { reason: problem.message },
+      "headers",
+    );
+    throw quotingReason(error, problem);
+  }
+}
+
+async function credentialHeaderFor(
+  db: ScopedDb,
+  ref: string | null,
+): Promise<string | null> {
+  if (!ref) return null;
+  const entry = await readVaultRefFacts(db, ref);
+  return credentialHeaderName(true, entry?.kind, entry?.paramName);
+}
+
+// The half of the headers check that needs the credential: a declared header may not be the one the
+// credential is sent in. Exported for the MCP dry run, which asks it of the state the write would
+// leave; the write asks it again inside its transaction.
+export async function assertMcpConnectionHeadersFit(
+  ctx: TenantContext,
+  state: {
+    headers: Record<string, unknown>;
+    transport: string;
+    credentialRef: string | null;
+  },
+  base: PrismaClient = basePrisma,
+): Promise<void> {
+  const credentialHeader = await runScopedOn(base, ctx, (db) =>
+    credentialHeaderFor(db, state.credentialRef),
+  );
+  assertHeadersFit(state.headers, state.transport, credentialHeader);
 }
 
 export async function listMcpConnections(
@@ -177,8 +301,32 @@ async function assertNameFree(
     throw new ConflictError(
       "mcp connection name already in use",
       "errors.mcpNameTaken",
+      "name",
     );
   }
+}
+
+// Everything `createMcpConnection` refuses about an input WITHOUT reading the database, as one call,
+// so the MCP dry run answers with the apply's verdict. Async only because `assertTransportValid` is;
+// it makes no query.
+export async function assertMcpConnectionCreatable(input: McpConnectionCreate) {
+  const data = parseInput(mcpConnectionCreateSchema, input);
+  await assertTransportValid(data);
+  const headers = data.headers ?? {};
+  assertHeadersFit(headers, data.transport, null);
+  return data;
+}
+
+// ADVISORY, like `assertToolNameAvailable`: it reads outside the write's transaction, so
+// `assertNameFree` inside the tx stays the authority; this lets the preview refuse the common reuse.
+// `exceptId` for the update path: a connection keeping its own name is not a collision.
+export async function assertMcpConnectionNameAvailable(
+  ctx: TenantContext,
+  name: string,
+  base: PrismaClient = basePrisma,
+  exceptId?: bigint,
+): Promise<void> {
+  await runScopedOn(base, ctx, (db) => assertNameFree(db, name, exceptId));
 }
 
 export async function createMcpConnection(
@@ -188,10 +336,18 @@ export async function createMcpConnection(
 ): Promise<McpConnectionDto> {
   if (ctx.tenantId === null) throw new AppError("tenant required", 400);
   const tenantId = ctx.tenantId;
-  const data = mcpConnectionCreateSchema.parse(input);
-  await assertTransportValid(data);
+  const data = await assertMcpConnectionCreatable(input);
   return runScopedOn(base, ctx, async (db) => {
     await assertNameFree(db, data.name);
+    const credentialRef = data.credentialRef
+      ? await requireVaultRef(db, data.credentialRef, "credentialRef")
+      : null;
+    const headers = data.headers ?? {};
+    assertHeadersFit(
+      headers,
+      data.transport,
+      await credentialHeaderFor(db, credentialRef),
+    );
     const row = await db.mcpServerConnection.create({
       data: {
         tenantId,
@@ -199,13 +355,45 @@ export async function createMcpConnection(
         transport: data.transport,
         url: data.url ?? null,
         command: data.command ?? null,
-        credentialRef: data.credentialRef ?? null,
+        credentialRef,
+        headers,
         enabled: data.enabled ?? true,
       },
       select: SELECT,
     });
+    await auditMutation(db, ctx, {
+      action: "mcp_connection.create",
+      target: `mcp_connection:${row.id}`,
+      after: auditProjection(row),
+    });
     return toDto(row);
   });
+}
+
+// The judgement `updateMcpConnection` makes about a patch (schema, and that the MERGED
+// transport/url/command is coherent and reachable), against a snapshot the CALLER supplies so the MCP
+// preview validates and renders from the same row; reading twice could approve one state and
+// describe another.
+export async function assertMcpConnectionUpdatable(
+  patch: McpConnectionUpdate,
+  current: {
+    transport: string;
+    url: string | null;
+    command: string | null;
+    headers: unknown;
+  },
+): Promise<McpConnectionUpdate> {
+  const data = parseInput(mcpConnectionUpdateSchema, patch);
+  const transport = data.transport ?? current.transport;
+  // Re-validate the merged result (SSRF/DNS outside the tx).
+  await assertTransportValid({
+    transport,
+    url: data.url !== undefined ? data.url : current.url,
+    command: data.command !== undefined ? data.command : current.command,
+  });
+  const headers = data.headers ?? readMcpHeaders(current.headers);
+  assertHeadersFit(headers, transport, null);
+  return data;
 }
 
 export async function updateMcpConnection(
@@ -214,11 +402,10 @@ export async function updateMcpConnection(
   patch: McpConnectionUpdate,
   base: PrismaClient = basePrisma,
 ): Promise<McpConnectionDto> {
-  const data = mcpConnectionUpdateSchema.parse(patch);
   const current = await runScopedOn(base, ctx, (db) =>
     db.mcpServerConnection.findUnique({
       where: { id },
-      select: { transport: true, url: true, command: true },
+      select: { transport: true, url: true, command: true, headers: true },
     }),
   );
   if (!current) {
@@ -227,14 +414,32 @@ export async function updateMcpConnection(
       "errors.mcpConnectionNotFound",
     );
   }
-  // Re-validate the merged result (SSRF/DNS outside the tx).
-  await assertTransportValid({
-    transport: data.transport ?? current.transport,
-    url: data.url !== undefined ? data.url : current.url,
-    command: data.command !== undefined ? data.command : current.command,
-  });
+  const data = await assertMcpConnectionUpdatable(patch, current);
   return runScopedOn(base, ctx, async (db) => {
+    // LOCKED before the snapshot the trail compares against. The `current` read above is outside
+    // this transaction on purpose — it feeds the SSRF check, which does DNS — so it is not the
+    // snapshot: at READ COMMITTED two concurrent PATCHes would both read state A, the first commits
+    // B, and the second files a row saying A became C, attributing B's change to whoever wrote C.
+    await db.$queryRaw`SELECT 1 FROM "mcp_server_connections" WHERE "id" = ${id} FOR UPDATE`;
+    const snapshot = await db.mcpServerConnection.findUniqueOrThrow({
+      where: { id },
+      select: SELECT,
+    });
     if (data.name) await assertNameFree(db, data.name, id);
+    const credentialRef = data.credentialRef
+      ? await requireVaultRef(db, data.credentialRef, "credentialRef")
+      : null;
+    const headers = data.headers ?? readMcpHeaders(snapshot.headers);
+    assertHeadersFit(
+      headers,
+      data.transport ?? snapshot.transport,
+      await credentialHeaderFor(
+        db,
+        data.credentialRef !== undefined
+          ? credentialRef
+          : snapshot.credentialRef,
+      ),
+    );
     await db.mcpServerConnection.update({
       where: { id },
       data: {
@@ -244,9 +449,8 @@ export async function updateMcpConnection(
         ...(data.command !== undefined
           ? { command: data.command ?? null }
           : {}),
-        ...(data.credentialRef !== undefined
-          ? { credentialRef: data.credentialRef ?? null }
-          : {}),
+        ...(data.credentialRef !== undefined ? { credentialRef } : {}),
+        ...(data.headers !== undefined ? { headers } : {}),
         ...(data.enabled !== undefined ? { enabled: data.enabled } : {}),
       },
     });
@@ -254,6 +458,17 @@ export async function updateMcpConnection(
       where: { id },
       select: SELECT,
     });
+    const beforeProj = auditProjection(snapshot);
+    const afterProj = auditProjection(row);
+    const undisclosed = undisclosedMoved(snapshot, row, UNDISCLOSED);
+    if (undisclosed || projectionMoved(beforeProj, afterProj)) {
+      await auditMutation(db, ctx, {
+        action: "mcp_connection.update",
+        target: `mcp_connection:${id}`,
+        before: undisclosed ? markUndisclosed(beforeProj) : beforeProj,
+        after: undisclosed ? markUndisclosed(afterProj) : afterProj,
+      });
+    }
     return toDto(row);
   });
 }
@@ -264,13 +479,25 @@ export async function deleteMcpConnection(
   base: PrismaClient = basePrisma,
 ): Promise<void> {
   await runScopedOn(base, ctx, async (db) => {
+    // Locked, then read before the delete: after `deleteMany` there is nothing left to name what
+    // was removed.
+    await db.$queryRaw`SELECT 1 FROM "mcp_server_connections" WHERE "id" = ${id} FOR UPDATE`;
+    const current = await db.mcpServerConnection.findUnique({
+      where: { id },
+      select: SELECT,
+    });
     const res = await db.mcpServerConnection.deleteMany({ where: { id } });
-    if (res.count === 0) {
+    if (res.count === 0 || !current) {
       throw new NotFoundError(
         "mcp connection not found",
         "errors.mcpConnectionNotFound",
       );
     }
+    await auditMutation(db, ctx, {
+      action: "mcp_connection.delete",
+      target: `mcp_connection:${id}`,
+      before: auditProjection(current),
+    });
   });
 }
 
@@ -381,6 +608,98 @@ export interface DiscoveredMcp {
   instructions: string | null;
 }
 
+// How long the console's discovery waits for the server: under the ~30s after which the HTTP
+// client gives up on the request, so a server that hangs answers with a reason instead of a
+// dropped connection. The connection still closes when the SDK's own request timeout fires.
+const DISCOVERY_TIMEOUT_MS = 20_000;
+
+class DiscoveryTimeout extends Error {}
+
+function withDiscoveryTimeout<T>(
+  work: Promise<T>,
+  ms = DISCOVERY_TIMEOUT_MS,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new DiscoveryTimeout(`${ms / 1000}`)), ms);
+  });
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
+
+// Error codes the runtime gives a request that never reached a server (Bun's and Node's spellings).
+const UNREACHABLE_CODES = new Set([
+  "ConnectionRefused",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "FailedToOpenSocket",
+]);
+
+function unreachable(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; cur && depth < 5; depth++) {
+    const code = (cur as { code?: unknown }).code;
+    if (typeof code === "string" && UNREACHABLE_CODES.has(code)) return true;
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+// A failed discovery is the MCP server's failure, not ours: 502 with a sentence the console shows
+// as is, by kind (credential refused, an HTTP status, no answer in time, not reachable, anything
+// else). The upstream error's own text stays in the log, since a response body can echo the
+// request URL and the credential in its query.
+function discoveryError(err: unknown): AppError {
+  if (err instanceof AppError) return err;
+  if (err instanceof DiscoveryTimeout) {
+    const seconds = Number(err.message);
+    return new AppError(
+      `the MCP server did not answer within ${seconds}s`,
+      502,
+      "errors.mcpDiscoveryTimeout",
+      { seconds },
+    );
+  }
+  // Only an HTTP error status counts; a JSON-RPC error carries a negative protocol code
+  // (-32601) in the same field, and that is a malformed exchange, not an HTTP answer.
+  const code = httpErrorCode(err);
+  const status = code !== null && code >= 400 && code < 600 ? code : null;
+  if (status === 401 || status === 403) {
+    return new AppError(
+      `the MCP server refused the credential (HTTP ${status})`,
+      502,
+      "errors.mcpDiscoveryAuth",
+      { status },
+    );
+  }
+  if (status !== null) {
+    return new AppError(
+      `the MCP server answered HTTP ${status}`,
+      502,
+      "errors.mcpDiscoveryHttp",
+      { status },
+    );
+  }
+  if (unreachable(err)) {
+    return new AppError(
+      "could not reach the MCP server",
+      502,
+      "errors.mcpDiscoveryUnreachable",
+    );
+  }
+  return new AppError(
+    "the MCP server could not be listed",
+    502,
+    "errors.mcpDiscoveryFailed",
+  );
+}
+
+export const __discoveryForTest = { discoveryError, withDiscoveryTimeout };
+
 export async function discoverMcpTools(
   ctx: TenantContext,
   id: bigint,
@@ -404,7 +723,7 @@ export async function discoverMcpTools(
       );
     }
     const entry = conn.credentialRef
-      ? await tryResolveVaultEntry<unknown>(db, conn.credentialRef)
+      ? await tryResolveVaultEntry(db, conn.credentialRef)
       : null;
     return {
       ...conn,
@@ -424,9 +743,7 @@ export async function discoverMcpTools(
   // connecting, so Discover authenticates the same way a live agent turn does.
   let secret = sel.secret;
   if (isManagedOAuthKind(sel.kind) && sel.credentialRef) {
-    const id2 = sel.credentialRef.startsWith("vault:")
-      ? BigInt(sel.credentialRef.slice("vault:".length))
-      : null;
+    const id2 = readVaultRefId(sel.credentialRef);
     if (id2 !== null) {
       secret =
         sel.kind === "mcp_oauth"
@@ -435,50 +752,36 @@ export async function discoverMcpTools(
     }
   }
 
-  const connConfig = await buildConnConfig(
-    {
-      connId: id,
-      name: sel.name,
-      transport: sel.transport,
-      url: sel.url,
-      command: sel.command,
-      secret,
-      credentialBaseUrl: sel.credentialBaseUrl,
-      credentialKind: sel.kind,
-      credentialParamName: sel.paramName,
-      enabledTools: [],
-    },
-    { stdioEnabled: config.mcpStdioEnabled },
-  );
-  const client = new MultiServerMCPClient({
-    throwOnLoadError: true,
-    prefixToolNameWithServerName: false,
-    additionalToolNamePrefix: "",
-    useStandardContentBlocks: true,
-    mcpServers: { [sel.name]: connConfig },
+  const target = {
+    connId: id,
+    name: sel.name,
+    transport: sel.transport,
+    url: sel.url,
+    command: sel.command,
+    secret,
+    credentialBaseUrl: sel.credentialBaseUrl,
+    credentialKind: sel.kind,
+    credentialParamName: sel.paramName,
+    enabledTools: [],
+  };
+  const connConfig = await buildConnConfig(target, {
+    stdioEnabled: config.mcpStdioEnabled,
   });
-  try {
-    const tools = await client.getTools();
-    // Best-effort: the server's native `instructions` (MCP initialize result) for the UI scope hint.
-    let instructions: string | null = null;
-    try {
-      const raw = (await client.getClient(sel.name))?.getInstructions();
-      instructions = typeof raw === "string" && raw.trim() ? raw.trim() : null;
-    } catch {
-      instructions = null;
-    }
-    return {
-      instructions,
-      tools: tools.map((t) => ({
-        name: t.name,
-        description:
-          typeof t.description === "string" && t.description.length > 0
-            ? t.description
-            : null,
-        args: summarizeToolArgs((t as { schema?: unknown }).schema),
-      })),
-    };
-  } finally {
-    await client.close().catch(() => {});
-  }
+  const { tools, instructions } = await withDiscoveryTimeout(
+    discoverMcpServer(target, connConfig),
+  ).catch((err: unknown) => {
+    logger.warn({ err, mcp: sel.name }, "mcp discovery failed");
+    throw discoveryError(err);
+  });
+  return {
+    instructions,
+    tools: tools.map((t) => ({
+      name: t.name,
+      description:
+        typeof t.description === "string" && t.description.length > 0
+          ? t.description
+          : null,
+      args: summarizeToolArgs((t as { schema?: unknown }).schema),
+    })),
+  };
 }

@@ -1,10 +1,11 @@
 import type { PrismaClient } from "@/../generated/prisma/client";
 import basePrisma from "@/api/lib/prisma";
 import { AppError, NotFoundError } from "@/lib/errors";
+import { fetchBounded } from "@/lib/outbound";
 import { assertSafeOutboundUrl } from "@/lib/ssrf";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { ensureFreshGoogleAccessToken } from "@/modules/vault/google-oauth";
-import { tryResolveVaultEntry } from "@/modules/vault/service";
+import { readVaultRefId, tryResolveVaultEntry } from "@/modules/vault/service";
 
 // Lists the folders a connected google_oauth credential can see, so the Drive integration modal lets
 // the operator SEARCH and PICK a folder to scope file search to (instead of pasting an opaque folder
@@ -73,25 +74,26 @@ export async function listCredentialDriveFolders(
   const resolveEntry =
     deps.resolveEntry ??
     ((ref: string) =>
-      runScopedOn(base, ctx, (db) => tryResolveVaultEntry<unknown>(db, ref)));
+      runScopedOn(base, ctx, (db) => tryResolveVaultEntry(db, ref)));
   const entry = await resolveEntry(credentialRef);
   if (!entry)
-    throw new NotFoundError("Credential not found.", "errors.notFound");
+    throw new NotFoundError(
+      "Credential not found.",
+      "errors.googleCredentialNotFound",
+    );
   if (entry.kind !== "google_oauth") {
     throw new AppError(
       "Credential is not a connected Google account.",
       400,
-      "errors.badRequest",
+      "errors.googleCredentialNotConnected",
     );
   }
-  const entryId = credentialRef.startsWith("vault:")
-    ? BigInt(credentialRef.slice("vault:".length))
-    : null;
+  const entryId = readVaultRefId(credentialRef);
   if (entryId === null) {
     throw new AppError(
       "Invalid credential reference.",
       400,
-      "errors.badRequest",
+      "errors.invalidCredentialRef",
     );
   }
   const token = deps.resolveToken
@@ -101,29 +103,26 @@ export async function listCredentialDriveFolders(
   const assertSafe = deps.assertSafe ?? assertSafeOutboundUrl;
   await assertSafe(GDRIVE_FOLDER_LIST_URL);
   const doFetch = deps.fetchImpl ?? fetch;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
-  let status: number;
-  let json: unknown = null;
-  try {
-    const res = await doFetch(GDRIVE_FOLDER_LIST_URL, {
+  // The cap is on what is READ, not a slice of what was already read: `.text()` buffers the
+  // whole body before any limit applies.
+  const { res, body } = await fetchBounded(
+    GDRIVE_FOLDER_LIST_URL,
+    {
       method: "GET",
       headers: {
         Authorization: `Bearer ${token}`,
         "User-Agent": "agents",
       },
       redirect: "error",
-      signal: ctrl.signal,
-    });
-    status = res.status;
-    const text = (await res.text()).slice(0, MAX_RESPONSE_CHARS);
-    try {
-      json = JSON.parse(text);
-    } catch {
-      // non-JSON → handled below
-    }
-  } finally {
-    clearTimeout(timer);
+    },
+    { timeoutMs: TIMEOUT_MS, cap: MAX_RESPONSE_CHARS, fetchImpl: doFetch },
+  );
+  const status = res.status;
+  let json: unknown = null;
+  try {
+    json = JSON.parse(body.text);
+  } catch {
+    // non-JSON → handled below
   }
   if (status < 200 || status >= 300) {
     // 403 here is almost always an insufficient OAuth scope: the connected account lacks Drive read
@@ -133,13 +132,14 @@ export async function listCredentialDriveFolders(
       throw new AppError(
         "Google Drive denied the request. Reconnect the credential granting the 'Drive (read-only)' or 'Drive (full access)' scope (the 'Drive (app files)' scope cannot list existing folders).",
         502,
-        "errors.upstream",
+        "errors.googleDriveScopeDenied",
       );
     }
     throw new AppError(
       `Google Drive returned HTTP ${status}.`,
       502,
-      "errors.upstream",
+      "errors.integrationHttpError",
+      { provider: "Google Drive", status },
     );
   }
   return mapDriveFolderListResponse(json);

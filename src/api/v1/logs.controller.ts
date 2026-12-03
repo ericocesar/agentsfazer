@@ -1,5 +1,11 @@
 import { Elysia, t } from "elysia";
 import { doc, errors } from "@/api/lib/openapi";
+import {
+  parseQueryCount,
+  parseQueryId,
+  parseQueryInstant,
+  parseQueryText,
+} from "@/api/lib/query-filters";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import { ForbiddenError, TenantTargetRequiredError } from "@/lib/errors";
 import { instanceIdentity } from "@/lib/instance";
@@ -12,28 +18,13 @@ import { listExecutionLogs } from "@/modules/flowlog/read";
 
 // Execution-flow log read surface (the Logs page). TENANT_ADMIN; RLS-scoped. Keyset pagination by
 // id desc (pass `cursor` back for the next page). `source` defaults to "inbox" (real traffic);
-// pass source=all|playground to widen. SUPER_ADMIN picks the tenant via the X-Tenant-Id header
+// pass source=all|playground|client to widen. SUPER_ADMIN picks the tenant via the X-Tenant-Id header
 // (resolved by tenancyPlugin → ctxOrThrow demands a concrete tenant).
 
 function ctxOrThrow(ctx: TenantContext | null): TenantContext {
   if (!ctx) throw new ForbiddenError();
   if (ctx.tenantId === null) throw new TenantTargetRequiredError();
   return ctx;
-}
-
-function parseDate(s?: string): Date | undefined {
-  if (!s) return undefined;
-  const d = new Date(s);
-  return Number.isNaN(d.getTime()) ? undefined : d;
-}
-
-function parseBigInt(s?: string): bigint | undefined {
-  if (!s) return undefined;
-  try {
-    return BigInt(s);
-  } catch {
-    return undefined;
-  }
 }
 
 function parseFormat(s?: string): LogExportFormat {
@@ -50,27 +41,37 @@ export const logsController = new Elysia({
     async ({ tenantContext, query }) => ({
       instance: instanceIdentity,
       ...(await listExecutionLogs(ctxOrThrow(tenantContext), {
-        since: parseDate(query.since),
-        until: parseDate(query.until),
-        level: query.level,
-        stage: query.stage,
-        agentId: parseBigInt(query.agentId),
-        conversationId: parseBigInt(query.conversationId),
-        turnId: query.turnId,
+        since: parseQueryInstant(query.since, "since"),
+        until: parseQueryInstant(query.until, "until"),
+        level: parseQueryText(query.level, "level"),
+        stage: parseQueryText(query.stage, "stage"),
+        agentId: parseQueryId(query.agentId, "agentId"),
+        inboxId: parseQueryId(query.inboxId, "inboxId"),
+        tool: parseQueryText(query.tool, "tool"),
+        noTool: query.noTool === "true",
+        conversationId: parseQueryId(query.conversationId, "conversationId"),
+        turnId: parseQueryText(query.turnId, "turnId"),
         source: query.source,
-        search: query.search,
-        limit: query.limit ? Number(query.limit) : undefined,
-        cursor: parseBigInt(query.cursor),
+        audience: query.audience,
+        search: parseQueryText(query.search, "search"),
+        limit: parseQueryCount(query.limit, "limit"),
+        cursor: parseQueryId(query.cursor, "cursor"),
       })),
     }),
     {
       requireRole: "TENANT_ADMIN",
       query: t.Object({
         since: t.Optional(
-          t.String({ description: "Lower bound on log time (ISO date)." }),
+          t.String({
+            description:
+              "Lower bound on log time, as an ISO 8601 instant with an offset (2026-01-01T00:00:00Z). A date alone is rejected with 400.",
+          }),
         ),
         until: t.Optional(
-          t.String({ description: "Upper bound on log time (ISO date)." }),
+          t.String({
+            description:
+              "Upper bound on log time, as an ISO 8601 instant with an offset (2026-01-01T00:00:00Z). A date alone is rejected with 400.",
+          }),
         ),
         level: t.Optional(t.String({ description: "Filter by log level." })),
         stage: t.Optional(
@@ -78,6 +79,21 @@ export const logsController = new Elysia({
         ),
         agentId: t.Optional(
           t.String({ description: "Filter by agent id (BigInt string)." }),
+        ),
+        inboxId: t.Optional(
+          t.String({ description: "Filter by inbox id (BigInt string)." }),
+        ),
+        tool: t.Optional(
+          t.String({
+            description:
+              "Filter tool lines by the tool's name (the line's detail.tool).",
+          }),
+        ),
+        noTool: t.Optional(
+          t.String({
+            description:
+              "true: only lines that name no tool (detail.tool absent), the tool warnings written before any tool was known. Ignored with tool.",
+          }),
         ),
         conversationId: t.Optional(
           t.String({
@@ -90,7 +106,13 @@ export const logsController = new Elysia({
         source: t.Optional(
           t.String({
             description:
-              'Traffic segment: "inbox" (default), "all", or "playground".',
+              'Traffic segment: "inbox" (default), "all", "playground" or "client".',
+          }),
+        ),
+        audience: t.Optional(
+          t.Union([t.Literal("identified"), t.Literal("anonymous")], {
+            description:
+              "Client-channel traffic of one audience only: identified (a host's signed-in users) or anonymous (anonymous visitors' sessions). Implies the client source; omit for both.",
           }),
         ),
         search: t.Optional(
@@ -112,7 +134,7 @@ export const logsController = new Elysia({
         "List execution logs",
         "Lists tenant-scoped execution-flow logs with keyset pagination.",
       ),
-      response: errors(400, 401, 403),
+      response: errors(400, 401, 403, 404, 422),
     },
   )
   // Bulk export of the (filtered) execution-flow log as a downloadable file. Same filter surface as
@@ -124,27 +146,37 @@ export const logsController = new Elysia({
     async ({ tenantContext, query }) => ({
       instance: instanceIdentity,
       ...(await exportExecutionLogs(ctxOrThrow(tenantContext), {
-        since: parseDate(query.since),
-        until: parseDate(query.until),
-        level: query.level,
-        stage: query.stage,
-        agentId: parseBigInt(query.agentId),
-        conversationId: parseBigInt(query.conversationId),
-        turnId: query.turnId,
+        since: parseQueryInstant(query.since, "since"),
+        until: parseQueryInstant(query.until, "until"),
+        level: parseQueryText(query.level, "level"),
+        stage: parseQueryText(query.stage, "stage"),
+        agentId: parseQueryId(query.agentId, "agentId"),
+        inboxId: parseQueryId(query.inboxId, "inboxId"),
+        tool: parseQueryText(query.tool, "tool"),
+        noTool: query.noTool === "true",
+        conversationId: parseQueryId(query.conversationId, "conversationId"),
+        turnId: parseQueryText(query.turnId, "turnId"),
         source: query.source,
-        search: query.search,
+        audience: query.audience,
+        search: parseQueryText(query.search, "search"),
         format: parseFormat(query.format),
-        maxRows: query.maxRows ? Number(query.maxRows) : undefined,
+        maxRows: parseQueryCount(query.maxRows, "maxRows"),
       })),
     }),
     {
       requireRole: "TENANT_ADMIN",
       query: t.Object({
         since: t.Optional(
-          t.String({ description: "Lower bound on log time (ISO date)." }),
+          t.String({
+            description:
+              "Lower bound on log time, as an ISO 8601 instant with an offset (2026-01-01T00:00:00Z). A date alone is rejected with 400.",
+          }),
         ),
         until: t.Optional(
-          t.String({ description: "Upper bound on log time (ISO date)." }),
+          t.String({
+            description:
+              "Upper bound on log time, as an ISO 8601 instant with an offset (2026-01-01T00:00:00Z). A date alone is rejected with 400.",
+          }),
         ),
         level: t.Optional(t.String({ description: "Filter by log level." })),
         stage: t.Optional(
@@ -152,6 +184,21 @@ export const logsController = new Elysia({
         ),
         agentId: t.Optional(
           t.String({ description: "Filter by agent id (BigInt string)." }),
+        ),
+        inboxId: t.Optional(
+          t.String({ description: "Filter by inbox id (BigInt string)." }),
+        ),
+        tool: t.Optional(
+          t.String({
+            description:
+              "Filter tool lines by the tool's name (the line's detail.tool).",
+          }),
+        ),
+        noTool: t.Optional(
+          t.String({
+            description:
+              "true: only lines that name no tool (detail.tool absent), the tool warnings written before any tool was known. Ignored with tool.",
+          }),
         ),
         conversationId: t.Optional(
           t.String({
@@ -164,7 +211,13 @@ export const logsController = new Elysia({
         source: t.Optional(
           t.String({
             description:
-              'Traffic segment: "inbox" (default), "all", or "playground".',
+              'Traffic segment: "inbox" (default), "all", "playground" or "client".',
+          }),
+        ),
+        audience: t.Optional(
+          t.Union([t.Literal("identified"), t.Literal("anonymous")], {
+            description:
+              "Client-channel traffic of one audience only: identified (a host's signed-in users) or anonymous (anonymous visitors' sessions). Implies the client source; omit for both.",
           }),
         ),
         search: t.Optional(
@@ -186,6 +239,6 @@ export const logsController = new Elysia({
         "Export execution logs",
         "Exports the tenant-scoped execution-flow logs (matching the given filters) as a CSV or JSON file, newest first, up to a bounded row cap.",
       ),
-      response: errors(400, 401, 403),
+      response: errors(400, 401, 403, 404, 422),
     },
   );

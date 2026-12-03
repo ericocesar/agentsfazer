@@ -1,11 +1,13 @@
 import { Elysia, t } from "elysia";
+import type { UserRole } from "@/../generated/prisma/client";
 import { authPlugin } from "@/api/lib/auth";
-import { decryptJson, encryptJson } from "@/api/lib/crypto";
+import { decryptJson } from "@/api/lib/crypto";
 import logger from "@/api/lib/logger";
-import { doc, errors } from "@/api/lib/openapi";
+import { doc, errors, htmlResponse } from "@/api/lib/openapi";
 import basePrisma from "@/api/lib/prisma";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import config from "@/config";
+import { parseDbId, requireDbId } from "@/lib/db-id";
 import { ForbiddenError, NotFoundError } from "@/lib/errors";
 import { instanceIdentity } from "@/lib/instance";
 import {
@@ -14,6 +16,7 @@ import {
   runScopedOn,
   type TenantContext,
 } from "@/lib/tenancy";
+import { roleInTenant } from "@/lib/tenancy/membership";
 import {
   buildAuthorizeUrl,
   buildCallbackHtml,
@@ -28,7 +31,7 @@ import {
   revokeGoogleToken,
   validateScopes,
 } from "@/modules/vault/google-oauth";
-import { vaultRefWhere } from "@/modules/vault/service";
+import { replaceVaultSecret, vaultRefWhere } from "@/modules/vault/service";
 
 // Google OAuth consent flow for the `google_oauth` vault kind. Two controllers:
 //   - oauthGoogleVaultController: authorize / status / disconnect, mounted alongside vault under the
@@ -37,18 +40,20 @@ import { vaultRefWhere } from "@/modules/vault/service";
 //     (Google's redirect carries no X-Tenant-Id), cookie-auth only. Always returns HTML so the popup
 //     can postMessage the result to its opener and self-close.
 
-// NOTE: these AppError translationKeys are localized centrally in `onError`; declared here for the
-// i18n extractor (keepRemoved: false). Keep in sync with src/api/locales/*.json.
-// translate('errors.googleOAuthInvalidScope', 'Invalid Google OAuth scope')
-// translate('errors.googleOAuthTooManyScopes', 'Too many Google OAuth scopes')
+// These translationKeys are localized centrally in `onError`; declared here for the i18n extractor
+// (keepRemoved: false). Keep in sync with src/api/locales/*.json.
+// translate('errors.googleOAuthInvalidScope', 'Invalid Google OAuth scope: {{scope}}')
+// translate('errors.googleOAuthTooManyScopes', 'Too many Google OAuth scopes (at most {{max}})')
 // translate('errors.googleOAuthTokenExchangeFailed', 'Failed to exchange the Google authorization code')
 // translate('errors.googleOAuthNoRefreshToken', 'Google did not return a refresh token; re-consent is required')
 // translate('errors.googleOAuthNotConnected', 'This Google credential is not connected')
+// translate('errors.googleOAuthCredentialNotFound', 'This Google credential no longer exists')
+// translate('errors.googleOAuthTokenEndpointError', 'Google refused the token request: {{reason}}')
+// translate('errors.googleOAuthRefreshFailed', 'Could not refresh the Google credential: the answer carried no access token. Reconnect it.')
 // translate('errors.googleOAuthWrongKind', 'This credential is not a Google OAuth credential')
 
 const idParams = t.Object({
   id: t.String({
-    pattern: "^\\d+$",
     description: "Vault entry id (BigInt serialized as a decimal string).",
   }),
 });
@@ -97,7 +102,7 @@ export const oauthGoogleVaultController = new Elysia({
     "/:id/oauth/google/authorize",
     async ({ tenantContext, params, body }) => {
       const ctx = ctxOrThrow(tenantContext);
-      const id = BigInt(params.id);
+      const id = requireDbId(params.id);
       const cred = await loadGoogleCredential(ctx, id);
       const scopes = validateScopes((body as { scopes: string[] }).scopes);
       const codeVerifier = generateCodeVerifier();
@@ -134,7 +139,7 @@ export const oauthGoogleVaultController = new Elysia({
           { description: "Google OAuth scopes to request during consent." },
         ),
       }),
-      response: errors(400, 401, 403, 404),
+      response: errors(400, 401, 403, 404, 422),
     },
   )
   // Connection status (never returns tokens or the client secret).
@@ -142,7 +147,7 @@ export const oauthGoogleVaultController = new Elysia({
     "/:id/oauth/google/status",
     async ({ tenantContext, params }) => {
       const ctx = ctxOrThrow(tenantContext);
-      const cred = await loadGoogleCredential(ctx, BigInt(params.id));
+      const cred = await loadGoogleCredential(ctx, requireDbId(params.id));
       return { instance: instanceIdentity, ...projectStatus(cred) };
     },
     {
@@ -160,19 +165,14 @@ export const oauthGoogleVaultController = new Elysia({
     "/:id/oauth/google/disconnect",
     async ({ tenantContext, params }) => {
       const ctx = ctxOrThrow(tenantContext);
-      const id = BigInt(params.id);
+      const id = requireDbId(params.id);
       const cred = await loadGoogleCredential(ctx, id);
       if (cred.refreshToken) await revokeGoogleToken(cred.refreshToken);
       const stripped: GoogleOAuthCredential = {
         clientId: cred.clientId,
         clientSecret: cred.clientSecret,
       };
-      await runScopedOn(basePrisma, ctx, async (db) => {
-        await db.vaultEntry.updateMany({
-          where: { id },
-          data: { secret: encryptJson(stripped) },
-        });
-      });
+      await replaceVaultSecret(ctx, id, stripped);
       return { instance: instanceIdentity, ...projectStatus(stripped) };
     },
     {
@@ -245,16 +245,19 @@ export const oauthGoogleCallbackController = new Elysia({
         if (state.userId !== String(user.id)) {
           return htmlError(401, "state_user_mismatch", origin);
         }
-        // The user must be TENANT_ADMIN of the state's tenant (or SUPER_ADMIN).
-        const sameTenant =
-          user.tenantId !== null && String(user.tenantId) === state.tenantId;
+        // The user must be TENANT_ADMIN (or SUPER_ADMIN) in the STATE's tenant, not the
+        // callback request's: this navigation carries no tenant selector, so the session runs under
+        // the person's default membership, which need not be the tenant the flow started from.
+        const stateTenantId = parseDbId(state.tenantId);
+        const roleThere =
+          stateTenantId === null ? null : roleInTenant(user, stateTenantId);
         const authorized =
-          user.role === "SUPER_ADMIN" ||
-          (sameTenant && roleAtLeast(user.role, "TENANT_ADMIN"));
+          roleThere !== null && roleAtLeast(roleThere, "TENANT_ADMIN");
         if (!authorized) {
           return htmlError(401, "not_authorized", origin);
         }
 
+        // biome-ignore lint/plugin/no-bigint-cast: an id out of OAuth state this server signed and has already verified, minted from a row's own id.
         const entryId = BigInt(state.entryId);
         // Load by id directly (we have the exact id from signed state). asSuperAdmin so the read is
         // tenant-agnostic; the cred is rebound to the state's tenant on write below.
@@ -290,12 +293,18 @@ export const oauthGoogleCallbackController = new Elysia({
           scopes: tokens.scopes.length > 0 ? tokens.scopes : state.scopes,
           email: tokens.email || undefined,
         };
-        await asSuperAdmin(async (db) => {
-          await db.vaultEntry.updateMany({
-            where: vaultRefWhere(`vault:${entryId}`),
-            data: { secret: encryptJson(merged) },
-          });
-        });
+        // NOTE: The consent came back to the operator who started it (`state.userId` is checked
+        // above), so the write is theirs and the row names them. Through the vault's own seam, or
+        // connecting a Google account would move a credential with nothing on the trail.
+        await replaceVaultSecret(
+          {
+            tenantId: requireDbId(state.tenantId),
+            userId: user.id,
+            role: roleThere as UserRole,
+          },
+          entryId,
+          merged,
+        );
 
         return htmlSuccess(origin);
       } catch (err) {
@@ -310,6 +319,17 @@ export const oauthGoogleCallbackController = new Elysia({
           "Public popup redirect target for the Google consent flow; cookie-authenticated in-handler and bound by the signed state, it always returns HTML so the popup can postMessage the result to its opener and self-close.",
         ),
         security: [],
+        responses: {
+          200: htmlResponse(
+            "HTML page that posts the successful result to the opener window and self-closes.",
+          ),
+          400: htmlResponse(
+            "HTML page reporting a failed flow (provider error, missing or expired state, token exchange failure) without leaking internals.",
+          ),
+          401: htmlResponse(
+            "HTML page reporting an unauthenticated caller or a state/user mismatch.",
+          ),
+        },
       },
       query: t.Object({
         code: t.Optional(

@@ -1,7 +1,7 @@
-import { Info, Lightbulb, Maximize2 } from "lucide-react";
+import { Lightbulb, Maximize2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Markdown, Tooltip } from "@/client/components";
+import { HelpPopover, Markdown } from "@/client/components";
 import {
   rehypeHighlightVars,
   wrapPreviewVar,
@@ -12,10 +12,16 @@ import {
   findExactTimeVarUsages,
   interpolatePromptVars,
   PROMPT_CONTEXT_VARS,
+  PROMPT_MESSAGE_AGE_VARS_DISPLAY,
+  PROMPT_MESSAGE_DATE_VARS_DISPLAY,
+  PROMPT_PREVIEW_CONTACT,
+  PROMPT_PREVIEW_MESSAGE_AGE_MS,
+  PROMPT_SCHEDULE_VARS_DISPLAY,
   PROMPT_TIME_VARS_DISPLAY,
   TIME_ROUND_MINUTES,
   timeVarKind,
 } from "@/graph/prompt";
+import type { Schedule } from "@/modules/business-hours/hours";
 import { HighlightedPromptEditor } from "./HighlightedPromptEditor";
 
 // Rich tooltip content for the {{var:FORMAT}} suffix help: the format tokens with descriptions, the
@@ -62,7 +68,7 @@ function FormatHelpTooltipContent() {
       <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
         {tokens.map(([tok, desc]) => (
           <span key={tok} className="flex gap-1.5">
-            <code className="font-mono text-accent">{tok}</code>
+            <code className="text-accent font-mono">{tok}</code>
             <span className="text-text-secondary">{desc}</span>
           </span>
         ))}
@@ -91,7 +97,7 @@ function FormatHelpTooltipContent() {
         </p>
         {PROMPT_TIME_VARS_DISPLAY.map((name) => (
           <span key={name} className="flex items-center gap-1.5">
-            <code className="font-mono text-accent">{`{{${name}}}`}</code>
+            <code className="text-accent font-mono">{`{{${name}}}`}</code>
             <span className="text-text-secondary">{roundingBadge(name)}</span>
           </span>
         ))}
@@ -117,6 +123,11 @@ interface PromptPanelProps {
   // Fallbacks for {{nome_empresa}} / {{nome_agente}} when previewVars doesn't override them.
   companyFallback: string | null;
   agentFallback: string;
+  // The agent's Availability, so the preview resolves {{esta_aberto}} & co. to what the runtime would
+  // say right now. Mirrors interpolatePromptVars' own option: a null schedule means no Availability
+  // configured (always on). Omitted → the schedule placeholders stay literal in the preview, which is
+  // the honest render for a caller that cannot know.
+  availability?: { schedule: Schedule | null };
   // "inline" → fixed-height editor + capped, scrollable preview (the editor card).
   // "fill"   → editor and preview grow to fill a tall flex parent (the expand-to-modal view).
   variant?: "inline" | "fill";
@@ -135,6 +146,7 @@ export function PromptPanel({
   previewVars,
   companyFallback,
   agentFallback,
+  availability,
   variant = "inline",
   onExpand,
 }: PromptPanelProps) {
@@ -177,7 +189,7 @@ export function PromptPanel({
         <div
           role="group"
           aria-label={t("editor.promptViewToggle", "Editor or preview")}
-          className="inline-flex rounded-lg border border-border bg-bg-tertiary p-0.5"
+          className="border-border bg-bg-tertiary inline-flex rounded-lg border p-0.5"
         >
           {(["editor", "preview"] as const).map((p) => (
             <button
@@ -186,9 +198,9 @@ export function PromptPanel({
               onClick={() => setPane(p)}
               aria-pressed={pane === p}
               className={cn(
-                "rounded-md px-2.5 py-1 font-medium text-xs transition-colors",
+                "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
                 pane === p
-                  ? "bg-accent text-accent-foreground"
+                  ? "bg-accent-solid text-accent-foreground"
                   : "text-text-secondary hover:text-text-primary",
               )}
             >
@@ -202,7 +214,7 @@ export function PromptPanel({
           <button
             type="button"
             onClick={onExpand}
-            className="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-text-secondary text-xs hover:bg-bg-hover hover:text-text-primary"
+            className="border-border text-text-secondary hover:bg-bg-hover hover:text-text-primary inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs"
           >
             <Maximize2 className="h-3 w-3" aria-hidden="true" />
             {t("editor.promptExpand", "Expand")}
@@ -221,48 +233,46 @@ export function PromptPanel({
             aria-label={t("editor.systemPrompt", "Agent instructions")}
           />
           <div className="flex shrink-0 flex-col gap-1.5">
-            <span className="flex items-center gap-1 text-text-muted text-xs">
+            <span className="text-text-muted flex items-center gap-1 text-xs">
               {t(
                 "editor.promptVarsHint",
                 "Insert a variable (dates also accept a :format suffix):",
               )}
-              <Tooltip
+              {/* The same `?` as every other piece of help in the console, not an Info icon: the
+                  affordance is learned once, so a second glyph for the same job is a second thing
+                  to learn. A popover, not a <Tooltip>, which no phone can open (Popover.tsx). The box drops to `text-xs`: its default size is set for prose, and
+                  this content is a two-column reference table that wants to stay dense. */}
+              <HelpPopover
                 content={<FormatHelpTooltipContent />}
+                label={t("editor.formatHelpAria", "Date and time format")}
                 align="start"
-                contentClassName="max-w-sm"
-              >
-                <button
-                  type="button"
-                  aria-label={t(
-                    "editor.formatHelpAria",
-                    "Date and time format help",
-                  )}
-                  className="inline-flex text-text-muted hover:text-text-primary"
-                >
-                  <Info className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </Tooltip>
+                contentClassName="text-xs"
+              />
             </span>
             <div className="flex flex-wrap gap-1.5">
-              {[...PROMPT_CONTEXT_VARS, ...PROMPT_TIME_VARS_DISPLAY].map(
-                (v) => (
-                  <button
-                    key={v}
-                    type="button"
-                    onClick={() => insertVariable(v)}
-                    className="rounded border border-border bg-bg-tertiary px-1.5 py-0.5 font-mono text-text-secondary text-xs hover:bg-bg-hover hover:text-text-primary"
-                  >
-                    {`{{${v}}}`}
-                  </button>
-                ),
-              )}
+              {[
+                ...PROMPT_CONTEXT_VARS,
+                ...PROMPT_TIME_VARS_DISPLAY,
+                ...PROMPT_SCHEDULE_VARS_DISPLAY,
+                ...PROMPT_MESSAGE_AGE_VARS_DISPLAY,
+                ...PROMPT_MESSAGE_DATE_VARS_DISPLAY,
+              ].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => insertVariable(v)}
+                  className="border-border bg-bg-tertiary text-text-secondary hover:bg-bg-hover hover:text-text-primary rounded border px-1.5 py-0.5 font-mono text-xs"
+                >
+                  {`{{${v}}}`}
+                </button>
+              ))}
             </div>
             {exactUsages.length > 0 && (
               <div className="flex flex-col gap-1">
                 {exactUsages.map(({ name, suggestion }) => (
                   <span
                     key={name}
-                    className="flex items-start gap-1 text-warning text-xs"
+                    className="text-warning flex items-start gap-1 text-xs"
                   >
                     <Lightbulb
                       className="mt-0.5 h-3 w-3 shrink-0"
@@ -285,7 +295,7 @@ export function PromptPanel({
         <div className={cn("flex flex-col gap-2", fill && "min-h-0")}>
           <div
             className={cn(
-              "w-full overflow-auto break-words rounded-lg border border-border bg-bg-tertiary px-3 py-2 text-sm text-text-primary",
+              "border-border bg-bg-tertiary text-text-primary w-full overflow-auto rounded-lg border px-3 py-2 text-sm break-words",
               fill ? "min-h-0 flex-1" : "max-h-80 min-h-60",
             )}
           >
@@ -296,18 +306,33 @@ export function PromptPanel({
                   buildPromptVars({
                     companyName: previewVar("nome_empresa", companyFallback),
                     agentName: previewVar("nome_agente", agentFallback),
-                    contactName: previewVar("nome_contato", "Maria Silva"),
+                    contactName: previewVar(
+                      "nome_contato",
+                      PROMPT_PREVIEW_CONTACT.contactName,
+                    ),
                     contactEmail: previewVar(
                       "email_contato",
-                      "maria.silva@exemplo.com",
+                      PROMPT_PREVIEW_CONTACT.contactEmail,
                     ),
                     contactPhone: previewVar(
                       "telefone_contato",
-                      "+55 11 98888-7777",
+                      PROMPT_PREVIEW_CONTACT.contactPhone,
                     ),
-                    inboxName: previewVar("canal", "WhatsApp"),
+                    inboxName: previewVar(
+                      "canal",
+                      PROMPT_PREVIEW_CONTACT.inboxName,
+                    ),
                   }),
-                  { wrap: wrapPreviewVar },
+                  {
+                    wrap: wrapPreviewVar,
+                    availability,
+                    // A sample instant, for the reason the sample contact exists: rendered against
+                    // nothing the age variable resolves EMPTY, and an operator reads an empty
+                    // preview as a variable that does not work.
+                    messageAt: new Date(
+                      Date.now() - PROMPT_PREVIEW_MESSAGE_AGE_MS,
+                    ),
+                  },
                 )}
               </Markdown>
             ) : (
@@ -316,7 +341,7 @@ export function PromptPanel({
               </span>
             )}
           </div>
-          <span className="shrink-0 text-text-muted text-xs">
+          <span className="text-text-muted shrink-0 text-xs">
             {t(
               "editor.promptPreviewNote",
               "Time is the current value; contact details are examples.",

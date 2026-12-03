@@ -10,29 +10,33 @@ import {
 } from "react";
 import { useTheme } from "@/client/contexts/ThemeContext";
 import { api } from "@/client/lib/api";
-import { BRANDABLE_KEY_TO_VAR, type BrandableKey } from "@/lib/branding";
+import { applyFavicon } from "@/client/lib/favicon";
+import {
+  BRANDABLE_KEY_TO_VAR,
+  BRANDING_CACHE_KEY,
+  type BrandableKey,
+  brandingAssetUrl,
+  pickMarkAsset,
+  pickVariant,
+  resolveBrandName,
+  resolveBrandTokens,
+} from "@/lib/branding";
 import { derivePalette } from "@/lib/palette";
 
-// GLOBAL app identity/branding (applied app-wide — including anonymous pages like login/setup).
-// Colors are applied via setProperty on <html> (CSP-safe, NOT an inline <style>); the favicon link
-// is swapped in place. Both re-apply on theme change so SIMPLE-mode derivation and per-theme
-// ADVANCED tokens stay correct, and so the logo/favicon pick the right variant.
-//
-// FOUC: the config is cached in localStorage and used to SEED the initial state synchronously, and
-// colors are applied in a layout effect (before the first paint). So a returning visitor renders
-// with the custom brand on the first frame — no flash of the default accent — while the network
-// fetch revalidates in the background (stale-while-revalidate). Only the very first visit (cold
-// cache) shows the default until the fetch resolves.
+// GLOBAL app identity/branding, applied app-wide, anonymous pages like login/setup included. Colors
+// go through setProperty on <html> (CSP-safe, NOT an inline <style>) and the favicon link is swapped
+// in place; both re-apply on theme change so SIMPLE-mode derivation, per-theme ADVANCED tokens and
+// the logo/favicon variant stay correct. FOUC: the localStorage cache SEEDS the initial state
+// synchronously and colors apply in a layout effect, so a returning visitor's first frame already
+// carries the brand while the fetch revalidates; only a cold first visit shows the default.
 
 type BrandingData = NonNullable<
   Awaited<ReturnType<typeof api.api.v1.branding.get>>["data"]
 >;
 
-const CACHE_KEY = "@app:branding";
-
 function readCache(): BrandingData | null {
   try {
-    const raw = localStorage.getItem(CACHE_KEY);
+    const raw = localStorage.getItem(BRANDING_CACHE_KEY);
     return raw ? (JSON.parse(raw) as BrandingData) : null;
   } catch {
     return null;
@@ -41,19 +45,19 @@ function readCache(): BrandingData | null {
 
 function writeCache(config: BrandingData): void {
   try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify(config));
+    localStorage.setItem(BRANDING_CACHE_KEY, JSON.stringify(config));
   } catch {
     // NOTE: ignore quota / unavailable localStorage — the cache is a FOUC optimization only.
   }
 }
 
-// The white-label display name when none is configured (the product's own brand).
-const DEFAULT_BRAND_NAME = "fazer.ai";
-
 interface BrandingContextValue {
   config: BrandingData | null;
   // Theme-aware custom logo URL, or null to fall back to the bundled default asset.
   logoUrl: string | null;
+  // Theme-aware custom icon (the favicon), which stands in for the logo where only a square symbol
+  // fits (the collapsed sidebar). Null when none is configured.
+  markUrl: string | null;
   // Resolved white-label display name (the configured brandName, or the default).
   brandName: string;
   // false until the first config load resolves (cache hit OR fetch settled). While false the
@@ -65,29 +69,20 @@ interface BrandingContextValue {
 
 const BrandingContext = createContext<BrandingContextValue | null>(null);
 
-const ASSET_BASE = "/api/v1/branding/asset";
-
-function assetUrl(
-  kind: "logo" | "favicon",
-  variant: "dark" | "light",
-  version: string,
-): string {
-  return `${ASSET_BASE}/${kind}/${variant}?v=${version}`;
-}
-
-// Prefer the variant matching the active theme; fall back to the other if only one was uploaded.
-function pickVariant(
-  present: { dark: boolean; light: boolean },
-  theme: "light" | "dark",
-): "dark" | "light" | null {
-  if (theme === "dark")
-    return present.dark ? "dark" : present.light ? "light" : null;
-  return present.light ? "light" : present.dark ? "dark" : null;
-}
-
 // CSS vars we last set on <html>, so a re-apply (theme/mode change) clears them first
 // (setProperty is additive — without the reset, a no-longer-set var would linger).
 let appliedVars: string[] = [];
+
+// Any CSS color as #rrggbb, by painting one pixel: the canvas converts oklch/hsl/rgb() to sRGB.
+// Null when there is no canvas (tests, very old browsers).
+function cssColorToHex(color: string): string | null {
+  const ctx = document.createElement("canvas").getContext("2d");
+  if (!ctx) return null;
+  ctx.fillStyle = color;
+  ctx.fillRect(0, 0, 1, 1);
+  const [r = 0, g = 0, b = 0] = ctx.getImageData(0, 0, 1, 1).data;
+  return `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+}
 
 function applyColors(
   config: BrandingData | null,
@@ -110,7 +105,10 @@ function applyColors(
       }
     }
   } else {
-    const tokens = theme === "dark" ? config.tokensDark : config.tokensLight;
+    const tokens = resolveBrandTokens(
+      theme === "dark" ? config.tokensDark : config.tokensLight,
+      cssColorToHex,
+    );
     for (const [key, value] of Object.entries(tokens)) {
       const varName = BRANDABLE_KEY_TO_VAR[key as BrandableKey];
       if (varName && typeof value === "string") vars[varName] = value;
@@ -119,43 +117,6 @@ function applyColors(
   for (const [name, value] of Object.entries(vars))
     style.setProperty(name, value);
   appliedVars = Object.keys(vars);
-}
-
-// The page's bundled default favicon links (theme-media variants from index.html), snapshotted
-// ONCE before we ever override them — so removing the custom favicon can restore the default.
-let defaultFavicons: { href: string; media: string | null }[] | null = null;
-
-function snapshotDefaultFavicons(): void {
-  if (defaultFavicons !== null) return;
-  defaultFavicons = Array.from(
-    document.querySelectorAll<HTMLLinkElement>('link[rel~="icon"]'),
-  ).map((l) => ({
-    href: l.getAttribute("href") ?? "",
-    media: l.getAttribute("media"),
-  }));
-}
-
-// Apply the custom favicon, or (url=null) restore the bundled default. We rebuild the icon links
-// each call: a single link for the custom favicon (no media — the variant is driven by the app
-// theme, re-applied on change), or the snapshotted defaults when cleared.
-function applyFavicon(url: string | null): void {
-  if (typeof document === "undefined") return;
-  snapshotDefaultFavicons();
-  for (const l of Array.from(
-    document.querySelectorAll<HTMLLinkElement>('link[rel~="icon"]'),
-  )) {
-    l.remove();
-  }
-  const links = url
-    ? [{ href: url, media: null as string | null }]
-    : (defaultFavicons ?? []);
-  for (const { href, media } of links) {
-    const link = document.createElement("link");
-    link.rel = "icon";
-    link.href = href;
-    if (media) link.setAttribute("media", media);
-    document.head.appendChild(link);
-  }
 }
 
 export function BrandingProvider({ children }: { children: ReactNode }) {
@@ -184,7 +145,7 @@ export function BrandingProvider({ children }: { children: ReactNode }) {
     void refresh();
   }, [refresh]);
 
-  const brandName = config?.brandName?.trim() || DEFAULT_BRAND_NAME;
+  const brandName = resolveBrandName(config);
 
   // The document title follows the brand name (the default is the product's own brand).
   useLayoutEffect(() => {
@@ -200,18 +161,28 @@ export function BrandingProvider({ children }: { children: ReactNode }) {
   useLayoutEffect(() => {
     if (!config) return;
     const variant = pickVariant(config.favicon, resolvedTheme);
-    applyFavicon(variant ? assetUrl("favicon", variant, config.version) : null);
+    applyFavicon(
+      variant ? brandingAssetUrl("favicon", variant, config.version) : null,
+    );
   }, [config, resolvedTheme]);
 
   const logoUrl = useMemo(() => {
     if (!config) return null;
     const variant = pickVariant(config.logo, resolvedTheme);
-    return variant ? assetUrl("logo", variant, config.version) : null;
+    return variant ? brandingAssetUrl("logo", variant, config.version) : null;
+  }, [config, resolvedTheme]);
+
+  const markUrl = useMemo(() => {
+    if (!config) return null;
+    const asset = pickMarkAsset(config, resolvedTheme);
+    return asset
+      ? brandingAssetUrl(asset.kind, asset.variant, config.version)
+      : null;
   }, [config, resolvedTheme]);
 
   const value = useMemo<BrandingContextValue>(
-    () => ({ config, logoUrl, brandName, ready, refresh }),
-    [config, logoUrl, brandName, ready, refresh],
+    () => ({ config, logoUrl, markUrl, brandName, ready, refresh }),
+    [config, logoUrl, markUrl, brandName, ready, refresh],
   );
 
   return (
@@ -227,7 +198,8 @@ export function BrandingProvider({ children }: { children: ReactNode }) {
 const DEFAULT_VALUE: BrandingContextValue = {
   config: null,
   logoUrl: null,
-  brandName: DEFAULT_BRAND_NAME,
+  markUrl: null,
+  brandName: resolveBrandName(null),
   // Outside the provider (isolated component tests) we render defaults immediately, never gated.
   ready: true,
   refresh: async () => {},

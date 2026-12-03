@@ -17,7 +17,7 @@ export function CredentialTestResult({
   if (!result) return null;
   if (result.kind === "ok") {
     return (
-      <span className="text-sm text-success">
+      <span className="text-success text-sm">
         {t("vault.testOk", "Connection OK.")}
       </span>
     );
@@ -46,6 +46,12 @@ export function CredentialTestResult({
       message = t(
         "vault.testFail.blockedUrl",
         "Blocked URL (internal addresses are not allowed).",
+      );
+      break;
+    case "surrounding_whitespace":
+      message = t(
+        "vault.testFail.surroundingWhitespace",
+        "The value begins or ends with a space or line break. Remove it before testing.",
       );
       break;
     case "missing_base_url":

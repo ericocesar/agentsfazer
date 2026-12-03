@@ -1,5 +1,7 @@
 import { forwardRef, useId } from "react";
+import { useTranslation } from "react-i18next";
 import { cn } from "@/client/lib/utils";
+import { mergeDescribedBy, useFormField } from "./FormFieldContext";
 
 type TextareaProps = React.TextareaHTMLAttributes<HTMLTextAreaElement> & {
   error?: boolean;
@@ -7,39 +9,90 @@ type TextareaProps = React.TextareaHTMLAttributes<HTMLTextAreaElement> & {
   helperText?: string;
 };
 
-// Styled multiline input, matching <Input>'s look (border-border, bg-bg-tertiary,
-// focus ring). Use inside a <FormField> for the label; the error/helper text here
-// covers control-local validation feedback.
+// Styled multiline input matching <Input>'s look. Use inside a <FormField> for the label; the
+// error/helper text here covers control-local validation feedback. `maxLength` also renders a
+// counter, because the operator prose it caps is CLAMPED by its reader (modules/agents/text-caps.ts):
+// the browser stops new typing at the cap but cannot show a value ALREADY past it (imported, or
+// written through the API), which looks whole on screen and reaches the model cut short. Pass it
+// only for a field whose stored value is clamped or refused at that same number.
+
+// Below this fraction of the cap the counter is noise: the value is nowhere near the wall and the
+// field should look like any other. At it, the operator gets warning before the wall, not at it.
+const COUNTER_FROM = 0.8;
 export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
   ({ className, error, errorMessage, helperText, rows = 5, ...props }, ref) => {
-    const hasError = error || !!errorMessage;
+    const { t } = useTranslation();
+    const field = useFormField();
+    const max = typeof props.maxLength === "number" ? props.maxLength : null;
+    // Raw length, what the browser enforces `maxLength` against and what the write boundary
+    // refuses on (modules/agents/text-caps.ts). A trimmed count would still show room while leading
+    // spaces already stop the control accepting characters.
+    const count = typeof props.value === "string" ? props.value.length : null;
+    const over = max !== null && count !== null && count > max;
+    const showCount =
+      max !== null && count !== null && count >= max * COUNTER_FROM;
+    // The field's `error` counts too: a FormField-level refusal has to mark the box it is about.
+    const hasError =
+      error ||
+      !!errorMessage ||
+      over ||
+      !!field.invalid ||
+      props["aria-invalid"] === true ||
+      props["aria-invalid"] === "true";
     const descriptionId = useId();
-    const hasDescription = !!errorMessage || !!helperText;
+    const hasDescription = !!errorMessage || !!helperText || over;
     return (
       <div className="w-full">
         <textarea
+          // {...props} FIRST, for the reason spelled out in Input.tsx.
+          {...props}
           ref={ref}
           rows={rows}
           aria-invalid={hasError || undefined}
-          aria-describedby={hasDescription ? descriptionId : undefined}
+          id={props.id ?? field.controlId}
+          aria-labelledby={props["aria-labelledby"] ?? field.labelledById}
+          required={props.required ?? field.required}
+          aria-describedby={mergeDescribedBy(
+            field.describedById,
+            props["aria-describedby"],
+            hasDescription ? descriptionId : undefined,
+          )}
           className={cn(
             // overflow-x-hidden: the textarea always wraps (pre-wrap + break-word), so it never needs a
             // horizontal scrollbar — pinning it off kills the spurious x-scrollbar track/flash.
-            "w-full resize-y overflow-x-hidden rounded-lg border border-border bg-bg-tertiary px-3 py-2 text-sm text-text-primary placeholder-text-placeholder focus:border-border-focus focus:outline-none disabled:opacity-60",
+            "border-border-hover bg-bg-tertiary text-text-primary placeholder-text-placeholder focus:border-border-focus focus:ring-accent-soft w-full resize-y overflow-x-hidden rounded-md border px-2.5 py-1.5 text-sm transition-colors focus:ring-2 focus:outline-none disabled:opacity-60",
             { "border-error": hasError },
             className,
           )}
-          {...props}
         />
+        {showCount && (
+          <span
+            className={cn(
+              "mt-1 block text-right text-xs",
+              over ? "text-error" : "text-text-muted",
+            )}
+          >
+            {`${count}/${max}`}
+          </span>
+        )}
         {errorMessage && (
-          <span id={descriptionId} className="mt-1 block text-error text-xs">
+          <span id={descriptionId} className="text-error mt-1 block text-xs">
             {errorMessage}
+          </span>
+        )}
+        {over && !errorMessage && max !== null && count !== null && (
+          <span id={descriptionId} className="text-error mt-1 block text-xs">
+            {t(
+              "common.charOverLimit",
+              "{{over}} characters over the limit. The agent only receives the first {{max}}; shorten it to save a change to this field.",
+              { over: count - max, max },
+            )}
           </span>
         )}
         {helperText && !errorMessage && (
           <span
             id={descriptionId}
-            className="mt-1 block text-text-muted text-xs"
+            className="text-text-muted mt-1 block text-xs"
           >
             {helperText}
           </span>

@@ -1,12 +1,28 @@
 import { Prisma, type PrismaClient } from "@/../generated/prisma/client";
-import basePrisma from "@/api/lib/prisma";
-import type { UsageSource } from "@/graph/usage";
-import { runScopedOn, type TenantContext } from "@/lib/tenancy";
+import metricsPrisma from "@/api/lib/prisma-metrics";
+import { badQueryParam } from "@/lib/query-param";
+import type { TenantContext } from "@/lib/tenancy";
+import { runMetricsScoped } from "./budget";
+import {
+  dividesByConversations,
+  funnelCountsSql,
+  responsesCtesSql,
+  withRunsMark,
+} from "./conversation-sums";
+import {
+  agentRanSql,
+  cohortWhereSql,
+  type DashboardFilter,
+  localDaySql,
+  outcomeSql,
+} from "./filter";
+import { type Grain, windowGrain } from "./grain";
+import { histogramPercentile, ledgerCtesSql, sumsBounds } from "./ledger-sums";
 
 // Instance metrics for the operational dashboard. LLM tokens/calls are aggregated FROM THE LOCAL
 // LlmUsage table (captured at the source in the model callback), never mirrored from Langfuse —
 // so the figures are RLS-isolated, fleet-aggregable, and survive Langfuse being down/optional.
-// Cost is no longer stored locally; it comes from Langfuse (see langfuse-costs.ts).
+// The cost figures are read from the same ledger by ./costs.ts.
 // All aggregation runs INSIDE the scoped tx (GUC active) so RLS fences it to the tenant; a raw
 // query outside the tx would leak or zero out. The $extends auto-scopes writes only, so reads
 // rely on RLS here — which is exactly the boundary we want.
@@ -62,89 +78,125 @@ export interface InstanceMetrics {
   };
 }
 
-export interface MetricsFilter {
-  since?: Date;
-  // Usage segment. Omitted → all sources ("Todos"). The dashboard defaults to "inbox" so test
-  // turns don't inflate the real figures.
-  source?: UsageSource;
-  // IANA timezone (e.g. "America/Sao_Paulo") used to bucket the daily timeseries. Omitted/invalid
-  // → UTC. Only `getTimeseries` reads it; aggregate KPIs are timezone-agnostic (absolute sums).
-  tz?: string;
-}
+// The page's filter (./filter.ts). Kept under this name for the MCP readers that import it.
+export type MetricsFilter = DashboardFilter;
 
 // Validate an IANA timezone before interpolating it into `AT TIME ZONE` (an unknown zone makes
-// Postgres throw). Unknown/missing → "UTC". `Intl.DateTimeFormat` throws RangeError for bad zones.
+// Postgres throw). A zone the caller sent and this cannot read is refused, not replaced: falling back
+// to UTC would shift a late local turn onto tomorrow with numbers that look right. Absent means UTC;
+// `""` is a value (what a cleared select submits) and is refused.
 export function normalizeTimeZone(tz: string | undefined): string {
-  if (!tz) return "UTC";
+  if (tz === undefined) return "UTC";
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: tz });
     return tz;
   } catch {
-    return "UTC";
+    badQueryParam("tz");
   }
 }
 
 export async function getInstanceMetrics(
   ctx: TenantContext,
   filter: MetricsFilter = {},
-  base: PrismaClient = basePrisma,
+  base: PrismaClient = metricsPrisma,
 ): Promise<InstanceMetrics> {
-  const sinceWhere = filter.since ? { createdAt: { gte: filter.since } } : {};
-  const usageWhere = {
-    ...sinceWhere,
-    ...(filter.source ? { source: filter.source } : {}),
-  };
-
-  return runScopedOn(base, ctx, async (db) => {
-    const sumSelect = {
-      promptTokens: true,
-      completionTokens: true,
-      cachedReadTokens: true,
-      cacheCreationTokens: true,
-    } as const;
-
-    const totals = await db.llmUsage.aggregate({
-      where: usageWhere,
-      _sum: sumSelect,
-      _count: { _all: true },
-    });
-
-    const perAgent = await db.llmUsage.groupBy({
-      by: ["agentId"],
-      where: usageWhere,
-      _sum: { promptTokens: true, completionTokens: true },
-      _count: { _all: true },
-      orderBy: { _sum: { promptTokens: "desc" } },
-    });
-
-    const perInbox = await db.llmUsage.groupBy({
-      by: ["inboxId"],
-      where: { ...usageWhere, inboxId: { not: null } },
-      _sum: { promptTokens: true, completionTokens: true },
-      _count: { _all: true },
-      orderBy: { _sum: { promptTokens: "desc" } },
-    });
-
-    const perModel = await db.llmUsage.groupBy({
-      by: ["model"],
-      where: usageWhere,
+  return runMetricsScoped(base, ctx, async (db) => {
+    // Every ledger figure from the view's quarter-hour sums (./ledger-sums.ts), grouped once.
+    const bounds = await sumsBounds(db, filter);
+    type Grouped = {
+      set: number;
+      agent_id: bigint | null;
+      inbox_id: bigint | null;
+      model: string | null;
+      prompt: bigint | number;
+      completion: bigint | number;
+      cached: bigint | number;
+      creation: bigint | number;
+      calls: number;
+    };
+    const grouped = await db.$queryRaw<Grouped[]>(Prisma.sql`
+      WITH ${ledgerCtesSql(filter, bounds)}
+      SELECT GROUPING(l.agent_id, l.inbox_id, l.model)::int AS set, l.agent_id, l.inbox_id, l.model,
+             COALESCE(SUM(l.prompt_tokens), 0)::bigint AS prompt,
+             COALESCE(SUM(l.completion_tokens), 0)::bigint AS completion,
+             COALESCE(SUM(l.cached_read_tokens), 0)::bigint AS cached,
+             COALESCE(SUM(l.cache_creation_tokens), 0)::bigint AS creation,
+             COALESCE(SUM(l.requests), 0)::int AS calls
+        FROM ledger l
+       GROUP BY GROUPING SETS ((l.agent_id), (l.inbox_id), (l.model), ())`);
+    // GROUPING's bits are (agent, inbox, model), set where the column is NOT a key of the row.
+    const of = (set: number) =>
+      grouped
+        .filter((r) => r.set === set)
+        .sort(
+          (x, y) =>
+            Number(y.prompt) - Number(x.prompt) ||
+            String(x.agent_id ?? x.inbox_id ?? x.model).localeCompare(
+              String(y.agent_id ?? y.inbox_id ?? y.model),
+            ),
+        );
+    const [whole] = of(0b111);
+    const totals = {
       _sum: {
-        promptTokens: true,
-        completionTokens: true,
-        cachedReadTokens: true,
+        promptTokens: Number(whole?.prompt ?? 0),
+        completionTokens: Number(whole?.completion ?? 0),
+        cachedReadTokens: Number(whole?.cached ?? 0),
+        cacheCreationTokens: Number(whole?.creation ?? 0),
       },
-      _count: { _all: true },
-      orderBy: { _sum: { promptTokens: "desc" } },
+      _count: { _all: Number(whole?.calls ?? 0) },
+    };
+    const sumsOf = (r: Grouped) => ({
+      _sum: {
+        promptTokens: Number(r.prompt),
+        completionTokens: Number(r.completion),
+        cachedReadTokens: Number(r.cached),
+      },
+      _count: { _all: Number(r.calls) },
     });
+    const perAgent = of(0b011).map((r) => ({
+      agentId: r.agent_id,
+      ...sumsOf(r),
+    }));
+    // A filtered inbox already excludes the rows with none.
+    const perInbox = of(0b101)
+      .filter((r) => r.inbox_id !== null)
+      .map((r) => ({ inboxId: r.inbox_id, ...sumsOf(r) }));
+    const perModel = of(0b110).map((r) => ({
+      model: r.model as string,
+      ...sumsOf(r),
+    }));
 
-    // The real-vs-playground split: ALWAYS across every source (only the `since` window applies),
-    // so the segmented control can label each option independent of the current selection.
-    const perSource = await db.llmUsage.groupBy({
-      by: ["source"],
-      where: sinceWhere,
-      _sum: { promptTokens: true, completionTokens: true },
-      _count: { _all: true },
-    });
+    // The real-vs-playground split: ALWAYS across every source (the window, the agent and the inbox
+    // apply), so the segmented control can label each option independent of the current selection.
+    const everySource = {
+      ...filter,
+      source: undefined,
+      audience: undefined,
+    };
+    const perSource = (
+      await db.$queryRaw<
+        {
+          source: string;
+          prompt: bigint | number;
+          completion: bigint | number;
+          calls: number;
+        }[]
+      >(Prisma.sql`
+        WITH ${ledgerCtesSql(everySource, await sumsBounds(db, everySource))}
+        SELECT l.source, COALESCE(SUM(l.prompt_tokens), 0)::bigint AS prompt,
+               COALESCE(SUM(l.completion_tokens), 0)::bigint AS completion,
+               COALESCE(SUM(l.requests), 0)::int AS calls
+          FROM ledger l
+         GROUP BY 1
+         ORDER BY 1`)
+    ).map((r) => ({
+      source: r.source,
+      _sum: {
+        promptTokens: Number(r.prompt),
+        completionTokens: Number(r.completion),
+      },
+      _count: { _all: Number(r.calls) },
+    }));
 
     // Resolve inbox names by id (RLS-scoped), mirroring how getKpis resolves conversations by id.
     const inboxIds = perInbox
@@ -159,10 +211,16 @@ export async function getInstanceMetrics(
       for (const ib of inboxes) inboxNames.set(String(ib.id), ib.name);
     }
 
-    const byStatus = await db.conversation.groupBy({
-      by: ["status"],
-      _count: { _all: true },
-    });
+    // Where the conversations stand now, so the window does not apply (it never did: a status is
+    // today's, not the period's). The agent and the inbox do, by the same rule as every
+    // conversation figure, or one inbox's usage would sit beside every inbox's conversations.
+    const byStatus = (
+      await db.$queryRaw<{ status: string; count: number }[]>(Prisma.sql`
+        SELECT c.status::text AS status, COUNT(*)::int AS count
+          FROM conversations c
+         WHERE ${cohortWhereSql("c", await withRunsMark(db, { agentId: filter.agentId, inboxId: filter.inboxId }))}
+         GROUP BY 1`)
+    ).map((r) => ({ status: r.status, _count: { _all: r.count } }));
 
     const convTotal = byStatus.reduce((acc, s) => acc + s._count._all, 0);
 
@@ -214,131 +272,265 @@ export async function getInstanceMetrics(
   });
 }
 
-// Operational KPIs (the AI-support-agent standard: Intercom Fin / OpenAI). "Involved" = the bot
-// actually ran on the conversation (it produced LlmUsage). Resolution = of those, how many were
-// resolved without a human taking over (assigneeType != User). Automation = Involvement ×
-// Resolution = resolved-by-bot / total. All computed from local data (LlmUsage + the Conversation
-// mirror), RLS-scoped inside the tx.
+// Operational KPIs (the AI-support-agent standard: Intercom Fin / OpenAI), over the conversations of
+// the view (`cohortWhereSql`: created in the window, in the filtered inbox, of the filtered agent).
+// "Involved" = the agent took a turn on it (an agent-turn ledger row). Resolution = of those, how many
+// the AGENT itself closed, read from `Conversation.resolvedBy` (not from status and assignee, which
+// counts follow-up and Chatwoot auto-resolve closings; see resolution-origin.ts). Automation =
+// Involvement × Resolution. Every count is over ONE set of conversations, so no rate passes 100% and
+// a day's point on the trend is the tile of a one-day window (docs/dashboard.md).
 export interface DashboardKpis {
   totalConversations: number;
   involved: number;
   resolvedByBot: number;
   handoff: number;
+  // Involved conversations already resolved when this instance started recording the origin. They
+  // cannot be attributed either way, so they are reported instead of counted, and the dashboard says
+  // so — otherwise the funnel steps down on upgrade day and reads as the agent getting worse.
+  resolvedBeforeTracking: number;
   involvementRate: number;
   resolutionRate: number;
   automationRate: number;
+  handoffRate: number;
+  // Seconds from creation to the team's first reply, Chatwoot's own first-response SLA mirrored
+  // rather than recomputed: the median and the 90th percentile, because one weekend conversation
+  // moves a mean by hours. NULL when no conversation of the view carries both readings, hence the
+  // sample count beside them. A conversation the business opened counts its own opening message as
+  // the reply, as Chatwoot does.
+  firstResponseSeconds: number | null;
+  firstResponseP90Seconds: number | null;
+  firstResponseSampled: number;
 }
+
+export interface OutcomeCounts {
+  total: number;
+  involved: number;
+  resolvedByBot: number;
+  handoff: number;
+  resolvedBeforeTracking: number;
+}
+
+export function outcomeRates(c: OutcomeCounts) {
+  return {
+    involvementRate: c.total > 0 ? c.involved / c.total : 0,
+    resolutionRate: c.involved > 0 ? c.resolvedByBot / c.involved : 0,
+    automationRate: c.total > 0 ? c.resolvedByBot / c.total : 0,
+    handoffRate: c.total > 0 ? c.handoff / c.total : 0,
+  };
+}
+
+// The counts behind the funnel, as SQL aggregates over the view's conversations. `group` adds one
+// grouping column (a local day, an agent, an inbox); without it the result is a single row. Each
+// conversation's outcome and "the agent ran on it" are worked out once, in the materialized rows, and
+// the five counts read them: written into each FILTER, the ledger probe ran once per figure.
+export function outcomeCountsSql(
+  f: DashboardFilter,
+  group?: { key: Prisma.Sql },
+): Prisma.Sql {
+  return Prisma.sql`
+    WITH v AS MATERIALIZED (
+      SELECT ${group ? Prisma.sql`${group.key} AS key,` : Prisma.empty}
+             ${outcomeSql("c")} AS outcome,
+             ${agentRanSql("c", f.agentId)} AS ran
+        FROM conversations c
+       WHERE ${cohortWhereSql("c", f)}
+    )
+    SELECT ${group ? Prisma.sql`v.key,` : Prisma.empty}
+           COUNT(*)::int AS total,
+           COUNT(*) FILTER (WHERE v.ran)::int AS involved,
+           COUNT(*) FILTER (WHERE v.ran AND v.outcome = 'resolved_by_agent')::int AS resolved,
+           COUNT(*) FILTER (WHERE v.ran AND v.outcome = 'handoff')::int AS handoff,
+           COUNT(*) FILTER (WHERE v.ran AND v.outcome = 'resolved_before_tracking')::int AS untracked
+      FROM v
+     ${group ? Prisma.sql`GROUP BY 1` : Prisma.empty}`;
+}
+
+export interface OutcomeRow {
+  key?: string | null;
+  total: number;
+  involved: number;
+  resolved: number;
+  handoff: number;
+  untracked: number;
+}
+
+export function toCounts(r: OutcomeRow | undefined): OutcomeCounts {
+  return {
+    total: Number(r?.total ?? 0),
+    involved: Number(r?.involved ?? 0),
+    resolvedByBot: Number(r?.resolved ?? 0),
+    handoff: Number(r?.handoff ?? 0),
+    resolvedBeforeTracking: Number(r?.untracked ?? 0),
+  };
+}
+
+// The conversations a first-response time is read from, as `c`.
+export const FIRST_RESPONSE_SAMPLE_SQL = Prisma.sql`c.chatwoot_created_at IS NOT NULL
+         AND c.chatwoot_first_reply_at IS NOT NULL
+         -- A reply cannot precede the conversation that carries it: a clock skew or a hand-written
+         -- row would otherwise contribute a negative "response time".
+         AND c.chatwoot_first_reply_at >= c.chatwoot_created_at
+         -- A first reply the platform posted is not a person answering. Compared exactly, and to
+         -- the second only when the stored reading has no fraction: the REST partial renders it as
+         -- epoch seconds, and then a person and the platform in the same second cannot be told apart.
+         AND NOT (
+           c.chatwoot_platform_reply_at IS NOT NULL
+           AND (c.chatwoot_platform_reply_at = c.chatwoot_first_reply_at
+                OR date_trunc('second', c.chatwoot_platform_reply_at) = c.chatwoot_first_reply_at)
+         )`;
 
 export async function getKpis(
   ctx: TenantContext,
-  filter: MetricsFilter = {},
-  base: PrismaClient = basePrisma,
+  filter: DashboardFilter = {},
+  base: PrismaClient = metricsPrisma,
 ): Promise<DashboardKpis> {
-  return runScopedOn(base, ctx, async (db) => {
-    const totalConversations = await db.conversation.count({
-      where: filter.since ? { createdAt: { gte: filter.since } } : {},
-    });
-    const involvedRows = await db.llmUsage.findMany({
-      where: {
-        // KPIs are always about real customer conversations: playground turns never create a
-        // mirror conversation (conversationId stays null), and source="inbox" makes that explicit.
-        conversationId: { not: null },
-        source: "inbox",
-        ...(filter.since ? { createdAt: { gte: filter.since } } : {}),
-      },
-      select: { conversationId: true },
-      distinct: ["conversationId"],
-    });
-    const involvedIds = involvedRows
-      .map((r) => r.conversationId)
-      .filter((x): x is bigint => x !== null);
-    const involved = involvedIds.length;
-    let resolvedByBot = 0;
-    let handoff = 0;
-    if (involved > 0) {
-      const convs = await db.conversation.findMany({
-        where: { id: { in: involvedIds } },
-        select: { status: true, assigneeType: true },
-      });
-      for (const c of convs) {
-        if (c.assigneeType === "User") handoff += 1;
-        else if (c.status === "resolved") resolvedByBot += 1;
-      }
-    }
+  return runMetricsScoped(base, ctx, async (db) => {
+    // A billed call is not the same claim as "the agent took this conversation", and this is
+    // the reader that makes the second one. Vision runs on the incoming attachment before the
+    // bot-ownership gate decides anything, so an image sent into a conversation a human handled start
+    // to finish must not land here as bot involvement: `agentRanSql` counts agent turns only.
+    const view = await withRunsMark(db, filter);
+    const bounds = await sumsBounds(db, view);
+    const [row] = await db.$queryRaw<OutcomeRow[]>(
+      funnelCountsSql(view, bounds),
+    );
+    const counts = toCounts(row);
+    // The first response percentiles from the histogram of 5%-wide buckets (./conversation-sums.ts),
+    // within 2.5% of the exact ones; the sample size is exact.
+    const histogram = (
+      await db.$queryRaw<
+        {
+          bucket: number;
+          conversations: number;
+          min_seconds: number;
+          max_seconds: number;
+        }[]
+      >(
+        Prisma.sql`WITH ${responsesCtesSql(view, bounds)}
+          SELECT bucket, SUM(conversations)::int AS conversations, MIN(min_seconds) AS min_seconds,
+                 MAX(max_seconds) AS max_seconds
+            FROM responses GROUP BY 1`,
+      )
+    ).map((r) => ({
+      bucket: Number(r.bucket),
+      calls: Number(r.conversations),
+      min: Number(r.min_seconds),
+      max: Number(r.max_seconds),
+    }));
+    const sampledTotal = histogram.reduce((n, h) => n + h.calls, 0);
+    const responseRow = {
+      median: histogramPercentile(histogram, 0.5),
+      p90: histogramPercentile(histogram, 0.9),
+      sampled: sampledTotal,
+    };
+    // An empty sample has no percentile: both are null together with `sampled` 0.
+    const sampled = responseRow.sampled;
     return {
-      totalConversations,
-      involved,
-      resolvedByBot,
-      handoff,
-      involvementRate:
-        totalConversations > 0 ? involved / totalConversations : 0,
-      resolutionRate: involved > 0 ? resolvedByBot / involved : 0,
-      automationRate:
-        totalConversations > 0 ? resolvedByBot / totalConversations : 0,
+      totalConversations: counts.total,
+      involved: counts.involved,
+      resolvedByBot: counts.resolvedByBot,
+      handoff: counts.handoff,
+      resolvedBeforeTracking: counts.resolvedBeforeTracking,
+      firstResponseSeconds:
+        responseRow?.median != null ? Number(responseRow.median) : null,
+      firstResponseP90Seconds:
+        responseRow?.p90 != null ? Number(responseRow.p90) : null,
+      firstResponseSampled: sampled,
+      ...outcomeRates(counts),
     };
   });
 }
 
 export interface TimeseriesPoint {
-  // Local day key (YYYY-MM-DD) in the requested timezone. See getTimeseries.
+  // Local day key (YYYY-MM-DD) in the requested timezone, or the first day of its week or month. See
+  // getTimeseries.
   bucket: string;
   calls: number;
-  // Distinct conversations that had LLM usage that local day (COUNT DISTINCT conversation_id, NULLs
-  // ignored). Feeds the cost-per-conversation line on the dashboard chart.
+  // The funnel's conversations created in the bucket that the agent ran on. Feeds the
+  // cost-per-conversation line on the dashboard chart.
   conversations: number;
   promptTokens: number;
   completionTokens: number;
   cachedReadTokens: number;
 }
 
-// Daily LLM usage series for the dashboard chart. Raw SQL (date_trunc has no Prisma builder)
-// runs INSIDE the scoped tx so RLS fences llm_usage to the tenant — never filter tenant_id by hand.
-// Respects `filter.source` (omitted → all sources) so the chart tracks the selected segment.
-//
-// `bucket` is a LOCAL day key (YYYY-MM-DD) in `filter.tz`, not a UTC ISO instant, so a 22h-BRT turn
-// (01h UTC) lands on the right local day instead of leaking into "tomorrow" in UTC. Returning the
-// key as text (to_char) keeps it unambiguous on the client (no Date/timezone round-trip).
-//   created_at is `timestamp WITHOUT time zone` (Prisma's default) holding the UTC wall-clock, so we
-// double-shift: `AT TIME ZONE 'UTC'` reads the naive value AS UTC → a real instant (timestamptz),
-// then `AT TIME ZONE $tz` renders that instant as wall-clock in the target zone. A single shift
-// would (wrongly) interpret the stored value as already being in $tz.
+export interface Timeseries {
+  // How the points are grouped (./grain.ts), taken from the window.
+  grain: Grain;
+  points: TimeseriesPoint[];
+}
+
+// LLM usage series per local day, week or month, run INSIDE the scoped tx so RLS fences llm_usage
+// (never filter tenant_id by hand). `bucket` is a local day key (YYYY-MM-DD, as text) in `filter.tz`,
+// the first day of its group.
+// created_at is `timestamp WITHOUT time zone` holding UTC wall-clock, so it is double-shifted:
+// `AT TIME ZONE 'UTC'` makes it an instant, then `AT TIME ZONE $tz` renders it in the target zone.
+// A single shift would read the stored value as already being in $tz.
 export async function getTimeseries(
   ctx: TenantContext,
   filter: MetricsFilter = {},
-  base: PrismaClient = basePrisma,
-): Promise<TimeseriesPoint[]> {
-  const since = filter.since ?? null;
-  const source = filter.source ?? null;
+  base: PrismaClient = metricsPrisma,
+): Promise<Timeseries> {
   const tz = normalizeTimeZone(filter.tz);
-  return runScopedOn(base, ctx, async (db) => {
+  return runMetricsScoped(base, ctx, async (db) => {
+    const grain = await windowGrain(db, filter, tz);
+    const bounds = await sumsBounds(db, filter);
     const rows = await db.$queryRaw<
       {
         bucket: string;
         calls: number;
-        conversations: number;
         prompt: number;
         completion: number;
         cached: number;
       }[]
     >(Prisma.sql`
-      SELECT to_char(date_trunc('day', created_at AT TIME ZONE 'UTC' AT TIME ZONE ${tz}::text), 'YYYY-MM-DD') AS bucket,
-             COUNT(*)::int AS calls,
-             COUNT(DISTINCT conversation_id)::int AS conversations,
-             COALESCE(SUM(prompt_tokens), 0)::int AS prompt,
-             COALESCE(SUM(completion_tokens), 0)::int AS completion,
-             COALESCE(SUM(cached_read_tokens), 0)::int AS cached
-      FROM llm_usage
-      WHERE (${since}::timestamptz IS NULL OR created_at >= ${since})
-        AND (${source}::text IS NULL OR source = ${source})
-      GROUP BY bucket
-      ORDER BY bucket ASC`);
-    return rows.map((r) => ({
-      bucket: r.bucket,
-      calls: Number(r.calls),
-      conversations: Number(r.conversations),
-      promptTokens: Number(r.prompt),
-      completionTokens: Number(r.completion),
-      cachedReadTokens: Number(r.cached),
-    }));
+      WITH ${ledgerCtesSql(filter, bounds, { tz, grain })}
+      SELECT ${localDaySql(Prisma.sql`l.quarter`, tz, grain)} AS bucket,
+             COALESCE(SUM(l.requests), 0)::int AS calls,
+             COALESCE(SUM(l.prompt_tokens), 0)::bigint AS prompt,
+             COALESCE(SUM(l.completion_tokens), 0)::bigint AS completion,
+             COALESCE(SUM(l.cached_read_tokens), 0)::bigint AS cached
+        FROM ledger l
+       GROUP BY 1
+       ORDER BY 1 ASC`);
+    // The conversations of each day are the funnel's (the day's conversations the agent ran on),
+    // the divisor of the cost-per-conversation line (docs/dashboard.md). A view of other traffic
+    // than real conversations has none.
+    const view = await withRunsMark(db, filter);
+    const funnel = dividesByConversations(filter)
+      ? await db.$queryRaw<{ key: string; involved: number }[]>(
+          funnelCountsSql(
+            view,
+            await sumsBounds(db, view),
+            localDaySql(Prisma.sql`v.quarter`, tz, grain),
+            { tz, grain },
+          ),
+        )
+      : [];
+    // A day the funnel counts nobody on is no day of the series: under an agent and an inbox
+    // together the counts keep a zero row for the agent's days in other inboxes.
+    const convByDay = new Map(
+      funnel
+        .map((r) => [r.key, Number(r.involved)] as const)
+        .filter(([, n]) => n > 0),
+    );
+    const days = [
+      ...new Set([...rows.map((r) => r.bucket), ...convByDay.keys()]),
+    ].sort();
+    const byDay = new Map(rows.map((r) => [r.bucket, r]));
+    return {
+      grain,
+      points: days.map((day) => {
+        const r = byDay.get(day);
+        return {
+          bucket: day,
+          calls: Number(r?.calls ?? 0),
+          conversations: convByDay.get(day) ?? 0,
+          promptTokens: Number(r?.prompt ?? 0),
+          completionTokens: Number(r?.completion ?? 0),
+          cachedReadTokens: Number(r?.cached ?? 0),
+        };
+      }),
+    };
   });
 }

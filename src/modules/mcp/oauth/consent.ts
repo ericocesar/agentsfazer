@@ -1,10 +1,14 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type {
   McpOAuthPendingAuthorization,
-  PrismaClient,
+  Prisma,
 } from "@/../generated/prisma/client";
 import basePrisma from "@/api/lib/prisma";
 
+// The base client OR a scoped transaction. These tables are global (no RLS), so a write needs a
+// TRANSACTION, not a role: the consent decision and the row that records it commit together, and
+// `Prisma.TransactionClient` is what both `PrismaClient` and `runScopedOn`'s `ScopedDb` satisfy.
+type Db = Prisma.TransactionClient;
 // OAuth 2.1 consent state. A /authorize that is NOT auto-skipped (first-party client or a
 // sufficient prior approval) parks a pending record here and redirects the user to the SPA consent
 // screen; the screen reads the record and the user approves/denies. Security model mirrors the
@@ -36,7 +40,7 @@ export interface CreatePendingParams {
   codeChallengeMethod: string;
   resource?: string | null;
   state?: string | null;
-  base?: PrismaClient;
+  base?: Db;
 }
 
 // Parks a pending authorization; returns the opaque request id (in clear, once) that goes in the
@@ -69,7 +73,7 @@ export async function createPendingAuthorization(
 export async function getPendingAuthorization(
   requestId: string,
   userId: bigint,
-  base: PrismaClient = basePrisma,
+  base: Db = basePrisma,
 ): Promise<McpOAuthPendingAuthorization | null> {
   const row = await base.mcpOAuthPendingAuthorization.findUnique({
     where: { requestHash: sha256(requestId) },
@@ -87,7 +91,7 @@ export async function getPendingAuthorization(
 export async function issueConsentCsrf(
   requestId: string,
   userId: bigint,
-  base: PrismaClient = basePrisma,
+  base: Db = basePrisma,
 ): Promise<string | null> {
   const row = await getPendingAuthorization(requestId, userId, base);
   if (!row) return null;
@@ -107,7 +111,7 @@ export async function consumePendingAuthorization(
   requestId: string,
   userId: bigint,
   csrfToken: string,
-  base: PrismaClient = basePrisma,
+  base: Db = basePrisma,
 ): Promise<McpOAuthPendingAuthorization | null> {
   const row = await getPendingAuthorization(requestId, userId, base);
   if (!row) return null;
@@ -130,7 +134,7 @@ export async function consumePendingAuthorization(
 export async function findApproval(
   userId: bigint,
   clientId: string,
-  base: PrismaClient = basePrisma,
+  base: Db = basePrisma,
 ) {
   return base.mcpOAuthClientApproval.findUnique({
     where: { userId_clientId: { userId, clientId } },
@@ -146,21 +150,25 @@ export function isApprovalSufficient(
   return granted.every((s) => approved.includes(s));
 }
 
-// Records (or widens) the user's approval for a client. Stores the UNION so a later narrower
-// request stays covered; a wider one grows the set on the next approval.
+// Records (or widens) the user's approval for a client, storing the UNION so a narrower later
+// request stays covered. The union is computed by the DATABASE inside the write:
+// read-then-merge-then-upsert lets two concurrent grants each merge against the old set, and the
+// second silently replaces the first. `ON CONFLICT DO UPDATE` evaluates its SET under the row lock,
+// so one statement suffices. Raw because Prisma's `upsert` takes JS-computed scalars; `ORDER BY 1`
+// because `DISTINCT unnest` has no defined order and readers and audits see the stored one.
 export async function upsertApproval(
   userId: bigint,
   clientId: string,
   scopes: string[],
-  base: PrismaClient = basePrisma,
+  base: Db = basePrisma,
 ): Promise<void> {
-  const existing = await findApproval(userId, clientId, base);
-  const merged = existing
-    ? Array.from(new Set([...existing.scopes, ...scopes]))
-    : scopes;
-  await base.mcpOAuthClientApproval.upsert({
-    where: { userId_clientId: { userId, clientId } },
-    create: { userId, clientId, scopes: merged },
-    update: { scopes: merged },
-  });
+  await base.$executeRaw`
+    INSERT INTO mcp_oauth_client_approvals (user_id, client_id, scopes, created_at, updated_at)
+         VALUES (${userId}, ${clientId}, ${scopes}, NOW(), NOW())
+    ON CONFLICT (user_id, client_id) DO UPDATE
+            SET scopes = ARRAY(
+                  SELECT DISTINCT unnest(mcp_oauth_client_approvals.scopes || EXCLUDED.scopes)
+                   ORDER BY 1
+                ),
+                updated_at = NOW()`;
 }

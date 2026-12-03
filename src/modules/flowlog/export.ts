@@ -1,9 +1,11 @@
 import type { PrismaClient } from "@/../generated/prisma/client";
 import basePrisma from "@/api/lib/prisma";
+import { assertUsableCount } from "@/lib/query-param";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import {
   buildLogWhere,
   type ExecutionLogItem,
+  inboxLogLineIds,
   type ListLogsOpts,
   LOG_SELECT,
   mapExecutionLogRow,
@@ -50,6 +52,7 @@ const CSV_COLUMNS: (keyof ExecutionLogItem)[] = [
   "id",
   "createdAt",
   "source",
+  "anonymous",
   "turnId",
   "stage",
   "level",
@@ -98,14 +101,14 @@ export async function exportExecutionLogs(
   base: PrismaClient = basePrisma,
   now: Date = new Date(),
 ): Promise<ExportLogsResult> {
+  assertUsableCount(opts.maxRows, "maxRows");
   const cap = Math.min(
-    Math.max(opts.maxRows ?? MAX_LOG_EXPORT_ROWS, 1),
+    opts.maxRows ?? MAX_LOG_EXPORT_ROWS,
     MAX_LOG_EXPORT_ROWS,
   );
-  const where = buildLogWhere(opts);
-  const rows = await runScopedOn(base, ctx, (db) =>
+  const rows = await runScopedOn(base, ctx, async (db) =>
     db.executionLog.findMany({
-      where,
+      where: buildLogWhere(opts, await inboxLogLineIds(db, opts, cap + 1)),
       orderBy: { id: "desc" },
       take: cap + 1, // one extra row tells us whether the export was truncated
       select: LOG_SELECT,

@@ -9,6 +9,9 @@ import {
   ChevronRight,
   Clock,
   ExternalLink,
+  Eye,
+  FileCheck,
+  Gauge,
   Lock,
   Megaphone,
   Paperclip,
@@ -21,6 +24,7 @@ import {
   User,
   UserCheck,
   Volume2,
+  Webhook,
   Wrench,
 } from "lucide-react";
 import {
@@ -34,12 +38,13 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { Link, useParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 import {
   Badge,
   Button,
   Card,
   DataBoundary,
+  HelpPopover,
   Markdown,
   MediaAudio,
   MediaImage,
@@ -51,9 +56,31 @@ import {
   Tooltip,
   useToast,
 } from "@/client/components";
+import { MonitoringBadge } from "@/client/components/MonitoringBadge";
+import { UsageFigure } from "@/client/components/TokenUsage";
+import { useAuth } from "@/client/contexts/AuthContext";
 import { useTenantEvents } from "@/client/hooks/useTenantEvents";
 import { api } from "@/client/lib/api";
+import { apiErrorMessage } from "@/client/lib/apiError";
+import { approvalBreadcrumb } from "@/client/lib/approval-breadcrumb";
+import { isAdminRole } from "@/client/lib/roles";
+import { type TurnFacts, toolLabel } from "@/client/lib/tool-label";
 import { cn, formatRelativeTime } from "@/client/lib/utils";
+import { ConversationApprovals } from "@/client/pages/approvals/ConversationApprovals";
+import {
+  buildTimeline,
+  type FailedDelivery,
+  type FollowUpBadgeInfo,
+  failedDeliveries,
+  failedDeliveryActionText,
+  followUpBadgeText,
+  type Message,
+  type TrailEntry,
+  type TurnUsageEntry,
+} from "./conversationTimeline";
+import { DecisionsTestButton } from "./DecisionsTestModal";
+import { DecisionTickMarker } from "./DecisionTickMarker";
+import { type DecisionTickView, previousDecisionTicks } from "./decisionTick";
 
 // Eden-derived types for the dynamic /conversations/:id routes (metadata shell + the separate
 // thread, fetched independently so a slow Chatwoot only spins the messages area).
@@ -61,11 +88,6 @@ type MetaResp = Awaited<
   ReturnType<ReturnType<typeof api.api.v1.conversations>["get"]>
 >;
 type ConversationDetail = NonNullable<MetaResp["data"]>["conversation"];
-type MessagesResp = Awaited<
-  ReturnType<ReturnType<typeof api.api.v1.conversations>["messages"]["get"]>
->;
-type Message = NonNullable<MessagesResp["data"]>["messages"][number];
-type TrailEntry = NonNullable<ConversationDetail>["trail"][number];
 
 type BadgeVariant = "primary" | "secondary" | "success" | "warning" | "info";
 const STATUS_VARIANT: Record<string, BadgeVariant> = {
@@ -101,7 +123,7 @@ function MessageAttachment({
         {att.transcribedText && (
           <p
             className={cn(
-              "whitespace-pre-wrap text-xs italic",
+              "text-xs whitespace-pre-wrap italic",
               outgoing ? "text-accent-foreground/70" : "text-text-muted",
             )}
           >
@@ -130,7 +152,63 @@ function MessageAttachment({
   );
 }
 
-type FollowUpBadgeInfo = { step: number | null; total: number };
+function useFollowUpBadgeLabel(b: FollowUpBadgeInfo): string {
+  const { t } = useTranslation();
+  return followUpBadgeText(b, t);
+}
+
+function FollowUpBadge({
+  badge,
+  outgoing,
+}: {
+  badge: FollowUpBadgeInfo;
+  outgoing: boolean;
+}) {
+  const label = useFollowUpBadgeLabel(badge);
+  const Icon =
+    badge.kind === "event"
+      ? Webhook
+      : badge.kind === "approval"
+        ? FileCheck
+        : Megaphone;
+  return (
+    <span
+      className={cn(
+        "mt-1 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium",
+        outgoing
+          ? "bg-accent-foreground/15 text-accent-foreground/90"
+          : "bg-bg-secondary text-text-muted",
+      )}
+    >
+      <Icon className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+      {label}
+    </span>
+  );
+}
+
+// Under a bubble the channel refused: that it did not reach the customer, the channel's own reason,
+// and what the agents did about it.
+function FailedDeliveryNote({ delivery }: { delivery: FailedDelivery }) {
+  const { t } = useTranslation();
+  const action = failedDeliveryActionText(delivery, t);
+  return (
+    <div className="text-error mt-1.5 flex items-start gap-1.5 text-xs">
+      <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+      <div className="min-w-0">
+        <p className="font-medium">
+          {t(
+            "conversation.delivery.failed",
+            "Not delivered: the channel refused it",
+          )}
+        </p>
+        {delivery.reason && (
+          <p className="text-text-secondary break-words">{delivery.reason}</p>
+        )}
+        {action && <p className="text-text-secondary">{action}</p>}
+      </div>
+    </div>
+  );
+}
 
 function MessageBubble({
   m,
@@ -138,12 +216,18 @@ function MessageBubble({
   followUpBadge,
   quotedText,
   quotedLabel,
+  turnUsage,
+  failedDelivery,
 }: {
   m: Message;
   convId: string;
   followUpBadge?: FollowUpBadgeInfo;
-  // The quoted/replied-to message's preview (item 11): a short snippet + who said it. null when this
-  // message is not a reply, or the referenced message isn't in the loaded window.
+  // Set when the channel refused this message after Chatwoot took it.
+  failedDelivery?: FailedDelivery;
+  // What the turn that created this message spent, when this is the last of its messages on screen.
+  turnUsage?: TurnUsageEntry;
+  // The quoted/replied-to message's preview: a short snippet + who said it. null when this message is
+  // not a reply, or the referenced message isn't in the loaded window.
   quotedText?: string | null;
   quotedLabel?: string | null;
 }) {
@@ -154,46 +238,65 @@ function MessageBubble({
   // Chatwoot message_type: 0 incoming, 1 outgoing, others = activity/system.
   const outgoing = m.messageType === 1;
   const incoming = m.messageType === 0;
+  // A refused reply drops the accent fill for the error tone, so every color on it is the surface's.
+  const onAccent = outgoing && !failedDelivery;
 
   if (m.private) {
     return (
-      <div className="mx-auto w-full max-w-xl rounded-lg border border-warning/40 bg-warning-soft px-3 py-2">
-        <div className="mb-1 flex items-center gap-1.5 text-warning text-xs">
+      <div className="border-warning/40 bg-warning-soft mx-auto w-full max-w-xl rounded-lg border px-3 py-2">
+        <div className="text-warning mb-1 flex items-center gap-1.5 text-xs">
           <Lock className="h-3 w-3" aria-hidden="true" />
           {t("conversation.privateNote", "Private note")}
           {m.senderName ? ` · ${m.senderName}` : ""}
         </div>
-        <p className="whitespace-pre-wrap text-sm text-text-primary">
-          {m.content}
-        </p>
+        {/* Chatwoot renders a private note as Markdown, and the notes the platform writes link with it
+            (docs/documents.md, Approval), so the console renders it the same way. */}
+        <Markdown className="text-sm">{m.content ?? ""}</Markdown>
+        {(when || turnUsage) && (
+          <div className="text-text-muted mt-1 flex flex-wrap items-center gap-x-1.5 text-[10px]">
+            {when && <span>{when}</span>}
+            {when && turnUsage && <span aria-hidden="true">·</span>}
+            {turnUsage && (
+              <UsageFigure usage={turnUsage.usage} timing={turnUsage} />
+            )}
+          </div>
+        )}
       </div>
     );
   }
 
   if (!incoming && !outgoing) {
-    return (
-      <p className="text-center text-text-muted text-xs">
+    const line = (
+      <p className="text-text-muted text-center text-xs">
         {m.content}
         {when ? ` · ${when}` : ""}
       </p>
+    );
+    // NOTE: a public template (message_type 3) is the one kind here the channel can refuse.
+    if (!failedDelivery) return line;
+    return (
+      <div className="mx-auto flex max-w-xl flex-col items-center">
+        {line}
+        <FailedDeliveryNote delivery={failedDelivery} />
+      </div>
     );
   }
 
   return (
     <div className={cn("flex", outgoing ? "justify-end" : "justify-start")}>
       <div
-        className={cn(
-          "max-w-[80%] rounded-2xl px-3 py-2",
-          outgoing
-            ? "bg-accent text-accent-foreground"
-            : "bg-bg-tertiary text-text-primary",
-        )}
+        className={cn("max-w-[80%] rounded-2xl px-3 py-2", {
+          "bg-accent-solid text-accent-foreground": onAccent,
+          "bg-bg-tertiary text-text-primary": !outgoing && !failedDelivery,
+          "border-error bg-error-soft text-text-primary border":
+            failedDelivery !== undefined,
+        })}
       >
         {m.senderName && (
           <p
             className={cn(
-              "mb-0.5 font-medium text-xs",
-              outgoing ? "text-accent-foreground/80" : "text-text-muted",
+              "mb-0.5 text-xs font-medium",
+              onAccent ? "text-accent-foreground/80" : "text-text-muted",
             )}
           >
             {m.senderName}
@@ -203,7 +306,7 @@ function MessageBubble({
           <div
             className={cn(
               "mb-1 rounded border-l-2 px-2 py-1 text-xs",
-              outgoing
+              onAccent
                 ? "border-accent-foreground/50 bg-accent-foreground/10 text-accent-foreground/80"
                 : "border-border bg-bg-secondary text-text-muted",
             )}
@@ -216,13 +319,16 @@ function MessageBubble({
         )}
         {m.content &&
           (outgoing ? (
-            // Agent/bot (and human-agent) replies carry Markdown; render it (item 6). Incoming customer
-            // text stays literal — a customer typing * or _ must not become emphasis.
-            <Markdown tone="onAccent" className="text-sm">
+            // NOTE: Agent/bot (and human-agent) replies carry Markdown; render it. Incoming customer text stays
+            // literal: a customer typing * or _ must not become emphasis.
+            <Markdown
+              tone={onAccent ? "onAccent" : "default"}
+              className="text-sm"
+            >
               {m.content}
             </Markdown>
           ) : (
-            <p className="whitespace-pre-wrap text-sm">{m.content}</p>
+            <p className="text-sm whitespace-pre-wrap">{m.content}</p>
           ))}
         {m.attachments?.length ? (
           <div className="mt-1 flex flex-col gap-1.5">
@@ -231,42 +337,32 @@ function MessageBubble({
                 key={att.id ?? att.dataUrl ?? "att"}
                 convId={convId}
                 att={att}
-                outgoing={outgoing}
+                outgoing={onAccent}
               />
             ))}
           </div>
         ) : null}
         {followUpBadge && (
-          <span
-            className={cn(
-              "mt-1 inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium text-[10px]",
-              outgoing
-                ? "bg-accent-foreground/15 text-accent-foreground/90"
-                : "bg-bg-secondary text-text-muted",
-            )}
-          >
-            <Megaphone className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-            {followUpBadge.step != null
-              ? t(
-                  "conversation.followUp.badgeN",
-                  "Follow-up {{step}}/{{total}}",
-                  {
-                    step: followUpBadge.step,
-                    total: followUpBadge.total,
-                  },
-                )
-              : t("conversation.followUp.badge", "Follow-up")}
-          </span>
+          <FollowUpBadge badge={followUpBadge} outgoing={onAccent} />
         )}
-        {when && (
-          <p
+        {failedDelivery && <FailedDeliveryNote delivery={failedDelivery} />}
+        {(when || turnUsage) && (
+          <div
             className={cn(
-              "mt-1 text-[10px]",
-              outgoing ? "text-accent-foreground/70" : "text-text-muted",
+              "mt-1 flex flex-wrap items-center gap-x-1.5 text-[10px]",
+              onAccent ? "text-accent-foreground/70" : "text-text-muted",
             )}
           >
-            {when}
-          </p>
+            {when && <span>{when}</span>}
+            {when && turnUsage && <span aria-hidden="true">·</span>}
+            {turnUsage && (
+              <UsageFigure
+                usage={turnUsage.usage}
+                timing={turnUsage}
+                tone={onAccent ? "onAccent" : "muted"}
+              />
+            )}
+          </div>
         )}
       </div>
     </div>
@@ -284,6 +380,8 @@ function sameMessage(a: Message, b: Message): boolean {
     a.private === b.private &&
     a.createdAt === b.createdAt &&
     a.senderName === b.senderName &&
+    a.status === b.status &&
+    a.externalError === b.externalError &&
     (a.attachments?.length ?? 0) === (b.attachments?.length ?? 0) &&
     (a.attachments ?? []).every(
       (att, i) =>
@@ -329,55 +427,54 @@ const MessageBubbleMemo = memo(
   (a, b) =>
     a.convId === b.convId &&
     sameMessage(a.m, b.m) &&
+    a.followUpBadge?.kind === b.followUpBadge?.kind &&
     a.followUpBadge?.step === b.followUpBadge?.step &&
     a.followUpBadge?.total === b.followUpBadge?.total &&
+    a.followUpBadge?.integrationName === b.followUpBadge?.integrationName &&
     (a.followUpBadge == null) === (b.followUpBadge == null) &&
     a.quotedText === b.quotedText &&
-    a.quotedLabel === b.quotedLabel,
+    a.quotedLabel === b.quotedLabel &&
+    a.turnUsage === b.turnUsage &&
+    sameFailedDelivery(a.failedDelivery, b.failedDelivery),
 );
 
+// The failed-delivery map is rebuilt with the thread, so it is compared by what the note shows.
+function sameFailedDelivery(
+  a: FailedDelivery | undefined,
+  b: FailedDelivery | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return (
+    a.reason === b.reason &&
+    a.resent === b.resent &&
+    a.failure?.action === b.failure?.action &&
+    a.failure?.class === b.failure?.class &&
+    a.failure?.resend === b.failure?.resend
+  );
+}
+
 // Safety net: a live indicator that never received its "finished" event (e.g. the socket dropped
-// mid-turn) self-clears after this long. Tool calls no longer need a minimum-display floor — a fast
-// tool now leaves a PERSISTENT marker in the timeline (the trail), so the live bubble can switch
-// immediately to the next step without flashing.
+// mid-turn) self-clears after this long. Tool calls need no minimum-display floor: a fast tool leaves
+// a persistent marker in the timeline, so the live bubble can switch straight to the next step.
 const ACTIVITY_STUCK_MS = 30_000;
 
-// The translated label for a known native tool name; null for an unknown/absent name (caller picks a
-// generic fallback). Static t() keys so the i18n extractor sees them.
 // Humanize a raw tool name as a last resort when no friendly label is mapped (custom HTTP / MCP
-// tools, and native tools without a dedicated phrase): snake_case → "Snake case". Beats the generic
-// "Used a tool" so the operator can tell WHICH tool ran (item 5).
+// tools, and native tools without a dedicated phrase): snake_case to "Snake case", so the operator
+// can tell WHICH tool ran rather than reading a generic "Used a tool".
 function prettyToolName(name: string): string {
   const words = name.replace(/_+/g, " ").trim();
   if (!words) return name;
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-function useToolLabel(tool: string | null): string | null {
+// The rule itself lives in `lib/tool-label`, callable without a React tree; this only translates
+// what it picked. The turn facts are what make the phrase depend on more than the tool's name, and
+// both surfaces below hand theirs in.
+function useToolLabel(tool: string | null, turn?: TurnFacts): string | null {
   const { t } = useTranslation();
-  switch (tool) {
-    case "handoff_to_human":
-      return t("conversation.activity.handoff", "Transferring to a human");
-    case "private_note":
-      return t("conversation.activity.note", "Writing an internal note");
-    case "set_custom_attribute":
-      return t("conversation.activity.attr", "Updating details");
-    case "resolve_conversation":
-      return t("conversation.activity.resolve", "Wrapping up the conversation");
-    case "react_to_message":
-      return t("conversation.activity.react", "Reacting to a message");
-    case "skip_reply":
-      return t("conversation.activity.skip", "Decided not to respond");
-    case "search_knowledge":
-      return t("conversation.activity.search", "Searching the knowledge base");
-    case "suggest_kb_entry":
-      return t(
-        "conversation.activity.suggest",
-        "Preparing a knowledge suggestion",
-      );
-    default:
-      return null;
-  }
+  const label = toolLabel(tool, turn);
+  // biome-ignore lint/plugin/no-dynamic-i18n-key: extracted via magic comments in lib/tool-label
+  return label ? t(label.key, label.fallback) : null;
 }
 
 type ActivityStage = "thinking" | "tool" | "debounce" | "delivering";
@@ -386,16 +483,71 @@ type ActivityState = {
   tool: string | null;
   // For "debounce": ISO flush time, drives a live countdown. Absent otherwise.
   runAt?: string | null;
+  // For the silence tool: whether that turn had already put something in front of the customer.
+  // Absent when the turn did not answer (an older server, a path with no turn to ask), and absent
+  // has to read as unknown — see `TurnFacts`.
+  delivered?: boolean | null;
 } | null;
+
+// What one agent turn spent, for a turn with no message of its own on screen (a silent turn, one
+// whose messages are not loaded or were never recorded). Drawn in the timeline at the time of its
+// last billed call, in the same form the bubbles carry.
+function TurnUsageMarker({ turn }: { turn: TurnUsageEntry }) {
+  return (
+    <div
+      className="flex items-center justify-center gap-1.5"
+      data-testid="turn-usage"
+    >
+      <Gauge className="text-text-muted h-3 w-3 shrink-0" aria-hidden="true" />
+      <UsageFigure usage={turn.usage} timing={turn} />
+    </div>
+  );
+}
 
 // A compact, persistent activity marker drawn inline in the timeline (a tool call that ran, or a
 // proactive follow-up that was sent). Distinct from the transient AgentActivityIndicator below. A tool
 // marker that captured args/result is EXPANDABLE: clicking it reveals the arguments and the result
 // (same rendering as the playground trace, via ToolCallDetails).
-function TrailMarker({ entry }: { entry: TrailEntry }) {
+function TrailMarker({
+  entry,
+  previous,
+}: {
+  entry: TrailEntry;
+  previous?: DecisionTickView;
+}) {
+  if (entry.kind === "decision") {
+    return <DecisionTickMarker entry={entry} previous={previous} />;
+  }
+  return <ActivityTrailMarker entry={entry} />;
+}
+
+// What a cut tool result says about the whole one, so the cut copy is never read as the whole thing
+// kept (no sentence, the toggle offers it), expired, or never kept.
+function cutResultNote(
+  entry: TrailEntry,
+  t: ReturnType<typeof useTranslation>["t"],
+): string | null {
+  if (entry.kind !== "tool" || entry.outputComplete !== false) return null;
+  if (entry.fullOutputStatus === "kept" && entry.fullOutputChars !== null)
+    return null;
+  if (entry.fullOutputStatus === "gone")
+    return t(
+      "conversation.trail.fullResultGone",
+      "This is the cut copy. The whole result was kept for this agent and has expired.",
+    );
+  return t(
+    "conversation.trail.fullResultNotKept",
+    "This is the cut copy. The whole result was not kept: this agent was not keeping full turn detail when the call ran.",
+  );
+}
+
+function ActivityTrailMarker({ entry }: { entry: TrailEntry }) {
+  const { id: conversationId = "" } = useParams();
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
-  const toolLabel = useToolLabel(entry.kind === "tool" ? entry.name : null);
+  const toolPhrase = useToolLabel(entry.kind === "tool" ? entry.name : null, {
+    delivered: entry.turnDelivered,
+  });
   const failed = entry.status === "error";
   let label: string;
   let Icon = Wrench;
@@ -410,9 +562,37 @@ function TrailMarker({ entry }: { entry: TrailEntry }) {
             step: entry.step,
           })
         : t("conversation.trail.followUpSent", "Follow-up sent");
+  } else if (entry.kind === "snoozed") {
+    Icon = Megaphone;
+    label =
+      entry.step != null
+        ? t(
+            "conversation.trail.snoozedReminderSentN",
+            "Snoozed reminder {{step}} sent",
+            { step: entry.step },
+          )
+        : t("conversation.trail.snoozedReminderSent", "Snoozed reminder sent");
+  } else if (entry.kind === "redirect") {
+    Icon = Megaphone;
+    label = t("conversation.trail.redirectSent", "Redirect follow-up sent");
+  } else if (entry.kind === "approval") {
+    // The bubble's own words, and no claim of a send: a marker means no message carried the PDF here
+    // (the WhatsApp window closed and only a note was posted, or the message is on an older page).
+    Icon = FileCheck;
+    label = followUpBadgeText(
+      { kind: "approval", step: null, total: 0, integrationName: null },
+      t,
+    );
+  } else if (entry.kind === "event") {
+    Icon = Webhook;
+    label = entry.integrationName
+      ? t("conversation.trail.eventHandled", "Event: {{name}}", {
+          name: entry.integrationName,
+        })
+      : t("conversation.trail.eventHandledUnnamed", "External event");
   } else {
     label =
-      toolLabel ??
+      toolPhrase ??
       (entry.kind === "tool" && entry.name
         ? prettyToolName(entry.name)
         : t("conversation.trail.tool", "Used a tool"));
@@ -434,7 +614,7 @@ function TrailMarker({ entry }: { entry: TrailEntry }) {
       (entry.errorMessage != null && entry.errorMessage !== ""));
 
   const line = (
-    <div className="flex items-center justify-center gap-1.5 text-text-muted text-xs">
+    <div className="text-text-muted flex items-center justify-center gap-1.5 text-xs">
       {hasDetails &&
         (expanded ? (
           <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -463,12 +643,12 @@ function TrailMarker({ entry }: { entry: TrailEntry }) {
         type="button"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
-        className="rounded px-1 py-0.5 hover:bg-bg-tertiary"
+        className="hover:bg-bg-tertiary rounded px-1 py-0.5"
       >
         {line}
       </button>
       {failed && entry.errorMessage && !expanded && (
-        <span className="max-w-xs truncate text-error text-xs">
+        <span className="text-error max-w-xs truncate text-xs">
           {entry.errorMessage}
         </span>
       )}
@@ -478,6 +658,20 @@ function TrailMarker({ entry }: { entry: TrailEntry }) {
             args={entry.args}
             output={entry.output}
             error={entry.errorMessage}
+            // Offered only when the logged copy is cut: a whole `output` needs no second copy.
+            fullOutputChars={
+              entry.outputComplete === false ? entry.fullOutputChars : null
+            }
+            fullOutputCut={entry.fullOutputCut}
+            loadFullOutput={async () => {
+              const { data, error } = await api.api.v1
+                .conversations({ id: conversationId })
+                ["tool-results"]({ lineId: entry.id })
+                .get();
+              if (error) throw error;
+              return data?.text ?? null;
+            }}
+            outputNote={cutResultNote(entry, t)}
           />
         </div>
       )}
@@ -491,8 +685,11 @@ function TrailMarker({ entry }: { entry: TrailEntry }) {
 // land. Pulsing dots are CSS-only (animate-bounce) so nothing inline trips the CSP.
 function AgentActivityIndicator({ activity }: { activity: ActivityState }) {
   const { t } = useTranslation();
-  const toolLabel = useToolLabel(
+  const toolPhrase = useToolLabel(
     activity?.stage === "tool" ? activity.tool : null,
+    {
+      delivered: activity?.stage === "tool" ? activity.delivered : null,
+    },
   );
   const [remaining, setRemaining] = useState<number | null>(null);
   const runAt =
@@ -514,7 +711,7 @@ function AgentActivityIndicator({ activity }: { activity: ActivityState }) {
   let label: string;
   if (activity.stage === "tool") {
     label =
-      toolLabel ??
+      toolPhrase ??
       (activity.tool
         ? prettyToolName(activity.tool)
         : t("conversation.activity.tool", "Using a tool"));
@@ -534,104 +731,17 @@ function AgentActivityIndicator({ activity }: { activity: ActivityState }) {
   }
   return (
     <div className="flex justify-start" aria-live="polite">
-      <div className="flex max-w-[80%] items-center gap-2 rounded-2xl bg-bg-tertiary px-3 py-2 text-sm text-text-secondary">
-        <Bot className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
+      <div className="bg-bg-tertiary text-text-secondary flex max-w-[80%] items-center gap-2 rounded-2xl px-3 py-2 text-sm">
+        <Bot className="text-accent h-4 w-4 shrink-0" aria-hidden="true" />
         <span>{label}</span>
         <span className="flex items-center gap-0.5" aria-hidden="true">
-          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-text-muted" />
-          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-text-muted [animation-delay:150ms]" />
-          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-text-muted [animation-delay:300ms]" />
+          <span className="bg-text-muted h-1.5 w-1.5 animate-bounce rounded-full" />
+          <span className="bg-text-muted h-1.5 w-1.5 animate-bounce rounded-full [animation-delay:150ms]" />
+          <span className="bg-text-muted h-1.5 w-1.5 animate-bounce rounded-full [animation-delay:300ms]" />
         </span>
       </div>
     </div>
   );
-}
-
-// Merge the message thread and the activity trail into one time-ordered timeline. Messages carry a
-// unix-seconds createdAt; trail markers an ISO `at`. A message with no timestamp (system/activity
-// line) inherits the previous item's time so it keeps its place instead of jumping to the top. `seq`
-// is a stable tiebreaker for equal timestamps.
-type TimelineItem =
-  | { kind: "message"; at: number; seq: number; key: string; m: Message }
-  | { kind: "trail"; at: number; seq: number; key: string; entry: TrailEntry };
-
-type Timeline = {
-  items: TimelineItem[];
-  // message key → the follow-up badge to stamp on that outgoing bubble (item 20).
-  followUpBadges: Map<string, FollowUpBadgeInfo>;
-  // the key of the LAST (latest) follow-up bubble — where the "sequence complete" line anchors (item 19).
-  lastFollowUpKey: string | null;
-};
-
-function messageKey(m: Message, i: number): string {
-  return m.id != null ? `m-${m.id}` : `m-idx-${i}`;
-}
-
-function buildTimeline(
-  messages: Message[],
-  trail: TrailEntry[],
-  totalSteps: number,
-): Timeline {
-  // A follow-up send no longer draws its own trail line (item 20): match it to the outgoing bubble it
-  // produced (the reply posted right after the generate log) and stamp a badge on that bubble. One
-  // bubble per send; a send we can't match (message not loaded / timing window missed) falls back to a
-  // trail marker so nothing is silently lost.
-  const followUpEntries = trail.filter((e) => e.kind === "followup");
-  const otherEntries = trail.filter((e) => e.kind !== "followup");
-  const followUpBadges = new Map<string, FollowUpBadgeInfo>();
-  const claimed = new Set<number>();
-  const matched: { key: string; at: number }[] = [];
-  const unmatched: TrailEntry[] = [];
-  const sortedFollowUps = [...followUpEntries].sort(
-    (a, b) => Date.parse(a.at) - Date.parse(b.at),
-  );
-  for (const f of sortedFollowUps) {
-    const fAt = Date.parse(f.at);
-    let bestIdx = -1;
-    for (let i = 0; i < messages.length; i++) {
-      if (claimed.has(i)) continue;
-      const m = messages[i];
-      if (m?.messageType !== 1 || m.createdAt == null) continue;
-      const mAt = m.createdAt * 1000;
-      // The reply lands at or shortly after the generate log (small back-tolerance for clock skew).
-      if (mAt >= fAt - 5_000 && mAt <= fAt + 300_000) {
-        bestIdx = i;
-        break;
-      }
-    }
-    const m = bestIdx === -1 ? undefined : messages[bestIdx];
-    if (!m) {
-      unmatched.push(f);
-      continue;
-    }
-    claimed.add(bestIdx);
-    const key = messageKey(m, bestIdx);
-    followUpBadges.set(key, { step: f.step, total: totalSteps });
-    matched.push({ key, at: (m.createdAt ?? 0) * 1000 });
-  }
-  const lastFollowUpKey = matched.length
-    ? matched.reduce((a, b) => (b.at >= a.at ? b : a)).key
-    : null;
-
-  const items: TimelineItem[] = [];
-  let last = 0;
-  messages.forEach((m, i) => {
-    const at = m.createdAt != null ? m.createdAt * 1000 : last;
-    last = at;
-    items.push({ kind: "message", at, seq: i, key: messageKey(m, i), m });
-  });
-  // Tool markers + any follow-up sends we couldn't pin to a bubble.
-  [...otherEntries, ...unmatched].forEach((e, i) => {
-    items.push({
-      kind: "trail",
-      at: Date.parse(e.at),
-      seq: messages.length + i,
-      key: `t-${e.id}`,
-      entry: e,
-    });
-  });
-  items.sort((a, b) => a.at - b.at || a.seq - b.seq);
-  return { items, followUpBadges, lastFollowUpKey };
 }
 
 // Compact cadence unit for the sequence tooltip ("2 min", "1 h", "3 d"). Abbreviations read the same
@@ -702,14 +812,14 @@ function formatHoursWindows(
   return lines;
 }
 
-// The "follow-up sequence complete" marker (item 19). Anchored right after the last follow-up bubble in
-// the timeline (not pinned at the foot), so it reads as the closing beat of the sequence it belongs to.
+// The "follow-up sequence complete" marker. Anchored right after the last follow-up bubble in the
+// timeline (not pinned at the foot), so it reads as the closing beat of the sequence it belongs to.
 function FollowUpComplete() {
   const { t } = useTranslation();
   return (
-    <div className="flex items-center justify-center gap-1.5 text-text-muted text-xs">
+    <div className="text-text-muted flex items-center justify-center gap-1.5 text-xs">
       <CheckCircle2
-        className="h-3 w-3 shrink-0 text-success"
+        className="text-success h-3 w-3 shrink-0"
         aria-hidden="true"
       />
       <span>
@@ -719,11 +829,10 @@ function FollowUpComplete() {
   );
 }
 
-// The proactive follow-up journey, drawn at the foot of the timeline (item 12/13): the next pending
-// step + its estimated time + the absolute clock time, the "complete" state, or "none yet". Times are
-// estimates (background job). A tooltip draws the FULL configured sequence (per-step cadence, labels,
-// the resolving step). When the estimate is past due, the line is highlighted and the tooltip explains
-// the send is imminent. Re-renders on a light timer so the relative ETA stays fresh between refetches.
+// The proactive follow-up journey, drawn at the foot of the timeline: the next pending step + its
+// estimated time + the absolute clock time. Times are estimates (background job). A tooltip draws the
+// FULL configured sequence; when the estimate is past due, the line is highlighted and the tooltip
+// says the send is imminent. Re-renders on a light timer so the relative ETA stays fresh.
 function FollowUpLine({
   followUp,
   lang,
@@ -741,7 +850,16 @@ function FollowUpLine({
   let label: string;
   let imminent = false;
   let imminentHint: string | null = null;
-  if (followUp.nextStep != null && followUp.nextRunAt) {
+  // A booked appointment pauses the sequence (the sweep skips the conversation and the handler
+  // reschedules an armed job), so there is no time to count down to. Say WHY instead of hiding the
+  // line: an empty indicator here reads exactly like a broken scheduler.
+  const paused = followUp.pausedByAppointment;
+  if (paused) {
+    label = t(
+      "conversation.followUp.pausedAppointment",
+      "Follow-up paused · appointment booked",
+    );
+  } else if (followUp.nextStep != null && followUp.nextRunAt) {
     const deltaSec = (Date.parse(followUp.nextRunAt) - Date.now()) / 1000;
     let when: string;
     if (deltaSec <= 0) {
@@ -763,8 +881,8 @@ function FollowUpLine({
       { step: followUp.nextStep, total: followUp.totalSteps, when, at },
     );
   } else {
-    // Only the forward-looking estimate lives at the foot now. "Complete" is anchored right after the
-    // last follow-up bubble (FollowUpComplete, item 19); "none yet" is hidden (item 7).
+    // NOTE: Only the forward-looking estimate lives at the foot. "Complete" is anchored right after the
+    // last follow-up bubble (FollowUpComplete); "none yet" is hidden.
     return null;
   }
 
@@ -774,13 +892,27 @@ function FollowUpLine({
   const tooltipContent = (
     <div className="flex flex-col gap-2 text-left">
       {imminentHint && (
-        <div className="flex items-start gap-1.5 rounded bg-warning/15 px-2 py-1.5 text-warning">
+        <div className="bg-warning/15 text-warning flex items-start gap-1.5 rounded px-2 py-1.5">
           <Clock className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
           <span>{imminentHint}</span>
         </div>
       )}
+      {paused && (
+        <div className="bg-bg-tertiary text-text-secondary flex items-start gap-1.5 rounded px-2 py-1.5">
+          <CalendarClock
+            className="mt-0.5 h-3 w-3 shrink-0"
+            aria-hidden="true"
+          />
+          <span>
+            {t(
+              "conversation.followUp.pausedAppointmentHint",
+              "The contact has an appointment booked, and this agent pauses re-engagement until it passes or is cancelled. The sequence resumes on its own after that.",
+            )}
+          </span>
+        </div>
+      )}
       {!imminent && followUp.nextRunAtDeferred && (
-        <div className="flex items-start gap-1.5 rounded bg-bg-tertiary px-2 py-1.5 text-text-secondary">
+        <div className="bg-bg-tertiary text-text-secondary flex items-start gap-1.5 rounded px-2 py-1.5">
           <Clock className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
           <span>
             {t(
@@ -791,7 +923,7 @@ function FollowUpLine({
         </div>
       )}
       <div className="flex flex-col gap-1.5">
-        <span className="font-semibold text-[10px] text-text-muted uppercase tracking-wider">
+        <span className="text-text-muted text-[10px] font-semibold tracking-wider uppercase">
           {t("conversation.followUp.sequenceTitle", "Follow-up sequence")}
         </span>
         <ul className="flex flex-col gap-1">
@@ -814,9 +946,9 @@ function FollowUpLine({
               <li key={i} className="flex flex-wrap items-center gap-1.5">
                 <span
                   className={cn(
-                    "flex h-4 w-4 shrink-0 items-center justify-center rounded-full font-semibold text-[10px]",
+                    "flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold",
                     isNext
-                      ? "bg-accent text-accent-foreground"
+                      ? "bg-accent-solid text-accent-foreground"
                       : "bg-bg-tertiary text-text-secondary",
                   )}
                 >
@@ -832,14 +964,14 @@ function FollowUpLine({
                 {s.assignLabels.map((label) => (
                   <span
                     key={label}
-                    className="inline-flex items-center gap-1 rounded bg-bg-tertiary px-1.5 py-0.5 text-[10px] text-text-secondary"
+                    className="bg-bg-tertiary text-text-secondary inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]"
                   >
                     <Tag className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
                     {label}
                   </span>
                 ))}
                 {s.resolve && (
-                  <span className="inline-flex items-center gap-1 text-[10px] text-success">
+                  <span className="text-success inline-flex items-center gap-1 text-[10px]">
                     <CheckCircle2
                       className="h-2.5 w-2.5 shrink-0"
                       aria-hidden="true"
@@ -856,8 +988,8 @@ function FollowUpLine({
         </ul>
       </div>
       {followUp.hours && (
-        <div className="flex flex-col gap-0.5 border-border border-t pt-1.5">
-          <span className="flex items-center gap-1 font-semibold text-[10px] text-text-muted uppercase tracking-wider">
+        <div className="border-border flex flex-col gap-0.5 border-t pt-1.5">
+          <span className="text-text-muted flex items-center gap-1 text-[10px] font-semibold tracking-wider uppercase">
             <CalendarClock
               className="h-2.5 w-2.5 shrink-0"
               aria-hidden="true"
@@ -869,7 +1001,35 @@ function FollowUpLine({
               {line}
             </span>
           ))}
-          <span className="text-[10px] text-text-muted">
+          {followUp.hours.exceptionToday && (
+            // The weekly grid above is not what today looks like. Said here rather than by rewriting
+            // the grid, because the operator still needs to know what the ordinary week is.
+            <span className="text-warning">
+              {followUp.hours.exceptionToday.ranges.length === 0
+                ? t(
+                    "conversation.followUp.closedToday",
+                    "Closed today ({{label}})",
+                    {
+                      label:
+                        followUp.hours.exceptionToday.label ||
+                        followUp.hours.exceptionToday.date,
+                    },
+                  )
+                : t(
+                    "conversation.followUp.exceptionToday",
+                    "Today only: {{hours}} ({{label}})",
+                    {
+                      hours: followUp.hours.exceptionToday.ranges
+                        .map((r) => `${r.start}–${r.end}`)
+                        .join(", "),
+                      label:
+                        followUp.hours.exceptionToday.label ||
+                        followUp.hours.exceptionToday.date,
+                    },
+                  )}
+            </span>
+          )}
+          <span className="text-text-muted text-[10px]">
             {followUp.hours.timezone}
           </span>
         </div>
@@ -882,7 +1042,7 @@ function FollowUpLine({
       <div
         className={cn(
           "flex items-center justify-center gap-1.5 text-xs",
-          imminent ? "font-medium text-accent" : "text-text-muted",
+          imminent ? "text-accent font-medium" : "text-text-muted",
         )}
       >
         <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -942,7 +1102,7 @@ function RedirectFollowUpLine({
 
   const tooltipContent = (
     <div className="flex flex-col gap-1.5 text-left">
-      <span className="font-semibold text-[10px] text-text-muted uppercase tracking-wider">
+      <span className="text-text-muted text-[10px] font-semibold tracking-wider uppercase">
         {t("conversation.followUp.redirectTitle", "WhatsApp → chat redirect")}
       </span>
       <span className="text-text-secondary">
@@ -959,7 +1119,7 @@ function RedirectFollowUpLine({
       <div
         className={cn(
           "flex items-center justify-center gap-1.5 text-xs",
-          imminent ? "font-medium text-accent" : "text-text-muted",
+          imminent ? "text-accent font-medium" : "text-text-muted",
         )}
       >
         <ArrowRightLeft className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -1027,7 +1187,7 @@ function AppointmentRemindersLine({
 
   return (
     <Tooltip content={tooltipContent}>
-      <div className="flex items-center justify-center gap-1.5 text-text-muted text-xs">
+      <div className="text-text-muted flex items-center justify-center gap-1.5 text-xs">
         <CalendarClock className="h-3 w-3 shrink-0" aria-hidden="true" />
         <span>{label}</span>
       </div>
@@ -1039,6 +1199,9 @@ export function ConversationDetailPage() {
   const { t, i18n } = useTranslation();
   const { showToast } = useToast();
   const { id = "" } = useParams();
+  // A conversation opened from a document approval's page offers the way back to it.
+  const [searchParams] = useSearchParams();
+  const backToApproval = approvalBreadcrumb(searchParams.get("from"));
   // Metadata shell (fast) and the message thread (slow, live from Chatwoot) load independently so
   // the page renders immediately and only the messages area spins.
   const [conv, setConv] = useState<ConversationDetail | null>(null);
@@ -1055,6 +1218,11 @@ export function ConversationDetailPage() {
   // After returning a conversation to the AI we reveal a "Respond now" action (it can answer the
   // pending tail immediately instead of waiting for the next inbound message). Reset once used.
   const [offerReengage, setOfferReengage] = useState(false);
+  // Re-engaging fires a proactive turn at the customer, so its route asks `TENANT_ADMIN`, while
+  // this page is deliberately open to attendants for operating the conversation. Offering the button
+  // to someone the route refuses is a 403 per click.
+  const { user } = useAuth();
+  const mayReengage = isAdminRole(user?.role);
   const [activity, setActivity] = useState<ActivityState>(null);
   // Safety net to self-clear a live indicator whose "finished" event was lost (socket gap).
   const stuckTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1251,6 +1419,7 @@ export function ConversationDetailPage() {
         stage: event.stage,
         tool: event.tool,
         runAt: event.runAt ?? null,
+        delivered: event.delivered ?? null,
       });
     },
   });
@@ -1339,11 +1508,29 @@ export function ConversationDetailPage() {
         messages,
         conv?.trail ?? [],
         conv?.followUp?.totalSteps ?? 0,
+        conv?.usage.turns ?? [],
+        canLoadOlder,
       ),
-    [messages, conv?.trail, conv?.followUp?.totalSteps],
+    [
+      messages,
+      conv?.trail,
+      conv?.followUp?.totalSteps,
+      conv?.usage.turns,
+      canLoadOlder,
+    ],
   );
-  // Resolve a reply's quoted message (item 11): map id → message, so a bubble that quotes another can
-  // show a WhatsApp-style preview when the referenced message is in the loaded window.
+  // The bubbles the channel refused, with what the agents did about each.
+  const failed = useMemo(
+    () => failedDeliveries(messages, conv?.channelFailures ?? []),
+    [messages, conv?.channelFailures],
+  );
+  // Each decision tick's previous tick of the same agent, for the collapsed marker's "what changed".
+  const previousTicks = useMemo(
+    () => previousDecisionTicks(conv?.trail ?? []),
+    [conv?.trail],
+  );
+  // Resolve a reply's quoted message: map id to message, so a bubble that quotes another can show a
+  // WhatsApp-style preview when the referenced message is in the loaded window.
   const messagesById = useMemo(() => {
     const map = new Map<number, Message>();
     for (const m of messages) if (m.id != null) map.set(m.id, m);
@@ -1356,7 +1543,13 @@ export function ConversationDetailPage() {
     conv?.followUp?.enabled === true &&
     conv.followUp.managedByRedirect !== true &&
     conv.followUp.lastFollowUpAt != null &&
-    conv.followUp.nextStep == null;
+    conv.followUp.nextStep == null &&
+    // NOTE: a paused sequence also has no next step, and it is not complete — it resumes once the
+    // appointment passes. Neither is a sequence with a step still queued that the handler is going to
+    // drop (a human took the conversation, the agent was disabled, follow-up was switched off):
+    // nothing is pending, but nothing completed either.
+    conv.followUp.pausedByAppointment !== true &&
+    conv.followUp.abandoned !== true;
 
   // Caller passes the already-translated success message (static t() at the call
   // site, so the extractor sees the key).
@@ -1371,8 +1564,11 @@ export function ConversationDetailPage() {
       showToast(successMsg, "success");
       void loadMeta({ background: true });
       void loadMessages({ background: true });
-    } catch {
-      showToast(t("conversation.opError", "Action failed."), "error");
+    } catch (e) {
+      showToast(
+        apiErrorMessage(e) || t("conversation.opError", "Action failed."),
+        "error",
+      );
     } finally {
       setBusy(false);
     }
@@ -1383,23 +1579,46 @@ export function ConversationDetailPage() {
   async function returnToAi(successMsg: string) {
     setBusy(true);
     try {
-      const { error: err } = await api.api.v1
+      const { data, error: err } = await api.api.v1
         .conversations({ id })
         .return.post();
-      if (err) throw err;
-      showToast(successMsg, "success");
-      setOfferReengage(true);
+      if (err || !data) throw err ?? new Error("return failed");
+      // The call succeeds either way — the status was set and the mirror corrected — so `error` alone
+      // cannot tell the two apart. "taken-over" means a human claimed the conversation during the
+      // request and still holds it, and the success toast would say the opposite of what the row now
+      // reads. `reengage` below already branches on its outcome for the same reason.
+      if (data.outcome === "taken-over") {
+        showToast(
+          t(
+            "conversation.returnTakenOver",
+            "Someone took the conversation while it was being returned, so it stays with them.",
+          ),
+          "warning",
+        );
+        // Set FALSE, not merely left unset. The offer is page state that survives the action that
+        // raised it, so an earlier successful return leaves it standing and the button is still on
+        // screen — and the server does set the status to `pending` here, so nothing else takes it
+        // down. Omitting the write reads as "do not offer" and means "keep whatever was offered".
+        setOfferReengage(false);
+      } else {
+        showToast(successMsg, "success");
+        setOfferReengage(true);
+      }
       void loadMeta();
       void loadMessages();
-    } catch {
-      showToast(t("conversation.opError", "Action failed."), "error");
+    } catch (e) {
+      showToast(
+        apiErrorMessage(e) || t("conversation.opError", "Action failed."),
+        "error",
+      );
     } finally {
       setBusy(false);
     }
   }
 
-  // Re-engage (item 6): re-fire the agent turn over the unanswered tail, without waiting for a new
-  // customer message. Toast reflects the outcome (posted / gate held by a human / nothing to answer).
+  // Re-engage: re-fire the agent turn over the unanswered tail, without waiting for a new customer
+  // message. Toast reflects the outcome (posted / gate held by a human / contact not authorized /
+  // nothing to answer).
   async function reengage() {
     setOfferReengage(false);
     setBusy(true);
@@ -1413,6 +1632,17 @@ export function ConversationDetailPage() {
           t("conversation.reengage.posted", "The AI replied."),
           "success",
         );
+      } else if (data.outcome === "posted-partial") {
+        // NOTE: Not the `noReply` fallback: part of the answer IS with the customer, and saying nothing was
+        // sent invites a re-engage that sends that part a second time. Warning, not success, because the
+        // conversation carries the short-reply badge.
+        showToast(
+          t(
+            "conversation.reengage.postedPartial",
+            "The AI replied, but part of the answer did not reach the customer.",
+          ),
+          "warning",
+        );
       } else if (data.outcome === "gate-closed") {
         showToast(
           t(
@@ -1420,6 +1650,33 @@ export function ConversationDetailPage() {
             "A human owns this conversation; return it to the AI first.",
           ),
           "warning",
+        );
+      } else if (data.outcome === "not-authorized") {
+        showToast(
+          t(
+            "conversation.reengage.notAuthorized",
+            "The authorization endpoint did not clear this contact, so the AI did not reply.",
+          ),
+          "warning",
+        );
+      } else if (data.outcome === "over-ceiling") {
+        showToast(
+          t(
+            "conversation.reengage.overCeiling",
+            "This month's spend ceiling has been reached, so the AI did not reply. Raise it in Settings or wait for the next month.",
+          ),
+          "warning",
+        );
+      } else if (data.outcome === "busy") {
+        // Braço próprio, e não o `noReply` do fim: "a IA não produziu resposta" mandaria o operador
+        // esperar por nada, quando o que ele precisa saber é que já tem um turno rodando e que o
+        // clique dele não foi perdido, é só repetir daqui a pouco.
+        showToast(
+          t(
+            "conversation.reengage.busy",
+            "The AI is already answering this conversation. Wait a moment and try again.",
+          ),
+          "info",
         );
       } else if (data.outcome === "empty") {
         showToast(
@@ -1434,14 +1691,91 @@ export function ConversationDetailPage() {
       }
       void loadMeta({ background: true });
       void loadMessages({ background: true });
-    } catch {
-      showToast(t("conversation.reengage.error", "Re-engage failed."), "error");
+    } catch (e) {
+      showToast(
+        apiErrorMessage(e) ||
+          t("conversation.reengage.error", "Re-engage failed."),
+        "error",
+      );
     } finally {
       setBusy(false);
     }
   }
 
+  // Who HOLDS the conversation, answered by the server. Not `assigneeType === "User"`: a conversation
+  // assigned to ANOTHER persona's agent bot is equally out of this agent's hands — the ownership gate
+  // compares the bot id — and the browser has no way to make that comparison. `isHuman` stays for the
+  // places that genuinely mean a person (the header's assignee line).
+  const heldByOther = conv?.heldByAnotherParty === true;
   const isHuman = conv?.assigneeType === "User";
+  // Whether anything ANSWERS this inbox: a responder bound, switched on, with a bot, and not in
+  // monitoring mode. Return, reopen and respond now are offered only then, because without one the
+  // server refuses them (409, `no-agent`) and the button only fails.
+  const responderAnswers =
+    conv?.agentId != null &&
+    conv.agentEnabled === true &&
+    conv.agentHasBot === true &&
+    conv.agentMode !== "monitoring" &&
+    // NOTE: A `test` agent answers only where `/teste` activated it; the server refuses the hand-back
+    // otherwise (`errors.returnAgentTestSilent`). `testActivatedAt` is already the episode's answer, the
+    // same question the server asks, so activation through a redirect sibling keeps the button.
+    (conv.agentMode !== "test" || conv.testActivatedAt != null);
+  // WHY the actions are missing, derived from fields the detail already carries (no call), so the
+  // operator can tell a deliberate rule from a bug. Two strings: a `label` short enough for the action
+  // row (a full sentence wraps the flex row of buttons) and the remediation behind the row's `?`.
+  // No responder at all is covered too: the panel above prints a generic "AI" or a person's name there,
+  // which names no cause.
+  const noResponder: { label: string; detail: string } | null =
+    conv == null || responderAnswers
+      ? null
+      : conv.agentId == null
+        ? {
+            label: t("conversation.responderNoneShort", "No agent bound"),
+            detail: t(
+              "conversation.responderNone",
+              "No agent is bound to this inbox, so the conversation cannot be handed back to one.",
+            ),
+          }
+        : conv.agentEnabled !== true
+          ? {
+              label: t("conversation.responderOffShort", "Agent switched off"),
+              detail: t(
+                "conversation.responderOff",
+                "This inbox's agent is switched off, so the conversation cannot be handed back to it.",
+              ),
+            }
+          : conv.agentMode === "monitoring"
+            ? {
+                label: t(
+                  "conversation.responderObservesShort",
+                  "Agent only observes",
+                ),
+                detail: t(
+                  "conversation.responderObserves",
+                  "This inbox's agent only observes; it does not answer, so the conversation cannot be handed back to it.",
+                ),
+              }
+            : conv.agentHasBot !== true
+              ? {
+                  label: t(
+                    "conversation.responderNoBotShort",
+                    "Agent has no bot",
+                  ),
+                  detail: t(
+                    "conversation.responderNoBot",
+                    "This inbox's agent has no bot on this Chatwoot; reconnect the instance before handing the conversation back.",
+                  ),
+                }
+              : {
+                  label: t(
+                    "conversation.responderTestSilentShort",
+                    "Agent not activated here",
+                  ),
+                  detail: t(
+                    "conversation.responderTestSilent",
+                    "This inbox's agent is in test mode and was not activated on this conversation, so it would answer nothing.",
+                  ),
+                };
   // Deep link to this conversation in the operator's Chatwoot (build from the instance origin/account).
   const chatwootUrl = conv
     ? `${conv.chatwootBaseUrl}/app/accounts/${conv.accountId}/conversations/${conv.chatwootConversationId}`
@@ -1449,13 +1783,24 @@ export function ConversationDetailPage() {
 
   return (
     <PageContainer size="wide" className="flex h-full min-h-0 flex-col gap-4">
-      <Link
-        to="/conversations"
-        className="inline-flex w-fit items-center gap-1.5 text-sm text-text-muted hover:text-text-primary"
-      >
-        <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-        {t("conversation.back", "Back to conversations")}
-      </Link>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+        <Link
+          to="/conversations"
+          className="text-text-muted hover:text-text-primary inline-flex w-fit items-center gap-1.5 text-sm"
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          {t("conversation.back", "Back to conversations")}
+        </Link>
+        {backToApproval && (
+          <Link
+            to={backToApproval}
+            className="text-accent inline-flex w-fit items-center gap-1.5 text-sm hover:underline"
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            {t("conversation.backToApproval", "Back to the approval")}
+          </Link>
+        )}
+      </div>
 
       <DataBoundary
         loading={metaLoading}
@@ -1468,7 +1813,7 @@ export function ConversationDetailPage() {
             <Card className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="truncate font-semibold text-lg text-text-primary">
+                  <h1 className="text-text-primary truncate text-lg font-semibold">
                     {conv.contact?.name ??
                       t("conversations.unknownContact", "Unknown contact")}
                   </h1>
@@ -1481,9 +1826,10 @@ export function ConversationDetailPage() {
                       state={conv.testActivatedAt ? "active" : "waiting"}
                     />
                   )}
+                  {conv.agentMode === "monitoring" && <MonitoringBadge />}
                   {conv.outOfHours && <OutOfHoursBadge />}
                 </div>
-                <p className="mt-0.5 flex items-center gap-1.5 text-sm text-text-muted">
+                <p className="text-text-muted mt-0.5 flex items-center gap-1.5 text-sm">
                   {isHuman ? (
                     <>
                       <User className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1495,15 +1841,34 @@ export function ConversationDetailPage() {
                   ) : (
                     <>
                       <Bot
-                        className="h-3.5 w-3.5 text-accent"
+                        className="text-accent h-3.5 w-3.5"
                         aria-hidden="true"
                       />
                       {conv.agentName ?? t("conversations.assignee.ai", "AI")}
                     </>
                   )}
                   {conv.inbox?.name ? ` · ${conv.inbox.name}` : ""}
+                  {conv.observers.length > 0 ? (
+                    <span className="bg-bg-tertiary text-text-secondary inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]">
+                      <Eye className="h-3 w-3" aria-hidden="true" />
+                      {t("conversations.observedByLabel", "Observed by")}
+                      {/* Each observer is a link to its own page: the badge is the only place the watcher
+                          acting on this conversation is named. */}
+                      {conv.observers.map((o, i) => (
+                        <span key={o.id}>
+                          {i > 0 ? ", " : null}
+                          <Link
+                            to={`/agents/${o.id}/general?from=/conversations/${id}`}
+                            className="underline-offset-2 hover:underline"
+                          >
+                            {o.name}
+                          </Link>
+                        </span>
+                      ))}
+                    </span>
+                  ) : null}
                   {!isHuman && conv.agentModel ? (
-                    <span className="inline-flex items-center gap-1 rounded bg-bg-tertiary px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
+                    <span className="bg-bg-tertiary text-text-secondary inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px]">
                       {conv.agentModel}
                     </span>
                   ) : null}
@@ -1521,7 +1886,7 @@ export function ConversationDetailPage() {
                     {conv.contact.voiceReply === true ? (
                       <>
                         <Volume2
-                          className="h-3.5 w-3.5 text-success"
+                          className="text-success h-3.5 w-3.5"
                           aria-hidden="true"
                         />
                         <span className="text-text-secondary">
@@ -1534,7 +1899,7 @@ export function ConversationDetailPage() {
                     ) : conv.contact.voiceReply === false ? (
                       <>
                         <Type
-                          className="h-3.5 w-3.5 text-info"
+                          className="text-info h-3.5 w-3.5"
                           aria-hidden="true"
                         />
                         <span className="text-text-secondary">
@@ -1554,17 +1919,28 @@ export function ConversationDetailPage() {
                     )}
                   </p>
                 )}
+                <div className="mt-1" data-testid="conversation-usage">
+                  <UsageFigure
+                    usage={conv.usage.total}
+                    label={t("conversation.usage.total", "Tokens")}
+                    title={t(
+                      "conversation.usage.totalTitle",
+                      "This conversation's usage",
+                    )}
+                  />
+                </div>
               </div>
-              {/* Actions + navigation. Below lg: one wrapping row (item 12) — below sm they stack
-                  full-width; at sm+ they flow right-aligned and wrap as the width shrinks. The two
-                  inner groups are `contents` here, so they vanish from layout and the buttons flow
-                  flat exactly as before. At lg+ the outer turns into a right-aligned column and each
-                  group becomes its own row: line 1 = status actions, line 2 = the links (item 4).
-                  Status IS the AI on/off signal (pending = AI handling, open/snoozed = a human owns
-                  it, resolved = closed). "Configure agent" stays last so it sits at the right edge. */}
+              {/* Actions + navigation. Below lg: one wrapping row, stacked full-width below sm and
+                  right-aligned from sm; the two inner groups are `contents` so the buttons flow flat. At lg+
+                  the outer is a right-aligned column and each group its own row (status actions, then links).
+                  Status IS the AI on/off signal (pending = AI handling, open/snoozed = a human owns it,
+                  resolved = closed). "Configure agent" stays last so it sits at the right edge. */}
               <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-end lg:flex-col lg:flex-nowrap lg:items-end lg:gap-2">
                 <div className="contents lg:flex lg:flex-row lg:flex-wrap lg:items-center lg:justify-end lg:gap-2">
-                  {conv.status === "pending" && (
+                  {/* Who HOLDS it, not what the status says: `pending` is also the state a takeover leaves
+                      behind, so keying on status alone would offer "handoff to human" to a conversation a human
+                      already has and hide "Return to AI" where it is needed. */}
+                  {conv.status === "pending" && !heldByOther && (
                     <Button
                       variant="secondary"
                       size="sm"
@@ -1581,7 +1957,16 @@ export function ConversationDetailPage() {
                       {t("conversation.handoff", "Handoff to human")}
                     </Button>
                   )}
-                  {conv.status === "resolved" && (
+                  {noResponder !== null && (
+                    <span className="text-text-muted inline-flex items-center gap-1 text-xs">
+                      {noResponder.label}
+                      <HelpPopover
+                        content={noResponder.detail}
+                        label={noResponder.label}
+                      />
+                    </span>
+                  )}
+                  {conv.status === "resolved" && responderAnswers && (
                     <Button
                       variant="secondary"
                       size="sm"
@@ -1596,32 +1981,40 @@ export function ConversationDetailPage() {
                       {t("conversation.reopen", "Reopen")}
                     </Button>
                   )}
-                  {conv.status !== "pending" && conv.status !== "resolved" && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() =>
-                        returnToAi(
-                          t("conversation.returned", "Returned to the AI."),
-                        )
-                      }
-                    >
-                      <Bot className="h-4 w-4" aria-hidden="true" />
-                      {t("conversation.returnToAi", "Return to AI")}
-                    </Button>
-                  )}
-                  {offerReengage && conv.status === "pending" && (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={busy}
-                      onClick={reengage}
-                    >
-                      <Sparkles className="h-4 w-4" aria-hidden="true" />
-                      {t("conversation.respondNow", "Respond now")}
-                    </Button>
-                  )}
+                  {/* `resolved` is excluded on BOTH sides: "Reopen" above runs this same operation, so the
+                      holder clause adding "Return to AI" would render two labels for one action. */}
+                  {conv.status !== "resolved" &&
+                    responderAnswers &&
+                    (heldByOther || conv.status !== "pending") && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() =>
+                          returnToAi(
+                            t("conversation.returned", "Returned to the AI."),
+                          )
+                        }
+                      >
+                        <Bot className="h-4 w-4" aria-hidden="true" />
+                        {t("conversation.returnToAi", "Return to AI")}
+                      </Button>
+                    )}
+                  {mayReengage &&
+                    offerReengage &&
+                    conv.status === "pending" &&
+                    !heldByOther &&
+                    responderAnswers && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={reengage}
+                      >
+                        <Sparkles className="h-4 w-4" aria-hidden="true" />
+                        {t("conversation.respondNow", "Respond now")}
+                      </Button>
+                    )}
                   {conv.status !== "resolved" && (
                     <Button
                       variant="secondary"
@@ -1645,7 +2038,7 @@ export function ConversationDetailPage() {
                 <div className="contents lg:flex lg:flex-row lg:flex-wrap lg:items-center lg:justify-end lg:gap-2">
                   <Link
                     to={`/logs?conversationId=${id}`}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-sm text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                    className="border-border text-text-secondary hover:bg-bg-hover hover:text-text-primary inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-sm"
                   >
                     <ScrollText className="h-4 w-4" aria-hidden="true" />
                     {t("conversation.viewLogs", "View logs")}
@@ -1655,60 +2048,95 @@ export function ConversationDetailPage() {
                       href={chatwootUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-sm text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                      className="border-border text-text-secondary hover:bg-bg-hover hover:text-text-primary inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-sm"
                     >
                       <ExternalLink className="h-4 w-4" aria-hidden="true" />
                       {t("conversation.openInChatwoot", "Open in Chatwoot")}
                     </a>
                   )}
+                  {mayReengage && (
+                    <DecisionsTestButton
+                      conversationId={id}
+                      observerIds={conv.observers.map((o) => o.id)}
+                    />
+                  )}
                   {conv.agentId && (
                     <Link
                       to={`/agents/${conv.agentId}/general?from=/conversations/${id}`}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-sm text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                      className="border-border text-text-secondary hover:bg-bg-hover hover:text-text-primary inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-sm"
                     >
                       <Settings className="h-4 w-4" aria-hidden="true" />
                       {t("conversation.configureAgent", "Configure agent")}
                     </Link>
                   )}
+                  {/* With no responder, the observer is the only agent acting on this conversation, so
+                      the page links to it. */}
+                  {!conv.agentId &&
+                    conv.observers.map((o) => (
+                      <Link
+                        key={o.id}
+                        to={`/agents/${o.id}/general?from=/conversations/${id}`}
+                        className="border-border text-text-secondary hover:bg-bg-hover hover:text-text-primary inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-sm"
+                      >
+                        <Settings className="h-4 w-4" aria-hidden="true" />
+                        {t(
+                          "conversation.configureObserver",
+                          "Configure {{name}}",
+                          {
+                            name: o.name,
+                          },
+                        )}
+                      </Link>
+                    ))}
                 </div>
               </div>
             </Card>
 
+            <ConversationApprovals
+              conversationId={id}
+              refreshKey={messages.length}
+            />
+
             {conv.lastError && (
-              <Card className="flex flex-wrap items-center justify-between gap-3 border-warning/40 bg-warning-soft">
+              <Card className="border-warning/40 bg-warning-soft flex flex-wrap items-center justify-between gap-3">
                 <div className="flex min-w-0 items-start gap-2">
                   <AlertTriangle
-                    className="mt-0.5 h-4 w-4 shrink-0 text-warning"
+                    className="text-warning mt-0.5 h-4 w-4 shrink-0"
                     aria-hidden="true"
                   />
                   <div className="min-w-0">
-                    <p className="font-medium text-sm text-text-primary">
+                    <p className="text-text-primary text-sm font-medium">
                       {t(
                         "conversation.reengage.failedTitle",
                         "The AI couldn't finish its last turn",
                       )}
                     </p>
-                    <p className="mt-0.5 break-words text-text-muted text-xs">
+                    <p className="text-text-muted mt-0.5 text-xs break-words">
                       {conv.lastError}
                     </p>
                   </div>
                 </div>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy}
-                  onClick={reengage}
-                >
-                  <RotateCcw className="h-4 w-4" aria-hidden="true" />
-                  {t("conversation.reengage.action", "Re-engage")}
-                </Button>
+                {/* Gated like the other two: the same endpoint answers `no-agent` on an inbox nothing
+                    answers and asks `TENANT_ADMIN`, while `lastError` outlives both the unbinding of the
+                    responder and the failed turn. */}
+                {mayReengage && responderAnswers && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={reengage}
+                  >
+                    <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                    {t("conversation.reengage.action", "Re-engage")}
+                  </Button>
+                )}
               </Card>
             )}
 
             <div
               ref={scrollRef}
               onScroll={onMessagesScroll}
-              className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto rounded-xl border border-border bg-bg-secondary p-6"
+              className="border-border bg-bg-secondary flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto rounded-xl border p-6"
             >
               {messagesLoading ? (
                 <div className="flex flex-col gap-3" role="status">
@@ -1716,24 +2144,24 @@ export function ConversationDetailPage() {
                     {t("conversation.loadingMessages", "Loading messages…")}
                   </span>
                   <div className="flex justify-start">
-                    <div className="max-w-[80%] rounded-2xl bg-bg-tertiary/40 px-3 py-2">
+                    <div className="bg-bg-tertiary/40 max-w-[80%] rounded-2xl px-3 py-2">
                       <Skeleton className="h-3 w-20" />
                       <Skeleton className="mt-1.5 h-3.5 w-48" />
                     </div>
                   </div>
                   <div className="flex justify-end">
-                    <div className="max-w-[80%] rounded-2xl bg-accent/10 px-3 py-2">
+                    <div className="bg-accent-soft max-w-[80%] rounded-2xl px-3 py-2">
                       <Skeleton className="h-3.5 w-32" />
                     </div>
                   </div>
                   <div className="flex justify-start">
-                    <div className="max-w-[80%] rounded-2xl bg-bg-tertiary/40 px-3 py-2">
+                    <div className="bg-bg-tertiary/40 max-w-[80%] rounded-2xl px-3 py-2">
                       <Skeleton className="h-3.5 w-56" />
                       <Skeleton className="mt-1.5 h-3.5 w-40" />
                     </div>
                   </div>
                   <div className="flex justify-end">
-                    <div className="max-w-[80%] rounded-2xl bg-accent/10 px-3 py-2">
+                    <div className="bg-accent-soft max-w-[80%] rounded-2xl px-3 py-2">
                       <Skeleton className="h-3.5 w-44" />
                     </div>
                   </div>
@@ -1744,7 +2172,7 @@ export function ConversationDetailPage() {
                 // notice, instead of hiding the whole timeline.
                 <div className="flex flex-col gap-4">
                   <div className="flex flex-col items-center gap-3 py-6 text-center">
-                    <p className="text-sm text-text-muted">
+                    <p className="text-text-muted text-sm">
                       {t(
                         "conversation.messagesUnavailable",
                         "Couldn't load the messages from Chatwoot.",
@@ -1759,13 +2187,19 @@ export function ConversationDetailPage() {
                     </Button>
                   </div>
                   {timeline.items.map((item) =>
-                    item.kind !== "message" ? (
-                      <TrailMarker key={item.key} entry={item.entry} />
+                    item.kind === "trail" ? (
+                      <TrailMarker
+                        key={item.key}
+                        entry={item.entry}
+                        previous={previousTicks.get(item.entry.id)}
+                      />
+                    ) : item.kind === "usage" ? (
+                      <TurnUsageMarker key={item.key} turn={item.turn} />
                     ) : null,
                   )}
                 </div>
               ) : timeline.items.length === 0 ? (
-                <p className="py-8 text-center text-sm text-text-muted">
+                <p className="text-text-muted py-8 text-center text-sm">
                   {t("conversation.noMessages", "No messages yet.")}
                 </p>
               ) : (
@@ -1776,7 +2210,7 @@ export function ConversationDetailPage() {
                         type="button"
                         onClick={() => void loadOlder()}
                         disabled={loadingOlder}
-                        className="rounded-full border border-border px-3 py-1 text-text-muted text-xs hover:bg-bg-tertiary hover:text-text-primary disabled:opacity-60"
+                        className="border-border text-text-muted hover:bg-bg-tertiary hover:text-text-primary rounded-full border px-3 py-1 text-xs disabled:opacity-60"
                       >
                         {loadingOlder
                           ? t(
@@ -1788,8 +2222,19 @@ export function ConversationDetailPage() {
                     </div>
                   )}
                   {timeline.items.map((item) => {
-                    if (item.kind !== "message") {
-                      return <TrailMarker key={item.key} entry={item.entry} />;
+                    if (item.kind === "trail") {
+                      return (
+                        <TrailMarker
+                          key={item.key}
+                          entry={item.entry}
+                          previous={previousTicks.get(item.entry.id)}
+                        />
+                      );
+                    }
+                    if (item.kind === "usage") {
+                      return (
+                        <TurnUsageMarker key={item.key} turn={item.turn} />
+                      );
                     }
                     const qm =
                       item.m.inReplyTo != null
@@ -1816,6 +2261,12 @@ export function ConversationDetailPage() {
                           quotedText={quotedText}
                           quotedLabel={quotedLabel}
                           followUpBadge={timeline.followUpBadges.get(item.key)}
+                          turnUsage={timeline.usageOnMessage.get(item.key)}
+                          failedDelivery={
+                            item.m.id != null
+                              ? failed.get(item.m.id)
+                              : undefined
+                          }
                         />
                         {followUpComplete &&
                           item.key === timeline.lastFollowUpKey && (

@@ -1,13 +1,19 @@
 import type { StructuredToolInterface } from "@langchain/core/tools";
+import type { AgentToolSource, Prisma } from "@/../generated/prisma/client";
 import type { ScopedDb } from "@/lib/tenancy";
+import type { DocumentField } from "@/modules/documents/blocks";
+import { parseTemplateContent } from "@/modules/documents/validate";
 import type { IntegrationSelection } from "@/modules/integrations/toolpacks";
+import { readMcpHeaders } from "@/modules/mcp-connections/headers";
 import { isManagedOAuthKind } from "@/modules/vault/secret-types";
 import {
+  dialableBaseUrl,
   formatVaultRef,
+  readVaultRefId,
   tryResolveVaultEntry,
-  VAULT_REF_PREFIX,
 } from "@/modules/vault/service";
-import { buildHttpTool, type HttpToolDef } from "./http";
+import type { DocumentSelection } from "./documents";
+import { buildHttpTool, type HttpToolDef, type HttpToolDeps } from "./http";
 import type { McpSelection } from "./mcp";
 
 // Per-agent tool assembly with fail-closed allowlists. The single source of truth is the
@@ -37,7 +43,7 @@ export interface LoadedHttpToolDef {
   headers: unknown;
   inputSchema: unknown;
   credentialRef: string | null;
-  // The credential's predefined secret type (item 8), resolved from the vault entry. Drives
+  // The credential's predefined secret type, resolved from the vault entry. Drives
   // automatic auth injection (header/bearer/basic/query) so the operator need not hand-write the
   // header with {{secret}}. null/generic ⇒ no auto-injection (manual {{secret}} still works).
   credentialKind: string | null;
@@ -53,6 +59,41 @@ export interface LoadedHttpToolDef {
   query: unknown;
   // Request body shape: { mode: "kv", rows } | { mode: "raw", raw } | legacy { mode: "fields" }.
   body: unknown;
+  // HTTP statuses this tool declares as results rather than integration failures. Required, unlike on
+  // `HttpToolDef`: `loadToolSelections` enumerates columns in its Prisma `select`, and an optional
+  // field lets a forgotten column read as `undefined` ("declare nothing") instead of failing to
+  // compile.
+  expectedStatuses: number[];
+  // What this tool's response declares about an appointment, or null when it declares nothing.
+  // Required for the same reason as `expectedStatuses`.
+  appointment: unknown;
+  // What this tool's response should look like by the time it reaches the model. Required for the
+  // same reason as the two above.
+  outputSchema: unknown;
+  // The GENERIC instance this tool hands `{{conversation_ref}}` for, or null. Required for the same
+  // reason: a forgotten column would read as "names no instance", and the tool would refuse every
+  // call instead of failing to compile.
+  conversationRefIntegrationId: bigint | null;
+  // This tool's ceiling on what the model receives, or null for the default. Required for the same
+  // reason as the fields above.
+  maxResponseChars: number | null;
+  // Whether a clip of this tool's response is written at `info` instead of paging. Required for the
+  // same reason: a forgotten column would read as "alert", which is the default and fails silently.
+  silenceTruncationAlert: boolean;
+  // Whether nothing the tool is handed or answers is recorded. Required for the same
+  // reason: a forgotten column would read as "record", and that one fails toward leaking.
+  sensitive: boolean;
+}
+
+// An operator-authored code tool, as the turn builds it (tools/code.ts). Required fields for the
+// same reason `LoadedHttpToolDef` keeps them required: the `select` below enumerates the columns.
+export interface LoadedCodeToolDef {
+  name: string;
+  description: string;
+  inputSchema: unknown;
+  code: string;
+  silenceTruncationAlert: boolean;
+  sensitive: boolean;
 }
 
 export interface AgentToolSelections {
@@ -64,9 +105,134 @@ export interface AgentToolSelections {
   // undefined ⇒ no RAG (no RAG row, or an empty tool allowlist — fail-closed).
   ragConfig?: RagConfig;
   httpToolDefs: LoadedHttpToolDef[];
+  codeToolDefs: LoadedCodeToolDef[];
   mcpSelections: McpSelection[];
   integrationSelections: IntegrationSelection[];
+  // Fail-closed like HTTP/MCP/integration/RAG: a document template the agent was not granted is
+  // never exposed, so no agent gains a tool that hands out priced paperwork on upgrade.
+  documentSelections: DocumentSelection[];
 }
+
+// THE PRECEDENCE WHEN TWO TOOLS CLAIM ONE NAME: `namespacedToolName` gives the plain name to the
+// first asker and `_2` to the next, so this order decides which tool the model sees under which name.
+// It is anchored on the SOURCE's NAME, compared in code by UTF-16 code unit (`byContestedName`): row
+// order and the grant `id` both follow the editor's click history (a re-save recreates the rows),
+// the source's id differs across an export/import, and SQL `ORDER BY name` follows the database's
+// collation. Only MCP connections and toolpack instances can contest a name; HTTP, code and document
+// grants stay on the id (tests/graph/tool-grant-order.test.ts). Why: docs/graph.md, "Tool names".
+const GRANT_ORDER: Prisma.AgentToolSelectionOrderByWithRelationInput[] = [
+  { source: "asc" },
+  { mcpServerConnectionId: "asc" },
+  { integrationInstanceId: "asc" },
+  { toolDefinitionId: "asc" },
+  { codeToolDefinitionId: "asc" },
+  { documentTemplateId: "asc" },
+];
+
+// The grant rows in assembly order: source first, then the source's NAME for the two sources that can
+// contest one, compared by code unit. A TOTAL order, as `Array.prototype.sort` needs: the `?? ""`
+// gives a grant whose relation row is missing a position instead of tying with every row it meets.
+// The source key only keeps the blocks grouped; nothing reads `rows` as blocks yet.
+function byContestedName(
+  a: {
+    source: AgentToolSource;
+    mcpServerConnection: { name: string } | null;
+    integrationInstance: { name: string } | null;
+  },
+  b: {
+    source: AgentToolSource;
+    mcpServerConnection: { name: string } | null;
+    integrationInstance: { name: string } | null;
+  },
+): number {
+  if (a.source !== b.source) return a.source < b.source ? -1 : 1;
+  const an = a.mcpServerConnection?.name ?? a.integrationInstance?.name ?? "";
+  const bn = b.mcpServerConnection?.name ?? b.integrationInstance?.name ?? "";
+  return an < bn ? -1 : an > bn ? 1 : 0;
+}
+
+// What a grant row carries for assembly, one relation per source.
+const GRANT_SELECT = {
+  source: true,
+  enabledTools: true,
+  knowledgeBaseIds: true,
+  toolDefinition: {
+    select: {
+      name: true,
+      description: true,
+      method: true,
+      urlTemplate: true,
+      allowedHosts: true,
+      headers: true,
+      inputSchema: true,
+      query: true,
+      body: true,
+      credentialRef: true,
+      enabled: true,
+      ackEnabled: true,
+      ackMessage: true,
+      expectedStatuses: true,
+      appointment: true,
+      outputSchema: true,
+      conversationRefIntegrationId: true,
+      maxResponseChars: true,
+      silenceTruncationAlert: true,
+      sensitive: true,
+    },
+  },
+  mcpServerConnection: {
+    select: {
+      id: true,
+      name: true,
+      transport: true,
+      url: true,
+      command: true,
+      credentialRef: true,
+      headers: true,
+      enabled: true,
+    },
+  },
+  integrationInstance: {
+    select: {
+      id: true,
+      name: true,
+      catalogType: true,
+      config: true,
+      credentialRef: true,
+      enabled: true,
+    },
+  },
+  codeToolDefinition: {
+    select: {
+      name: true,
+      description: true,
+      inputSchema: true,
+      code: true,
+      enabled: true,
+      silenceTruncationAlert: true,
+      sensitive: true,
+    },
+  },
+  documentTemplate: {
+    select: {
+      id: true,
+      name: true,
+      slug: true,
+      description: true,
+      blocks: true,
+      fields: true,
+      // Selected only so the content check sees the whole template: the footer's tokens are
+      // validated with the blocks' (see parseTemplateContent), and the tool itself renders
+      // nothing — issuance loads the template again for that.
+      style: true,
+      enabled: true,
+    },
+  },
+} satisfies Prisma.AgentToolSelectionSelect;
+
+type GrantRow = Prisma.AgentToolSelectionGetPayload<{
+  select: typeof GRANT_SELECT;
+}>;
 
 // Loads every tool grant for an agent in one scoped read (DB only — no network; MCP connect/
 // discover and the toolpack build happen later, outside the tx). Resolves each MCP connection's
@@ -78,57 +244,96 @@ export async function loadToolSelections(
 ): Promise<AgentToolSelections> {
   const rows = await db.agentToolSelection.findMany({
     where: { agentId },
-    select: {
-      source: true,
-      enabledTools: true,
-      knowledgeBaseIds: true,
-      toolDefinition: {
-        select: {
-          name: true,
-          description: true,
-          method: true,
-          urlTemplate: true,
-          allowedHosts: true,
-          headers: true,
-          inputSchema: true,
-          query: true,
-          body: true,
-          credentialRef: true,
-          enabled: true,
-          ackEnabled: true,
-          ackMessage: true,
-        },
-      },
-      mcpServerConnection: {
-        select: {
-          id: true,
-          name: true,
-          transport: true,
-          url: true,
-          command: true,
-          credentialRef: true,
-          enabled: true,
-        },
-      },
-      integrationInstance: {
-        select: {
-          id: true,
-          catalogType: true,
-          config: true,
-          credentialRef: true,
-          enabled: true,
-        },
-      },
-    },
+    orderBy: GRANT_ORDER,
+    select: GRANT_SELECT,
   });
+  return selectionsFromRows(db, rows);
+}
 
+// A grant as the editor holds it before saving: the ids of what it points at, not the rows.
+export interface GrantRef {
+  source: AgentToolSource;
+  toolDefinitionId: bigint | null;
+  mcpServerConnectionId: bigint | null;
+  integrationInstanceId: bigint | null;
+  documentTemplateId: bigint | null;
+  codeToolDefinitionId: bigint | null;
+  knowledgeBaseIds: bigint[];
+  enabledTools: string[];
+}
+
+// The selections an unsaved grant set would load, for the call-floor estimate of the editor's draft.
+// Each target is read through the scoped client, so an id from another tenant, or one that no longer
+// exists, reads as a missing relation and its grant is skipped, the way a saved one would be.
+export async function selectionsFromGrants(
+  db: ScopedDb,
+  grants: GrantRef[],
+): Promise<AgentToolSelections> {
+  const idsOf = (
+    k: Exclude<keyof GrantRef, "source" | "knowledgeBaseIds" | "enabledTools">,
+  ) => grants.map((g) => g[k]).filter((id): id is bigint => id != null);
+  // One after another: these run on the scoped transaction's single connection.
+  const http = await db.toolDefinition.findMany({
+    where: { id: { in: idsOf("toolDefinitionId") } },
+    select: { id: true, ...GRANT_SELECT.toolDefinition.select },
+  });
+  const mcp = await db.mcpServerConnection.findMany({
+    where: { id: { in: idsOf("mcpServerConnectionId") } },
+    select: GRANT_SELECT.mcpServerConnection.select,
+  });
+  const integration = await db.integrationInstance.findMany({
+    where: { id: { in: idsOf("integrationInstanceId") } },
+    select: GRANT_SELECT.integrationInstance.select,
+  });
+  const code = await db.codeToolDefinition.findMany({
+    where: { id: { in: idsOf("codeToolDefinitionId") } },
+    select: { id: true, ...GRANT_SELECT.codeToolDefinition.select },
+  });
+  const document = await db.documentTemplate.findMany({
+    where: { id: { in: idsOf("documentTemplateId") } },
+    select: GRANT_SELECT.documentTemplate.select,
+  });
+  const byId = <T extends { id: bigint }>(rows: T[]) =>
+    new Map(rows.map((r) => [r.id, r]));
+  const [h, m, i, c, d] = [
+    byId(http),
+    byId(mcp),
+    byId(integration),
+    byId(code),
+    byId(document),
+  ];
+  const pick = <T>(map: Map<bigint, T>, id: bigint | null): T | null =>
+    id == null ? null : (map.get(id) ?? null);
+  return selectionsFromRows(
+    db,
+    grants.map((g) => ({
+      source: g.source,
+      enabledTools: g.enabledTools,
+      knowledgeBaseIds: g.knowledgeBaseIds,
+      toolDefinition: pick(h, g.toolDefinitionId),
+      mcpServerConnection: pick(m, g.mcpServerConnectionId),
+      integrationInstance: pick(i, g.integrationInstanceId),
+      codeToolDefinition: pick(c, g.codeToolDefinitionId),
+      documentTemplate: pick(d, g.documentTemplateId),
+    })),
+  );
+}
+
+// The grants as assembly reads them. Shared by the agent's own grants and the tenant's catalog (what
+// the agent COULD be granted), so a tool is shaped the same way whichever list it came from.
+export async function selectionsFromRows(
+  db: ScopedDb,
+  rows: GrantRow[],
+): Promise<AgentToolSelections> {
   const result: AgentToolSelections = {
     httpToolDefs: [],
+    codeToolDefs: [],
     mcpSelections: [],
     integrationSelections: [],
+    documentSelections: [],
   };
 
-  for (const row of rows) {
+  for (const row of [...rows].sort(byContestedName)) {
     switch (row.source) {
       case "NATIVE":
         // Explicit row ⇒ exactly this set (empty ⇒ none, fail-closed). The absence of a row keeps
@@ -162,6 +367,13 @@ export async function loadToolSelections(
           ackMessage: td.ackMessage,
           query: td.query,
           body: td.body,
+          expectedStatuses: td.expectedStatuses,
+          appointment: td.appointment,
+          outputSchema: td.outputSchema,
+          conversationRefIntegrationId: td.conversationRefIntegrationId,
+          maxResponseChars: td.maxResponseChars,
+          silenceTruncationAlert: td.silenceTruncationAlert,
+          sensitive: td.sensitive,
         });
         break;
       }
@@ -173,10 +385,7 @@ export async function loadToolSelections(
         let credentialKind: string | null = null;
         let credentialParamName: string | null = null;
         if (conn.credentialRef) {
-          const entry = await tryResolveVaultEntry<unknown>(
-            db,
-            conn.credentialRef,
-          );
+          const entry = await tryResolveVaultEntry(db, conn.credentialRef);
           credentialKind = entry?.kind ?? null;
           credentialParamName = entry?.paramName ?? null;
           credentialBaseUrl = entry?.baseUrl ?? null;
@@ -200,6 +409,7 @@ export async function loadToolSelections(
           credentialKind,
           credentialParamName,
           credentialRef: conn.credentialRef,
+          headers: readMcpHeaders(conn.headers),
           enabledTools: row.enabledTools,
         });
         break;
@@ -216,6 +426,36 @@ export async function loadToolSelections(
         });
         break;
       }
+      case "CODE": {
+        const cd = row.codeToolDefinition;
+        if (!cd?.enabled) break;
+        result.codeToolDefs.push({
+          name: cd.name,
+          description: cd.description,
+          inputSchema: cd.inputSchema,
+          code: cd.code,
+          silenceTruncationAlert: cd.silenceTruncationAlert,
+          sensitive: cd.sensitive,
+        });
+        break;
+      }
+      case "DOCUMENT": {
+        const tpl = row.documentTemplate;
+        if (!tpl?.enabled) break;
+        // A template whose content no longer parses is SKIPPED rather than exposed with an empty
+        // argument list: a tool that accepts nothing and renders a blank document is worse for the
+        // customer than a tool the agent does not have.
+        const content = parseTemplateContent(tpl.blocks, tpl.fields, tpl.style);
+        if (!content.ok) break;
+        result.documentSelections.push({
+          templateId: tpl.id,
+          name: tpl.name,
+          slug: tpl.slug,
+          description: tpl.description,
+          fields: content.content.fields as DocumentField[],
+        });
+        break;
+      }
     }
   }
 
@@ -229,8 +469,8 @@ export async function loadToolSelections(
     });
   }
 
-  // Resolve the predefined secret type (kind) of each HTTP tool's credential in one batch, so the
-  // runtime can auto-inject the auth header/param (item 8) without the operator wiring {{secret}}.
+  // Resolve the predefined secret type (kind) of each HTTP tool's credential in one batch, so
+  // the runtime can auto-inject the auth header/param without the operator wiring {{secret}}.
   const refs = [
     ...new Set(
       result.httpToolDefs
@@ -243,13 +483,9 @@ export async function loadToolSelections(
     // the map by the ref string so the lookup matches what is stored on the tool.
     const ids: bigint[] = [];
     for (const r of refs) {
-      if (r.startsWith(VAULT_REF_PREFIX)) {
-        try {
-          ids.push(BigInt(r.slice(VAULT_REF_PREFIX.length)));
-        } catch {
-          // malformed id-ref → no kind (auto-injection simply off for it)
-        }
-      }
+      // malformed, or past what a bigint column holds → no kind (auto-injection off for it)
+      const id = readVaultRefId(r);
+      if (id !== null) ids.push(id);
     }
     const entries =
       ids.length > 0
@@ -275,7 +511,9 @@ export async function loadToolSelections(
         : null;
       d.credentialKind = meta?.kind ?? null;
       d.credentialParamName = meta?.paramName ?? null;
-      d.credentialBaseUrl = meta?.baseUrl ?? null;
+      d.credentialBaseUrl = meta
+        ? dialableBaseUrl(meta.kind, meta.baseUrl)
+        : null;
     }
   }
   return result;
@@ -283,13 +521,36 @@ export async function loadToolSelections(
 
 export interface HttpToolBuildDeps {
   resolveCredential: (ref: string) => Promise<string | null>;
+  // A `multi_field` credential's fields, for `{{secret.<field>}}`. See HttpToolDeps.
+  resolveCredentialFields?: HttpToolDeps["resolveCredentialFields"];
   allowHttp?: boolean;
   // Posts a per-tool "I'll look into that…" ack to the customer before a slow tool runs. Wired only
   // on a real conversation (the playground/nudge build omits it) — see prepare.ts buildToolset.
-  emitAck?: (message: string) => Promise<void>;
+  // An explicit `false` says the run was called off after the ack, and the tool does not run.
+  emitAck?: (message: string) => Promise<boolean | undefined>;
   // Conversation/contact context for {{placeholder}} interpolation in fixed fields, headers, URL and
   // the raw body (e.g. {{conversation_id}}, {{contact_name}}). Never a secret.
   context?: Record<string, string>;
+  // Passed straight through to every tool built here, for definitions that declare their response
+  // describes an appointment; `timezone` is the zone an offset-less start is read in. Named one by
+  // one rather than spread from HttpToolDeps, so a new runtime dep does not silently widen what this
+  // layer forwards.
+  timezone?: HttpToolDeps["timezone"];
+  // A turn that cannot wait the default (a call, whose engine stops waiting at its own deadline).
+  timeoutMs?: HttpToolDeps["timeoutMs"];
+  appointmentBooked?: HttpToolDeps["appointmentBooked"];
+  cancelAppointment?: HttpToolDeps["cancelAppointment"];
+  onSideEffectError?: HttpToolDeps["onSideEffectError"];
+  // Mints this conversation's `{{conversation_ref}}` for a GENERIC instance.
+  conversationRef?: HttpToolDeps["conversationRef"];
+  // Threaded like the fence: the tool reports a refusal that sent nothing (effect-free.ts).
+  onNoEffect?: HttpToolDeps["onNoEffect"];
+  // The caller's whole-turn deadline, forwarded so a handler that outlived the budget does not send
+  // its request. See HttpToolDeps.expiresOn.
+  expiresOn?: HttpToolDeps["expiresOn"];
+  // The caller's withdrawal fence, forwarded for the same reason and asked in the same place. See
+  // HttpToolDeps.stillWanted: a deadline says there is no time left, this says nobody is waiting.
+  stillWanted?: HttpToolDeps["stillWanted"];
 }
 
 // Builds StructuredTools from loaded ToolDefinition rows. Network (the actual HTTP call) happens
@@ -314,6 +575,13 @@ export function buildHttpTools(
       ackMessage: d.ackEnabled ? d.ackMessage : null,
       query: d.query,
       body: d.body,
+      expectedStatuses: d.expectedStatuses,
+      appointment: d.appointment,
+      outputSchema: d.outputSchema,
+      conversationRefIntegrationId: d.conversationRefIntegrationId,
+      maxResponseChars: d.maxResponseChars,
+      silenceTruncationAlert: d.silenceTruncationAlert,
+      sensitive: d.sensitive,
     };
     return buildHttpTool(def, deps);
   });

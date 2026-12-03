@@ -1,9 +1,11 @@
 import { Elysia, t } from "elysia";
 import { doc, errors } from "@/api/lib/openapi";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
+import { requireDbId } from "@/lib/db-id";
 import { ForbiddenError, TenantTargetRequiredError } from "@/lib/errors";
 import { instanceIdentity } from "@/lib/instance";
 import type { TenantContext } from "@/lib/tenancy";
+import { sendAlertChannelTest } from "@/modules/flowlog/channel-test";
 import {
   type AlertChannelCreate,
   type AlertChannelUpdate,
@@ -12,17 +14,18 @@ import {
   listAlertChannels,
   updateAlertChannel,
 } from "@/modules/flowlog/channels";
-import { FLOW_STAGES } from "@/modules/flowlog/stages";
+import { ALERT_EVENTS } from "@/modules/flowlog/events";
+import { SELECTABLE_STAGES } from "@/modules/flowlog/stages";
 
 // Alert channel CRUD (external sinks for execution-flow warnings/errors). TENANT_ADMIN; RLS-scoped.
-// The token-bearing `url` never crosses this surface in the clear — it goes IN on write and comes
-// back only as a masked preview. GET /stages lists the closed stage vocabulary for the UI.
-//
-// NOTE: the channels service throws these AppError translationKeys; declared here (under src/api/**)
-// so the API i18n extractor keeps them (its glob does not reach src/modules).
-// translate('errors.unknownFlowStage', 'Unknown flow stage')
+// The token-bearing `url` goes IN on write and comes back only as a masked preview.
+// The channels service throws these translationKeys; they are declared here because the API i18n
+// extractor's glob does not reach src/modules.
+// translate('errors.unknownFlowStage', 'Unknown flow stage: {{stage}}')
 // translate('errors.alertChannelNotFound', 'Alert channel not found')
 // translate('errors.noUpdatableFields', 'No updatable fields provided')
+// translate('errors.alertChannelUnknownAgent', 'Unknown agent: {{id}}')
+// translate('errors.unknownAlertEvent', 'Unknown alert event: {{event}}')
 
 function ctxOrThrow(ctx: TenantContext | null): TenantContext {
   if (!ctx) throw new ForbiddenError();
@@ -35,14 +38,22 @@ export const alertChannelsController = new Elysia({
   tags: ["Logs"],
 })
   .use(tenancyPlugin)
-  .get("/stages", () => ({ instance: instanceIdentity, stages: FLOW_STAGES }), {
-    requireRole: "TENANT_ADMIN",
-    detail: doc(
-      "List flow stages",
-      "Returns the closed execution-flow stage vocabulary that an alert channel can filter on.",
-    ),
-    response: errors(401, 403),
-  })
+  .get(
+    "/stages",
+    () => ({
+      instance: instanceIdentity,
+      stages: SELECTABLE_STAGES,
+      events: ALERT_EVENTS,
+    }),
+    {
+      requireRole: "TENANT_ADMIN",
+      detail: doc(
+        "List flow stages and alert events",
+        "Returns the closed execution-flow stage vocabulary and the alert events an alert channel can leave out.",
+      ),
+      response: errors(401, 403),
+    },
+  )
   .get(
     "/",
     async ({ tenantContext }) => ({
@@ -55,7 +66,7 @@ export const alertChannelsController = new Elysia({
         "List alert channels",
         "Returns the tenant's alert channels; the token-bearing url is returned only as a masked preview.",
       ),
-      response: errors(401, 403),
+      response: errors(401, 403, 404),
     },
   )
   .post(
@@ -101,13 +112,27 @@ export const alertChannelsController = new Elysia({
               "Flow stages to filter on, from GET /stages; empty matches all stages.",
           }),
         ),
+        excludeEvents: t.Optional(
+          t.Array(t.String(), {
+            maxItems: 100,
+            description:
+              "Alert events to leave out, from GET /stages (`events`); empty leaves none out. A line of any of them is not alerted here and stays in the log; a line of none of them is never left out by this list.",
+          }),
+        ),
+        excludeAgentIds: t.Optional(
+          t.Array(t.String(), {
+            maxItems: 200,
+            description:
+              "Agent ids (BigInts as decimal strings) whose flow-log lines never alert on this channel; their lines stay in the log. Each must name an agent of this tenant.",
+          }),
+        ),
         secretRef: t.Optional(
           t.Nullable(
             t.String({
               minLength: 1,
               maxLength: 128,
               description:
-                "Vault reference name for a signing secret (never the secret itself), or null for none.",
+                "Vault reference (`vault:<id>`, from GET /v1/vault) for a signing secret. Never the secret itself, and never an entry name; null for none.",
             }),
           ),
         ),
@@ -117,7 +142,7 @@ export const alertChannelsController = new Elysia({
           }),
         ),
       }),
-      response: errors(400, 401, 403),
+      response: errors(400, 401, 403, 404, 422),
     },
   )
   .patch(
@@ -126,7 +151,7 @@ export const alertChannelsController = new Elysia({
       instance: instanceIdentity,
       channel: await updateAlertChannel(
         ctxOrThrow(tenantContext),
-        BigInt(params.id),
+        requireDbId(params.id),
         body as AlertChannelUpdate,
       ),
     }),
@@ -175,13 +200,27 @@ export const alertChannelsController = new Elysia({
               "New flow stages to filter on, from GET /stages; empty matches all stages.",
           }),
         ),
+        excludeEvents: t.Optional(
+          t.Array(t.String(), {
+            maxItems: 100,
+            description:
+              "Replaces the alert events to leave out; [] leaves none out. Omitted keeps the stored list.",
+          }),
+        ),
+        excludeAgentIds: t.Optional(
+          t.Array(t.String(), {
+            maxItems: 200,
+            description:
+              "Replaces the list of agent ids (BigInts as decimal strings) whose flow-log lines never alert on this channel; [] clears it. An id the channel already holds is kept even if its agent was deleted; a new one must name an agent of this tenant.",
+          }),
+        ),
         secretRef: t.Optional(
           t.Nullable(
             t.String({
               minLength: 1,
               maxLength: 128,
               description:
-                "New vault reference name for a signing secret, or null to clear it.",
+                "New vault reference (`vault:<id>`) for a signing secret, or null to clear it.",
             }),
           ),
         ),
@@ -191,18 +230,47 @@ export const alertChannelsController = new Elysia({
           }),
         ),
       }),
-      response: errors(400, 401, 403, 404),
+      response: errors(400, 401, 403, 404, 422),
     },
   )
   .delete(
     "/:id",
     async ({ tenantContext, params }) => {
-      await deleteAlertChannel(ctxOrThrow(tenantContext), BigInt(params.id));
+      await deleteAlertChannel(
+        ctxOrThrow(tenantContext),
+        requireDbId(params.id),
+      );
       return { instance: instanceIdentity, success: true };
     },
     {
       requireRole: "TENANT_ADMIN",
       detail: doc("Delete alert channel", "Removes an alert channel by id."),
+      params: t.Object({
+        id: t.String({
+          description: "Alert channel id (BigInt serialized as a string).",
+        }),
+      }),
+      response: errors(400, 401, 403, 404),
+    },
+  )
+  // Synchronously POSTs a sample alert to the channel's destination, through the SAME send a queued
+  // alert takes, and returns what happened. Never enqueues a delivery and never writes a flow-log
+  // line, so the test cannot show up in the destination's history as an incident.
+  .post(
+    "/:id/test",
+    async ({ tenantContext, params }) => ({
+      instance: instanceIdentity,
+      result: await sendAlertChannelTest(
+        ctxOrThrow(tenantContext),
+        requireDbId(params.id),
+      ),
+    }),
+    {
+      requireRole: "TENANT_ADMIN",
+      detail: doc(
+        "Test alert channel",
+        "Synchronously posts a sample alert to the channel destination, signed when the channel has a secretRef, and returns the delivery outcome (ok/status/error/signed/enabled/durationMs). Works on a disabled channel and says so in the result; writes no delivery, no flow-log entry and no audit row.",
+      ),
       params: t.Object({
         id: t.String({
           description: "Alert channel id (BigInt serialized as a string).",

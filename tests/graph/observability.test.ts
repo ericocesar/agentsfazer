@@ -1,15 +1,28 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { encryptJson } from "@/api/lib/crypto";
 import config from "@/config";
 import {
-  attachLangfuseDeliveryLogging,
   buildLangfuseHandler,
   environmentForSource,
+  LANGFUSE_DELIVERY_RETRY,
   langfuseKeysSchema,
-  makeMask,
   resolveLangfuseConfig,
+  shutdownLangfuseClients,
 } from "@/graph/observability";
 import type { ScopedDb } from "@/lib/tenancy";
+
+afterAll(async () => {
+  await shutdownLangfuseClients();
+});
+
+describe("langfuse delivery retry", () => {
+  test("ships as three retries, three seconds apart", () => {
+    expect(LANGFUSE_DELIVERY_RETRY).toEqual({
+      fetchRetryCount: 3,
+      fetchRetryDelay: 3_000,
+    });
+  });
+});
 
 describe("langfuse key pair", () => {
   test("parses a valid key pair (the vault secret value)", () => {
@@ -28,85 +41,11 @@ describe("langfuse key pair", () => {
   });
 });
 
-describe("mask", () => {
-  test("redacts everything by default (privacy-by-default)", () => {
-    const mask = makeMask(undefined);
-    expect(mask).toBeDefined();
-    expect(mask?.()).toBe("[redacted by secv4 PII policy]");
-  });
-
-  test("no mask when the tenant opts into raw content", () => {
-    expect(makeMask(true)).toBeUndefined();
-  });
-});
-
 describe("buildLangfuseHandler", () => {
   test("returns null when there is no config (tracing disabled)", () => {
     expect(
       buildLangfuseHandler(null, { tenantId: 1n, threadId: "1:1:1" }),
     ).toBeNull();
-  });
-});
-
-describe("attachLangfuseDeliveryLogging", () => {
-  // The whole point: Langfuse swallows delivery failures (a failed flush is an unlistened "warning"
-  // event), so without this the broken-ingestion bug was invisible. This asserts those events reach
-  // our logger, and that a persistently-broken instance is deduped (logs once per distinct message).
-  function fakeClient() {
-    const handlers = new Map<string, (p: unknown) => void>();
-    return {
-      on(event: string, cb: (p: unknown) => void) {
-        handlers.set(event, cb);
-      },
-      has(event: string) {
-        return handlers.has(event);
-      },
-      fire(event: string, payload: unknown) {
-        const cb = handlers.get(event);
-        if (!cb) throw new Error(`no handler registered for "${event}"`);
-        cb(payload);
-      },
-    };
-  }
-
-  test("routes langfuse error/warning events to the logger, deduped per message", () => {
-    const client = fakeClient();
-    const calls: unknown[][] = [];
-    const log = { warn: (...args: unknown[]) => calls.push(args) };
-    attachLangfuseDeliveryLogging(
-      client,
-      {
-        tenantId: 7n,
-        environment: "production",
-        baseUrl: "https://lf.example.com",
-      },
-      log as unknown as Pick<typeof import("@/api/lib/logger").default, "warn">,
-    );
-    expect(client.has("error")).toBe(true);
-    expect(client.has("warning")).toBe(true);
-
-    // The exact silent path from the real bug: a failed flush emitted as "warning".
-    client.fire(
-      "warning",
-      new Error("Failed to upload events to blob storage"),
-    );
-    expect(calls.length).toBe(1);
-    // Same message again → deduped (no per-turn flooding when the instance stays broken).
-    client.fire(
-      "warning",
-      new Error("Failed to upload events to blob storage"),
-    );
-    expect(calls.length).toBe(1);
-    // A distinct failure still logs.
-    client.fire("error", "invalid credentials");
-    expect(calls.length).toBe(2);
-
-    // Context the operator needs to act is attached.
-    const [meta, msg] = calls[0] as [Record<string, unknown>, string];
-    expect(meta.tenantId).toBe("7");
-    expect(meta.environment).toBe("production");
-    expect(meta.baseUrl).toBe("https://lf.example.com");
-    expect(String(msg)).toContain("langfuse trace delivery failed");
   });
 });
 
@@ -122,6 +61,10 @@ describe("environmentForSource", () => {
     expect(environmentForSource("playground")).not.toBe(
       environmentForSource("inbox"),
     );
+  });
+
+  test("the client channel gets its own <tier>-client environment", () => {
+    expect(environmentForSource("client")).toBe(`${config.env}-client`);
   });
 });
 
@@ -202,7 +145,7 @@ describe("resolveLangfuseConfig", () => {
     expect(cfg?.baseUrl).toBe("https://us.cloud.langfuse.com");
     expect(cfg?.publicKey).toBe("pk-1");
     expect(cfg?.secretKey).toBe("sk-1");
-    // environment is no longer part of the config — it is injected at client-creation time from config.env.
+    // NOTE: environment is not part of the config; it is injected at client creation from config.env.
     expect(
       (cfg as Record<string, unknown> | null)?.environment,
     ).toBeUndefined();
@@ -220,7 +163,8 @@ describe("resolveLangfuseConfig", () => {
       },
     });
     const cfg = await resolveLangfuseConfig(db, 1n);
-    expect(cfg?.baseUrl).toBeUndefined();
+    expect(cfg).toMatchObject({ publicKey: "pk-2", secretKey: "sk-2" });
+    expect(cfg).toHaveProperty("baseUrl", undefined);
   });
 
   test("exposes the tenant slug as tenantSlug (the Langfuse trace userId source)", async () => {
@@ -237,5 +181,43 @@ describe("resolveLangfuseConfig", () => {
     });
     const cfg = await resolveLangfuseConfig(db, 1n);
     expect(cfg?.tenantSlug).toBe("acme-co");
+  });
+
+  describe("sample rate", () => {
+    const deployment = config.langfuse.sampleRate;
+    afterAll(() => {
+      config.langfuse.sampleRate = deployment;
+    });
+    const withRate = (sampleRate: unknown) =>
+      mockDb({
+        settingsBlock: { enabled: true, credentialRef: "vault:1", sampleRate },
+        vaultEntry: {
+          secret: { publicKey: "pk-1", secretKey: "sk-1" },
+          kind: "langfuse",
+          baseUrl: null,
+          paramName: null,
+          name: "lf",
+        },
+      });
+
+    test("a tenant without its own rate follows LANGFUSE_SAMPLE_RATE", async () => {
+      config.langfuse.sampleRate = 0.2;
+      expect(
+        (await resolveLangfuseConfig(withRate(null), 1n))?.sampleRate,
+      ).toBe(0.2);
+      expect(
+        (await resolveLangfuseConfig(withRate(undefined), 1n))?.sampleRate,
+      ).toBe(0.2);
+    });
+
+    test("a tenant's own rate wins over the deployment's, 0 included", async () => {
+      config.langfuse.sampleRate = 0.2;
+      expect(
+        (await resolveLangfuseConfig(withRate(0.75), 1n))?.sampleRate,
+      ).toBe(0.75);
+      expect((await resolveLangfuseConfig(withRate(0), 1n))?.sampleRate).toBe(
+        0,
+      );
+    });
   });
 });

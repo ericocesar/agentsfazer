@@ -2,19 +2,27 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@/../generated/prisma/client";
 import { encryptJson } from "@/api/lib/crypto";
+import { drainInFlight, resetShutdownForTest } from "@/lib/shutdown";
 import {
   DELIVERY_HEADER,
+  LEGACY_DELIVERY_HEADER,
+  LEGACY_SIGNATURE_HEADER,
+  LEGACY_TIMESTAMP_HEADER,
   SIGNATURE_HEADER,
   TIMESTAMP_HEADER,
   verifyOutboundSignature,
 } from "@/modules/webhooks/outbound/signing";
 import { processOutboundBatch } from "@/modules/webhooks/outbound/worker";
+import { dbProbeFailed } from "@/tests/db-gate";
+import { outboundUrl } from "../utils/outbound";
 
 // ── integration (real DB) ──
 // Uses the non-superuser app role for processOutboundBatch (realistic RLS: the claim runs
-// under asSuperAdmin/is_super_admin, outcomes under the tenant scope) and the superuser
+// under asSuperAdmin, i.e. the fleet role; outcomes under the tenant scope) and the superuser
 // client for fixtures/teardown. Network is stubbed (fetchImpl) and SSRF is bypassed
-// (assertSafe) except where a test exercises the real guard.
+// (assertSafe) except where a test exercises the real guard. That test claims every due row of the
+// tenant, including a retry left behind by an earlier test, so the fixture subscriptions sit on an
+// IP literal (`outboundUrl`) that the real guard passes without asking the resolver.
 const appUrl = process.env.TEST_APP_DATABASE_URL;
 const suUrl = process.env.MIGRATION_DATABASE_URL;
 let dbUp = false;
@@ -31,8 +39,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -90,7 +98,7 @@ describe.skipIf(!dbUp)("outbound delivery worker", () => {
     const signed = await suDb.webhookSubscription.create({
       data: {
         tenantId,
-        url: "https://example.com/signed",
+        url: outboundUrl("/signed"),
         secretRef: `vault:${whSecret.id}`,
         events: ["conversion"],
         enabled: true,
@@ -100,7 +108,7 @@ describe.skipIf(!dbUp)("outbound delivery worker", () => {
     const unsigned = await suDb.webhookSubscription.create({
       data: {
         tenantId,
-        url: "https://example.com/unsigned",
+        url: outboundUrl("/unsigned"),
         events: ["conversion"],
         enabled: true,
       },
@@ -109,7 +117,7 @@ describe.skipIf(!dbUp)("outbound delivery worker", () => {
     const disabled = await suDb.webhookSubscription.create({
       data: {
         tenantId,
-        url: "https://example.com/disabled",
+        url: outboundUrl("/disabled"),
         events: ["conversion"],
         enabled: false,
       },
@@ -141,6 +149,7 @@ describe.skipIf(!dbUp)("outbound delivery worker", () => {
     const { fetchImpl } = stubFetch(200);
     const summary = await processOutboundBatch({
       base: appDb,
+      tenantId,
       fetchImpl,
       assertSafe: passthroughSafe,
     });
@@ -152,11 +161,37 @@ describe.skipIf(!dbUp)("outbound delivery worker", () => {
     expect(row.lastError).toBeNull();
   });
 
+  test("claims nothing once the shutdown drain started, and the row stays PENDING", async () => {
+    const id = await seedDelivery({ subscriptionId: unsignedSubId });
+    const { fetchImpl } = stubFetch(200);
+    await drainInFlight({ boundMs: 10 });
+    try {
+      const summary = await processOutboundBatch({
+        base: appDb,
+        tenantId,
+        fetchImpl,
+        assertSafe: passthroughSafe,
+      });
+      expect(summary.claimed).toBe(0);
+      expect((await readDelivery(id)).status).toBe("PENDING");
+    } finally {
+      resetShutdownForTest();
+    }
+    const after = await processOutboundBatch({
+      base: appDb,
+      tenantId,
+      fetchImpl,
+      assertSafe: passthroughSafe,
+    });
+    expect(after.claimed).toBeGreaterThanOrEqual(1);
+  });
+
   test("signs the request with the per-tenant vault secret", async () => {
     const id = await seedDelivery({ subscriptionId: signedSubId });
     const { fetchImpl, calls } = stubFetch(200);
     await processOutboundBatch({
       base: appDb,
+      tenantId,
       fetchImpl,
       assertSafe: passthroughSafe,
     });
@@ -180,11 +215,44 @@ describe.skipIf(!dbUp)("outbound delivery worker", () => {
     expect(await readDelivery(id)).toMatchObject({ status: "DELIVERED" });
   });
 
+  // Brand rename compatibility window, asserted on what actually leaves the worker: an operator's
+  // receiver is keyed on the pre-rename header names and we cannot reach it to reconfigure. Both
+  // sets must be on the wire, with identical values. Dropped at 2.0.
+  test("puts both the current and the pre-rename header names on the wire", async () => {
+    const id = await seedDelivery({ subscriptionId: signedSubId });
+    const { fetchImpl, calls } = stubFetch(200);
+    await processOutboundBatch({
+      base: appDb,
+      tenantId,
+      fetchImpl,
+      assertSafe: passthroughSafe,
+    });
+    const call = calls.find(
+      (c) =>
+        (c.init?.headers as Record<string, string>)?.[DELIVERY_HEADER] ===
+        String(id),
+    );
+    const headers = call?.init?.headers as Record<string, string>;
+    expect(headers[LEGACY_DELIVERY_HEADER]).toBe(String(id));
+    expect(headers[LEGACY_SIGNATURE_HEADER]).toBe(headers[SIGNATURE_HEADER]);
+    expect(headers[LEGACY_TIMESTAMP_HEADER]).toBe(headers[TIMESTAMP_HEADER]);
+    // A receiver still verifying under the old names gets a signature that checks out.
+    expect(
+      verifyOutboundSignature(
+        SECRET,
+        Number(headers[LEGACY_TIMESTAMP_HEADER]),
+        call?.init?.body as string,
+        headers[LEGACY_SIGNATURE_HEADER] ?? "",
+      ),
+    ).toBe(true);
+  });
+
   test("retries a non-2xx response with backoff", async () => {
     const id = await seedDelivery({ subscriptionId: unsignedSubId });
     const { fetchImpl } = stubFetch(500);
     await processOutboundBatch({
       base: appDb,
+      tenantId,
       fetchImpl,
       assertSafe: passthroughSafe,
     });
@@ -193,6 +261,26 @@ describe.skipIf(!dbUp)("outbound delivery worker", () => {
     expect(row.attempts).toBe(1);
     expect(row.nextAttemptAt).not.toBeNull();
     expect(row.lastError).toContain("500");
+  });
+
+  // NOTE: the remote endpoint's own error message is what lands in `last_error`, and a `text`
+  // column refuses a NUL outright. Refused, the whole retry write is refused with it: the row keeps
+  // its SENDING claim and its attempt count, so nothing re-drives it and nothing dead-letters it.
+  test("retries a transport failure whose message carries a NUL", async () => {
+    const id = await seedDelivery({ subscriptionId: unsignedSubId });
+    const fetchImpl = (async () => {
+      throw new Error(`socket hang up ${String.fromCharCode(0)} (ECONNRESET)`);
+    }) as unknown as typeof fetch;
+    await processOutboundBatch({
+      base: appDb,
+      tenantId,
+      fetchImpl,
+      assertSafe: passthroughSafe,
+    });
+    const row = await readDelivery(id);
+    expect(row.status).toBe("PENDING");
+    expect(row.attempts).toBe(1);
+    expect(row.lastError).toContain("socket hang up");
   });
 
   test("gives up after the maximum attempts (DEAD)", async () => {
@@ -204,6 +292,7 @@ describe.skipIf(!dbUp)("outbound delivery worker", () => {
     const { fetchImpl } = stubFetch(503);
     await processOutboundBatch({
       base: appDb,
+      tenantId,
       fetchImpl,
       assertSafe: passthroughSafe,
     });
@@ -217,6 +306,7 @@ describe.skipIf(!dbUp)("outbound delivery worker", () => {
     const { fetchImpl, calls } = stubFetch(200);
     await processOutboundBatch({
       base: appDb,
+      tenantId,
       fetchImpl,
       assertSafe: passthroughSafe,
     });
@@ -234,19 +324,31 @@ describe.skipIf(!dbUp)("outbound delivery worker", () => {
     const blockedSub = await suDb.webhookSubscription.create({
       data: {
         tenantId,
-        url: "http://169.254.169.254/latest/meta-data",
+        url: "https://169.254.169.254/latest/meta-data",
         events: ["conversion"],
         enabled: true,
       },
     });
     const id = await seedDelivery({ subscriptionId: blockedSub.id });
     const { fetchImpl, calls } = stubFetch(200);
-    // Real SSRF guard (not the passthrough): the metadata/loopback URL must be rejected.
-    await processOutboundBatch({ base: appDb, fetchImpl });
-    expect(calls.length).toBe(0); // never reached fetch
+    // Real SSRF guard (not the passthrough). The URL is https so the protocol check passes and the
+    // refusal has to come from the blocked address range.
+    await processOutboundBatch({ base: appDb, tenantId, fetchImpl });
+    // NOTE: THIS delivery never reached fetch. Asserting on the total would make the test a
+    // stopwatch: the retry test above leaves a PENDING row whose backoff is `Math.random() * 2000`,
+    // so once more than that elapses before this line the batch legitimately claims it too, and the
+    // count stops being about the blocked URL. Same shape as the disabled-subscription test above.
+    expect(
+      calls.some(
+        (c) =>
+          (c.init?.headers as Record<string, string>)?.[DELIVERY_HEADER] ===
+          String(id),
+      ),
+    ).toBe(false);
     const row = await readDelivery(id);
     expect(row.status).toBe("DEAD");
     expect(row.lastError).toContain("Blocked outbound URL");
+    expect(row.lastError).toContain("169.254.169.254 is in a blocked range");
   });
 
   test("reaps a stranded SENDING row and redelivers it", async () => {
@@ -261,6 +363,7 @@ describe.skipIf(!dbUp)("outbound delivery worker", () => {
     const { fetchImpl } = stubFetch(200);
     const summary = await processOutboundBatch({
       base: appDb,
+      tenantId,
       fetchImpl,
       assertSafe: passthroughSafe,
       staleMs: 60_000,

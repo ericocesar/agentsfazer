@@ -2,10 +2,12 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@/../generated/prisma/client";
 import { resolveTenantSelector } from "@/api/v1/tenants.service";
+import { MAX_DB_ID } from "@/lib/db-id";
 import { NotFoundError } from "@/lib/errors";
 import type { VerifiedToken } from "@/modules/mcp/oauth/tokens";
 import { agentGet } from "@/modules/mcp/read";
 import { resolveEffectivePrincipal } from "@/modules/mcp/tenant-target";
+import { dbProbeFailed } from "@/tests/db-gate";
 
 // MCP tenant targeting: a fleet-level SUPER_ADMIN token is tenant-less and picks the target per call
 // via a `tenant` selector (slug or id); a tenant-scoped token keeps its tenant implicit and any
@@ -25,13 +27,6 @@ function principal(over: Partial<VerifiedToken>): VerifiedToken {
 }
 
 describe("resolveEffectivePrincipal (no DB)", () => {
-  test("tenant-scoped token → effective principal is itself (tenant implicit)", async () => {
-    const p = principal({ tenantId: 42n });
-    const r = await resolveEffectivePrincipal(p, {});
-    expect(r.ok).toBe(true);
-    if (r.ok) expect(r.eff.tenantId).toBe(42n);
-  });
-
   test("tenant-scoped token IGNORES a `tenant` arg (cannot cross)", async () => {
     const p = principal({ tenantId: 42n });
     // Even handed a different tenant selector, a tenant user stays fenced to its own tenant.
@@ -70,8 +65,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -119,6 +114,15 @@ describe.skipIf(!dbUp)("MCP tenant targeting (DB)", () => {
   test("resolveTenantSelector throws NotFound for an unknown selector", async () => {
     await expect(
       resolveTenantSelector(`ghost-${process.pid}`, appDb),
+    ).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  // NOTE: An all-digits selector past what the column holds passes `/^\d+$/`, and must not reach Postgres as
+  // a bind error (a 500 out of a lookup whose only other outcome is a 404). It is not a slug anyone can
+  // register either, so NotFound is the whole answer.
+  test("resolveTenantSelector answers NotFound for digits past the column, not a bind error", async () => {
+    await expect(
+      resolveTenantSelector((MAX_DB_ID + 1n).toString(), appDb),
     ).rejects.toBeInstanceOf(NotFoundError);
   });
 

@@ -4,6 +4,7 @@ import { PrismaClient } from "@/../generated/prisma/client";
 import { encryptJson } from "@/api/lib/crypto";
 import { transcribePlaygroundAudio } from "@/modules/stt/service";
 import { extractPlaygroundFile } from "@/modules/vision/service";
+import { dbProbeFailed } from "@/tests/db-gate";
 
 // P8: the playground respects each capability's `enabled` toggle. The check runs before any DB
 // access, so a disabled feature reads as "not configured" without a database.
@@ -11,7 +12,7 @@ describe("playground respects the enabled toggle", () => {
   test("vision disabled → not configured (no DB)", async () => {
     await expect(
       extractPlaygroundFile({
-        tenantId: 1n,
+        ctx: { tenantId: 1n, userId: null, role: "TENANT_ADMIN" },
         agentId: 1n,
         file: new ArrayBuffer(4),
         mimeType: "image/png",
@@ -29,7 +30,7 @@ describe("playground respects the enabled toggle", () => {
   test("stt disabled → not configured (no DB)", async () => {
     await expect(
       transcribePlaygroundAudio({
-        tenantId: 1n,
+        ctx: { tenantId: 1n, userId: null, role: "TENANT_ADMIN" },
         agentId: 1n,
         audio: new ArrayBuffer(4),
         mimeType: "audio/webm",
@@ -57,8 +58,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -99,7 +100,7 @@ describe.skipIf(!dbUp)(
 
     test("a provider fetch failure → unsupported marker, not a throw", async () => {
       const res = await extractPlaygroundFile({
-        tenantId,
+        ctx: { tenantId, userId: null, role: "TENANT_ADMIN" },
         agentId: 1n,
         file: new ArrayBuffer(8),
         mimeType: "image/png",
@@ -120,6 +121,45 @@ describe.skipIf(!dbUp)(
       });
       expect(res.kind).toBe("unsupported");
       expect(res.text).toBe("");
+    });
+
+    // The draft's output ceiling and effort reach the provider, so the operator tests the request
+    // production will send.
+    test("the draft's output ceiling and effort reach the provider request", async () => {
+      const bodies: Array<Record<string, unknown>> = [];
+      const res = await extractPlaygroundFile({
+        ctx: { tenantId, userId: null, role: "TENANT_ADMIN" },
+        agentId: 1n,
+        file: new ArrayBuffer(8),
+        mimeType: "image/png",
+        settings: {
+          vision: {
+            enabled: true,
+            provider: "anthropic",
+            model: "claude-haiku-5-5",
+            credentialRef: vaultRef,
+            maxOutputTokens: 3000,
+            reasoningEffort: "low",
+          },
+        },
+        base: appDb,
+        deps: {
+          fetchImpl: (async (_url: string | URL, init?: RequestInit) => {
+            bodies.push(JSON.parse((init?.body as string) ?? "{}"));
+            return new Response(
+              JSON.stringify({
+                content: [{ type: "text", text: "um recibo" }],
+                stop_reason: "end_turn",
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }) as unknown as typeof fetch,
+        },
+      });
+      expect(res.text).toBe("um recibo");
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]?.max_tokens).toBe(3000);
+      expect(bodies[0]?.output_config).toEqual({ effort: "low" });
     });
   },
 );

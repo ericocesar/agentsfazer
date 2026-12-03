@@ -1,0 +1,281 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { PrismaPg } from "@prisma/adapter-pg";
+import { PrismaClient } from "@/../generated/prisma/client";
+import { dbProbeFailed } from "@/tests/db-gate";
+
+// `latestAt` IN CONSTANT TIME ON ALL THREE TRAILS: every audit read reports the newest row of its
+// trail on every page. The tenant trail walks `audit_logs_tenant_id_created_at_idx` backwards (RLS
+// supplies the leading column); `all` constrains nothing and `fleet` constrains the leading column to
+// NULL, which carries no ordering pathkey, so each needs its own index or scans the whole trail.
+//
+// Asserted as the SHAPE of the plan (a `Limit` under the aggregate), with `enable_seqscan = off` as
+// in `tests/lib/rls-policy-shape.test.ts`, and a negative half that drops the indexes in the SAME
+// transaction.
+
+const suUrl = process.env.MIGRATION_DATABASE_URL;
+let dbUp = false;
+let su: PrismaClient | undefined;
+if (suUrl) {
+  try {
+    su = new PrismaClient({
+      adapter: new PrismaPg({ connectionString: suUrl }),
+    });
+    await su.$queryRaw`SELECT 1`;
+    dbUp = true;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
+  }
+}
+const suDb = su as PrismaClient;
+
+// The two aggregates `listAudit` issues for the `all` and `fleet` trails, verbatim in shape: no
+// predicate for `all`, `tenant_id IS NULL` for `fleet`.
+const AGGREGATES = {
+  all: "SELECT max(created_at) FROM audit_logs",
+  fleet: "SELECT max(created_at) FROM audit_logs WHERE tenant_id IS NULL",
+} as const;
+
+const INDEX_FOR = {
+  all: "audit_logs_created_at_id_idx",
+  fleet: "audit_logs_fleet_created_at_id_idx",
+} as const;
+
+// The FIRST PAGE of the fleet trail, which is the request an operator makes by opening it, ordered
+// by `(created_at, id)`.
+const FLEET_PAGE =
+  "SELECT id FROM audit_logs WHERE tenant_id IS NULL ORDER BY created_at DESC, id DESC LIMIT 51";
+
+// A TRAIL WORTH PLANNING FOR, seeded inside the caller's own (rolled-back) transaction.
+//
+// Every assertion in this file is about which index the planner REACHES, a cost choice: on a table
+// holding a handful of fleet rows every partial index costs about the same, and the plan would be
+// read off whatever rows other suites left in a shared table. So the rows are the test's own, and
+// `ANALYZE` is transactional like the inserts, so both are gone at the rollback.
+async function seedTrailFor(tx: PrismaClient): Promise<void> {
+  // NOTE: keyed to NO tenant, which is what the fleet slice IS and keeps this free of the tenants
+  // table: the ids in a shared test database are not this file's to know, so the literal
+  // `tenant_id = 1` below matches nothing.
+  await tx.$executeRawUnsafe(`
+    INSERT INTO audit_logs (tenant_id, actor_id, actor_type, action, target, created_at)
+    SELECT NULL, NULL, 'system', 'plan.probe', 'p:' || g,
+           now() - ((g % 200) || ' days')::interval
+    FROM generate_series(1, 12500) g`);
+  // And the trail AROUND it, so the fleet slice is the MINORITY it is on a real deployment;
+  // an almost all-fleet table makes the partial and plain indexes cost the same. The tenant is
+  // CREATED here, not looked up: `(SELECT min(id) FROM tenants)` is NULL on a shard with no tenant
+  // yet, which would put every row in the fleet slice.
+  const seeded = (await tx.$queryRawUnsafe(`
+    WITH t AS (
+      INSERT INTO tenants (name, slug, updated_at)
+      VALUES ('plan-probe', 'plan-probe-' || gen_random_uuid(), now())
+      RETURNING id
+    ), ins AS (
+      INSERT INTO audit_logs (tenant_id, actor_id, actor_type, action, target, created_at)
+      SELECT (SELECT id FROM t), NULL, 'system', 'plan.probe', 'q:' || g,
+             now() - ((g % 200) || ' days')::interval
+      FROM generate_series(1, 100000) g
+      RETURNING tenant_id
+    )
+    SELECT count(*)::int AS n, count(tenant_id)::int AS keyed FROM ins`)) as Array<{
+    n: number;
+    keyed: number;
+  }>;
+  // ...and the shape is ASSERTED, not assumed, because the way this goes wrong is silent: rows that
+  // were meant to carry a tenant carrying none instead still insert, still count, and only show up
+  // as a plan nobody can explain.
+  const row = seeded[0];
+  if (row === undefined || row.n !== row.keyed || row.n === 0) {
+    throw new Error(
+      `plan probe: ${row?.keyed ?? 0} of ${row?.n ?? 0} rows carry a tenant — the probe would be all fleet`,
+    );
+  }
+  await tx.$executeRawUnsafe("ANALYZE audit_logs");
+}
+
+async function planIn(tx: PrismaClient, sql: string): Promise<string> {
+  const rows = (await tx.$queryRawUnsafe(
+    `EXPLAIN (FORMAT JSON) ${sql}`,
+  )) as Array<{ "QUERY PLAN": Array<{ Plan: unknown }> }>;
+  return JSON.stringify(rows[0]?.["QUERY PLAN"]?.[0]?.Plan ?? {});
+}
+
+describe.skipIf(!dbUp)("latestAt reaches its index on every scope", () => {
+  afterAll(async () => {
+    await su?.$disconnect();
+  });
+
+  for (const scope of ["all", "fleet"] as const) {
+    test(`scope=${scope} takes one row off ${INDEX_FOR[scope]}, and scans without it`, async () => {
+      await expect(
+        suDb.$transaction(async (tx) => {
+          const db = tx as unknown as PrismaClient;
+          await db.$executeRawUnsafe("SET LOCAL enable_seqscan = off");
+          await seedTrailFor(db);
+
+          const withIndex = await planIn(db, AGGREGATES[scope]);
+          expect(withIndex).toContain(`"Index Name":"${INDEX_FOR[scope]}"`);
+          // The MIN/MAX rewrite: one row off the end of the index, never an aggregate over rows.
+          expect(withIndex).toContain('"Node Type":"Limit"');
+          // NOTE: and nothing left to re-check per row. With only `audit_logs_created_at_idx` the
+          // planner still produces a `Limit`, but walks created_at backwards carrying
+          // `Filter: (tenant_id IS NULL)`, a walk of the whole trail once the newest fleet rows are
+          // old. Baked into the partial index, the predicate costs nothing to hold.
+          expect(withIndex).not.toContain('"Filter"');
+
+          // What the same query does with neither index: both go, because the fleet aggregate falls
+          // back onto the plain one and would hide the shape this is about. Rolled back, so the drop
+          // never outlives this assertion.
+          await db.$executeRawUnsafe(`DROP INDEX ${INDEX_FOR.fleet}`);
+          await db.$executeRawUnsafe(`DROP INDEX ${INDEX_FOR.all}`);
+          const without = await planIn(db, AGGREGATES[scope]);
+          expect(without).not.toContain('"Node Type":"Limit"');
+          expect(without).toContain('"Node Type":"Aggregate"');
+
+          throw new Error("rollback");
+        }),
+      ).rejects.toThrow("rollback");
+    });
+  }
+
+  // The drop above is only rolled back if the transaction really did roll back, and a test that
+  // silently kept it would take the next one down with it -- so ask the catalog afterwards.
+  test("both indexes are still on the table", async () => {
+    const rows = (await suDb.$queryRawUnsafe(
+      `SELECT indexname FROM pg_indexes WHERE tablename = 'audit_logs'`,
+    )) as Array<{ indexname: string }>;
+    const names = rows.map((r) => r.indexname);
+    expect(names).toContain(INDEX_FOR.all);
+    expect(names).toContain(INDEX_FOR.fleet);
+  });
+
+  // THE LIST, not the aggregate: the request an operator makes by opening the fleet trail. Without
+  // the partial index the page walks the primary key backwards discarding tenant rows, at a cost
+  // proportional to how OLD the newest fleet rows are, which on a deployment that has stopped
+  // creating tenants is the whole table. The fleet slice is small, so the index is cheap.
+  test("the fleet trail's first page comes off its own index, not a walk of the table", async () => {
+    await expect(
+      suDb.$transaction(async (tx) => {
+        const db = tx as unknown as PrismaClient;
+        await db.$executeRawUnsafe("SET LOCAL enable_seqscan = off");
+        await seedTrailFor(db);
+
+        const withIndex = await planIn(db, FLEET_PAGE);
+        // NOTE: the rows are selected by the fleet index, so the work is bounded by the fleet slice.
+        // Walking it in order or gathering and sorting is a cost choice that flips with the slice's
+        // SIZE, which is why the slice is seeded above. The index is NAMED: it is the one carrying
+        // the page's ORDER, and a partial index without it would buy the order with a `Sort`.
+        expect(withIndex).toContain(
+          '"Index Name":"audit_logs_fleet_created_at_id_idx"',
+        );
+        expect(withIndex).not.toContain('"Node Type":"Sort"');
+        expect(withIndex).not.toContain('"Index Name":"audit_logs_pkey"');
+        // A `Filter` is a row read for some other reason and then rejected; the fleet index leaves
+        // nothing to reject. (A bitmap scan's `Recheck Cond` is not that -- it re-reads only rows the
+        // same index already chose.)
+        expect(withIndex).not.toContain('"Filter"');
+
+        await db.$executeRawUnsafe(`DROP INDEX ${INDEX_FOR.fleet}`);
+        const without = await planIn(db, FLEET_PAGE);
+        // NOTE: WITHOUT it, no index gives BOTH the predicate and the order, so the plan buys one
+        // with a full pass: a primary-key walk re-checking every row on a large table, a gather and
+        // sort on a small one. Either is unbounded by the page size, so the assertion names both.
+        expect(without).not.toContain(
+          '"Index Name":"audit_logs_fleet_created_at_id_idx"',
+        );
+        expect(without).toMatch(
+          /"Node Type":"Sort"|"Filter":"\(tenant_id IS NULL\)"/,
+        );
+
+        throw new Error("rollback");
+      }),
+    ).rejects.toThrow("rollback");
+  });
+
+  // THE FILTERED PAGE. Under `ORDER BY id`, a date window that is not the newest one makes Postgres
+  // walk the primary key backwards and discard everything outside it, at a cost proportional to how
+  // far back the window reaches. Ordering by the column the window is CUT ON makes it a range scan
+  // of an index already sorted the way the page is read. So the walk must read the window and not
+  // the table: WITH the ordering, no pkey; ordered by `id`, a different plan.
+  const WINDOW =
+    "created_at >= now() - interval '110 days' AND created_at < now() - interval '80 days'";
+  for (const [scope, pred] of [
+    ["tenant", "tenant_id = 1 AND "],
+    ["fleet", "tenant_id IS NULL AND "],
+    ["all", ""],
+  ] as const) {
+    test(`a dated page on scope=${scope} reads the window, not the trail`, async () => {
+      await expect(
+        suDb.$transaction(async (tx) => {
+          const db = tx as unknown as PrismaClient;
+          await db.$executeRawUnsafe("SET LOCAL enable_seqscan = off");
+          await seedTrailFor(db);
+          const page = (order: string) =>
+            `SELECT id FROM audit_logs WHERE ${pred}${WINDOW} ORDER BY ${order} LIMIT 51`;
+
+          const now = await planIn(db, page("created_at DESC, id DESC"));
+          // A created_at index is what serves it, and the primary key is what must NOT.
+          expect(now).toMatch(/"Index Name":"audit_logs_\w*created_at\w*"/);
+          expect(now).not.toContain('"Index Name":"audit_logs_pkey"');
+
+          // The same rows ordered by `id`. On a table holding a handful of rows the planner may
+          // still reach an index, so the assertion is that the two plans DIFFER: the ordering does
+          // the work, and the indexes are identical on both sides.
+          const before = await planIn(db, page("id DESC"));
+          expect(before).not.toBe(now);
+
+          throw new Error("rollback");
+        }),
+      ).rejects.toThrow("rollback");
+    });
+  }
+
+  // THE `id` AT THE END OF EACH INDEX. A transaction stamps every row it writes with one `NOW()`
+  // (`20260903120000_rename_http_tools_named_after_natives` writes an audit row per renamed tool that
+  // way), so a large TIED GROUP is real. An index that stops at `created_at` cannot supply `id DESC`
+  // inside it, so a page landing in the group reads all of it and sorts: bounded by the tie, not by
+  // the page.
+  test("every audit index carries the page's full ordering key", async () => {
+    const rows = (await suDb.$queryRawUnsafe(
+      `SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'audit_logs'`,
+    )) as Array<{ indexname: string; indexdef: string }>;
+    const ordering = rows.filter((r) => r.indexdef.includes("created_at"));
+    expect(ordering.length).toBeGreaterThan(0);
+    for (const r of ordering) {
+      expect(r.indexdef).toMatch(/created_at DESC, id DESC/);
+    }
+    // NOTE: and `audit_logs_fleet_id_idx` IS GONE: it served only an `ORDER BY id` fleet page. It is
+    // created by `20260903140000_audit_latest_at_indexes` and dropped by
+    // `20260908160000_audit_drop_fleet_id_idx`, so a revert of the drop, or migrations stopped in
+    // between, brings it back with nothing else to notice. Its absence also says no audit index
+    // leads with `id`, which is why a bare id cursor is refused.
+    expect(rows.map((r) => r.indexname)).not.toContain(
+      "audit_logs_fleet_id_idx",
+    );
+  });
+
+  // The partial predicate is the whole point of the fleet indexes: without it an index would hold
+  // every row of the trail and `tenant_id IS NULL` would be a filter over the full history again.
+  for (const name of [INDEX_FOR.fleet]) {
+    test(`${name} covers only the rows keyed to no tenant`, async () => {
+      const rows = (await suDb.$queryRawUnsafe(
+        `SELECT indexdef FROM pg_indexes WHERE indexname = '${name}'`,
+      )) as Array<{ indexdef: string }>;
+      expect(rows[0]?.indexdef ?? "").toContain("WHERE (tenant_id IS NULL)");
+    });
+  }
+
+  // A CONCURRENT build that is interrupted leaves the index in place and INVALID, which Postgres
+  // silently declines to use: the plan quietly goes back to the walk this migration removed, with
+  // the migration recorded as applied and nothing to see. The migration re-runs from a clean slate
+  // (`DROP INDEX IF EXISTS` before each build) so a redeploy repairs it, and this asks the catalog
+  // that no such leftover is here now.
+  test("no index on the trail was left behind invalid", async () => {
+    const rows = (await suDb.$queryRawUnsafe(
+      `SELECT c.relname AS name FROM pg_class c
+         JOIN pg_index i ON i.indexrelid = c.oid
+         JOIN pg_class t ON t.oid = i.indrelid
+        WHERE t.relname = 'audit_logs' AND NOT i.indisvalid`,
+    )) as Array<{ name: string }>;
+    expect(rows.map((r) => r.name)).toEqual([]);
+  });
+});

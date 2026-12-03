@@ -1,161 +1,76 @@
 # CLAUDE.md
 
-**fazer.ai agents** — fullstack TypeScript (Bun + Elysia + React 19 + Tailwind v4, Prisma/PostgreSQL, JWT, i18n, Biome) running LangGraph TS for AI agents over Chatwoot. Built on bunfire template. Multi-tenant, "one core, three transports" (REST v1, MCP, UI), Free vs Full.
+**fazer.ai agents** é uma aplicação fullstack TypeScript (**Bun + Elysia + React 19 + Tailwind CSS v4**, Prisma/PostgreSQL, JWT, i18n, Biome) que roda **LangGraph TS** no backend para orquestrar agentes de atendimento (IA) sobre o **Chatwoot** fazer.ai. Construída sobre o template **bunfire** (cujos invariantes seguem documentados abaixo). Multi-tenant (`tenant_id` em tudo, isolamento por Prisma `$extends` + RLS), "um core, três transportes" (REST v1, MCP server, UI projetam sobre os mesmos services), distribuição Free (open-source) vs Full.
 
-Subsystem docs in [`docs/`](docs/). Sections below cover what's not there.
+Guia detalhado por subsistema vive em [`docs/`](docs/); as seções abaixo cobrem o que não cabe lá ou que você deve manter em memória de trabalho.
+
+
+## Uma PR fecha uma issue, e issue que nenhuma PR fecha está errada
+
+Toda PR sai com `Fixes #N`. O par é o teste de granularidade dos dois lados: se você não consegue apontar a issue que **esta** PR fecha, ou a PR está fazendo mais de uma coisa, ou a issue está pedindo mais de uma.
+
+Quando é a issue que não cabe, **reescrevê-la é parte do trabalho e vem antes do código**: uma issue com três entregáveis vira três issues, cada uma com o seu `Fixes`. Trocar por `Refs` e seguir em frente é o que produz a issue que ninguém consegue fechar, aberta pela metade e sem conseguir dizer o que falta.
+
+Isso é mais estrito do que o [`CONTRIBUTING.md`](CONTRIBUTING.md) pede de quem contribui de fora, e de propósito: lá a orientação é sobre como escrever uma issue, e uma PR sem issue continua bem-vinda; aqui vale para quem também escreve as issues.
+
+Quando de fato não couber, isso aparece pela necessidade concreta e se resolve ali. Não há lista de exceções, e não é esquecimento: a lista é o caminho pelo qual um default vira sugestão.
 
 ## Subsystem docs
 
-- [`docs/ui.md`](docs/ui.md): screen map, shared primitives, tool-selection grant (replace-the-set; NATIVE/RAG), i18n/extract gotchas.
-- [`docs/google-oauth.md`](docs/google-oauth.md): Google Identity Services wiring.
-- [`docs/modals.md`](docs/modals.md): Modal controller, always-render rule, async checklist.
-- [`docs/frontend-env-vars.md`](docs/frontend-env-vars.md): `BUN_PUBLIC_*` build propagation.
-- [`docs/cdn-r2-setup.md`](docs/cdn-r2-setup.md): Cloudflare R2 for CDN assets.
-- [`docs/realtime.md`](docs/realtime.md): WebSocket patterns, Bun pub/sub, frontend hook. **Gotchas**: no `response` schema on `.ws()`, key state by `String(ws.id)`.
-- [`docs/i18n.md`](docs/i18n.md): `t()`/`translate()` separation, magic comments, biome lint checks.
-- [`docs/eden-treaty.md`](docs/eden-treaty.md): `parseDate: false`, derive types from `Awaited<ReturnType<typeof api.X.get>>`.
-- [`docs/tenancy.md`](docs/tenancy.md): Prisma `$extends` + RLS, `ScopedDb`, `runScoped`/`asSuperAdmin`, runtime role, SUPER_ADMIN gate.
-- [`docs/api-and-fleet.md`](docs/api-and-fleet.md): service pattern, read API, instance identity, outbound webhooks (`emitOutbound`, delivery worker).
-- [`docs/integrations.md`](docs/integrations.md): catalog (TOOLPACK/MCP/NATIVE), generic inbound receptor, pure mappers, `agentNudge`.
-- [`docs/graph.md`](docs/graph.md): agent runtime — `getCheckpointer`, `createChatModel`, supervisor graph, `runAgentTurn`. All network outside txns.
-- [`docs/chatwoot.md`](docs/chatwoot.md): Chatwoot integration — dual-token client, webhook receiver, attribution gate, provisioning.
-- [`docs/debounce.md`](docs/debounce.md): inbound message coalescing — `armDebounce`, dedicated worker, watermark CAS, `runLoadedTurn`.
-- [`docs/stt.md`](docs/stt.md): voice transcription — provider registry, `cleanTranscription`, `renderInboundMessage`.
-- [`docs/tts.md`](docs/tts.md): audio replies — `shouldReplyWithAudio`, provider registry, `Contact.voiceReply`, `client.sendAudioMessage`.
-- [`docs/playground.md`](docs/playground.md): agent playground — `runPlaygroundTurn`, fenced thread, production tools minus conversation tools.
-- [`docs/split.md`](docs/split.md): split+typing — `deliverReply`, `splitReply`, typing pacing.
-- [`docs/channel-redirect.md`](docs/channel-redirect.md): WhatsApp→web redirect — gate, single-use token, fork's widget merge.
-- [`docs/service-window.md`](docs/service-window.md): WhatsApp 24h window + HSM templates — `proactiveSendMode`.
-- [`docs/deploy.md`](docs/deploy.md): deploy contract — two DB roles, single-replica, per-platform notes.
-- [`docs/mcp.md`](docs/mcp.md): MCP server + OAuth 2.1 — access token, grant, write tools, DCR closed.
-- [`docs/logs.md`](docs/logs.md): flow logs + alerting + retention — `ExecutionLog`, `AlertChannel`, sweep worker.
-- [`docs/bun-compile-segfault.md`](docs/bun-compile-segfault.md): deploy runs TS interpreted (`bun src/index.ts`), `--compile` segfaults.
+Each line says what the doc covers and when to open it. **The doc is the current text; this list is not** — when they disagree, the doc wins.
 
-Three operational **skills** (`.claude/skills/agents-{onboarding,operation,dev}/`) cover full-journey tasks: deploy from zero, debug a live conversation, onboard a contributor.
+- [`docs/ui.md`](docs/ui.md): the operator console screen map, the shared client primitives, the tool-selection grant model, the i18n/extract gotchas, and the **app shell** (who renders `<Layout>`, `<PageContainer>`, the sidebar/menu contracts). Read before adding or changing any screen or client primitive.
+- [`docs/auth.md`](docs/auth.md): **who may create an account here** — the `/setup` first-run invariant (advisory lock + count re-check, so it holds under concurrency), `SETUP_TOKEN_REQUIRED`, `SIGNUP_ENABLED`, the two domain allowlists, and the threat model behind auto-promotion to ADMIN. Read before touching any registration or promotion path.
+- [`docs/google-oauth.md`](docs/google-oauth.md): Google Identity Services wiring, enable/disable steps. Read when adding social login or removing it from a derived project.
+- [`docs/passkeys.md`](docs/passkeys.md): **passkey (WebAuthn) sign-in**, off by default behind `PASSKEYS_ENABLED`: `PUBLIC_URL` as the relying party, single-use challenges (a stored registration row, a signed sign-in token whose hash is spent before verifying), the user-handle binding, the counter compare-and-swap, the proof registering asks for, the offer after a password sign-in and the autofill on `/login`. Read before touching `src/api/features/passkeys/*`, the sign-in method stamped in the session, or the login page.
+- [`docs/modals.md`](docs/modals.md): the `<Modal>` controller pattern, the always-render rule (enforced by lint), and a checklist for async modal flows. Also why **a `<Modal>` whose body changes height slides to the new center until the person touches it** (both edges move together over 260ms, from inside a `ResizeObserver` callback that unobserves the box while it writes its height; after a pointerdown or keydown inside it the top edge stays put and the change happens at the bottom, unless it reaches the bottom edge with room above, which slides it to the center; a resize re-centers at once and reduced motion skips the slide; every state and event is in the table there, and a change to `Modal.tsx` is checked against every cell), why the full-viewport `Content` holds the box without centering it (flex centering moves the top edge on a change of height exactly like a translate), and that a Radix dialog imported outside `<Modal>` fails a lint plugin. Read when adding any modal, especially one that fetches or mutates.
+- [`docs/frontend-env-vars.md`](docs/frontend-env-vars.md): `BUN_PUBLIC_*` build-pipeline propagation (Bun `define`, `env.ts`, Dockerfile, CI workflow). Read when exposing a new env var to the browser.
+- [`docs/cdn-r2-setup.md`](docs/cdn-r2-setup.md): Cloudflare R2 setup for CDN-served frontend assets (`BUN_PUBLIC_CDN_URL`), comparing the custom-domain and Worker approaches. Read when wiring the CDN for the first time.
+- [`docs/routing.md`](docs/routing.md): **BrowserRouter + the `serve.routes` carve-out** — why deep-link refreshes work, why `/api/*` is not served as HTML, and the smoke test to re-run on **every Elysia upgrade**. Read before touching `src/app.ts` routing, the catch-all, or the build's `publicPath`.
+- [`docs/csp.md`](docs/csp.md): the Content-Security-Policy `src/app.ts` builds (enforced in prod, Report-Only in dev), where the inline-script hashes come from, and what Google Sign-In changes (including the COOP relaxation). Read when adding an external script, style, font or API origin.
+- [`docs/realtime.md`](docs/realtime.md): the WebSocket feature — four patterns, Bun pub/sub, the frontend hook contract, and two load-bearing Elysia 1.4.x gotchas that make a socket fail **silently**. Skim before any WS edit.
+- [`docs/i18n.md`](docs/i18n.md): `t()` / `translate()` separation, magic comments for dynamic keys, biome lint plugins that catch missing or malformed translations. Read when adding user-facing text.
+- [`docs/eden-treaty.md`](docs/eden-treaty.md): two non-negotiable rules for the Eden client, both of which fail **silently** when broken. Read before declaring any client-side type that consumes the treaty.
+- [`docs/tenancy.md`](docs/tenancy.md): the multi-tenant isolation model — closure-bound Prisma `$extends` + Postgres RLS, the branded `ScopedDb`, `runScoped`/`asSuperAdmin`, the non-superuser runtime role, and the SUPER_ADMIN cross-tenant gate. Read before any service that touches tenant data.
+- [`docs/api-and-fleet.md`](docs/api-and-fleet.md): the "one core, three transports" service pattern, read API v1, the **Bearer API keys in two scopes** (per-tenant, and fleet-scoped = a SUPER_ADMIN principal with no home tenant; a key answers the password step-up by itself), instance identity, and the **outbound** webhook substrate (`emitOutbound` + the single-replica delivery worker). Read when adding a read endpoint, an outbound event, a password-gated route, or touching the worker.
+- [`docs/integrations.md`](docs/integrations.md): the integration catalog (TOOLPACK/MCP/NATIVE/WEBHOOK), the **generic inbound receptor** (`/api/v1/integrations/inbound/:routeToken`), pure mappers + registry, `agent_nudge`, and the **generic webhook** (`GENERIC`: an HTTP tool hands the operator's system `{{conversation_ref}}`, and the system speaks back into that conversation through the agent). Read when adding any integration or inbound webhook.
+- [`docs/graph.md`](docs/graph.md): the **agent runtime** (LangGraph TS) — the checkpointer, the model factory over five providers, the supervisor graph, and `runAgentTurn`. Read before touching the graph, models, checkpointer, or the webhook→runtime seam.
+- [`docs/chatwoot.md`](docs/chatwoot.md): the **dedicated** Chatwoot integration — dual-token client, the Agent Bot webhook receiver (route-token resolution, HMAC, ack<5s, idempotency ledger), the attribution gate, one-bot-many-inboxes routing, and provisioning. Read before touching the Chatwoot client, receiver, or bot provisioning.
+- [`docs/debounce.md`](docs/debounce.md): **inbound message coalescing** (WhatsApp burst grouping) — the webhook branch, the dedicated fast worker and the scheduler lane split, the watermark + post-response supersede that answer a burst **at most once**, and the per-agent config. Read before touching `src/modules/debounce/*`, the scheduler claim split, or the webhook→runtime seam.
+- [`docs/stt.md`](docs/stt.md): **voice-note transcription + inbound message rendering** — eager STT at arrival (the transcription lives only in Chatwoot, never our DB), the generic provider registry, and `renderInboundMessage`, which shapes every message for the agent on both the direct path and the flush. Read before touching `src/modules/stt/*`, `chatwoot/render.ts`, the message parser, or the eager-STT seam.
+- [`docs/tts.md`](docs/tts.md): **audio replies + per-contact voice preference** — the three reply modes, the generic provider registry, `prepareSpeechText`, and where the preference is stored (an RLS column, **not** a Chatwoot custom attribute). Read before touching `src/modules/tts/*`, `client.sendAudioMessage`, the `set_voice_preference` tool, or the reply-modality branch.
+- [`docs/playground.md`](docs/playground.md): the **agent playground** — the production toolset MINUS native conversation tools, on a **fenced** thread that a client-supplied id cannot escape. Read before touching `src/modules/playground/*` or the playground endpoint.
+- [`docs/split.md`](docs/split.md): **split + typing (humanized delivery)** — TEXT replies only, off by default: how `deliverReply` splits a reply into balloons and paces them, plus the per-agent config. Read before touching `src/modules/split/*`, `client.toggleTyping`, or the text-delivery branch.
+- [`docs/signature.md`](docs/signature.md): **the operator's signature** — the closing line the agent never writes, injected outside the model. Which four of the thirteen sends carry it and why the other nine do not, why it attaches to a CHUNK rather than to the text (both separators are what the splitter cuts on), and why the Chatwoot fork could not do it. Read before touching `src/modules/signature/*` or adding an outgoing send.
+- [`docs/channel-redirect.md`](docs/channel-redirect.md): **WhatsApp → website-chat redirect** — official WhatsApp as an entry door only, the gate that stamps the contact and mints a single-use token in the URL **fragment**, and why no inbox is provisioned from our side. Read before touching the webhook gate or the mint/resolve endpoints in the fork.
+- [`docs/contact-auth.md`](docs/contact-auth.md): the **contact authorization gate** ("Who this agent serves" in the editor) — a local rule (asked first among the pre-turn gates) and/or an operator-configured endpoint (asked last) decide whether the conversation may be served, before the turn. Identity is the mirrored identifier and never model text; **fail-closed**, and re-checked on every message unless `mode: "once"`. On a monitoring agent the same gate (rule, and endpoint under the same rules) decides which conversations it observes, asked once per arm, with no notices. Read before touching the gate or its seams in `webhook.ts`/`nudge.ts`.
+- [`docs/service-window.md`](docs/service-window.md): the **WhatsApp 24h window + HSM templates**, for proactive sends only (reactive replies are always in-window) — the `Conversation.lastInboundAt` anchor, `proactiveSendMode`, and the fallback to a private note when no template is configured. Read before touching the service-window module, `client.sendTemplate`, or the gate in `runAgentNudge`.
+- [`docs/knowledge.md`](docs/knowledge.md): **knowledge suggestions**: the approval queue's statuses, the normalized-hash floor that stops a repeat before any model, the `SUGGESTION_REVIEW` job that compares a proposal with the base, the queue and earlier rejections (new, duplicate to the Discarded tab, or replace a document), why every review failure releases to the pending list, and what approve, approve-as-new, reject with a reason and requeue do. Read before touching `src/modules/rag/service.ts` suggestions or `suggestion-review.ts`.
+- [`docs/decisions.md`](docs/decisions.md): the **`decisions` engine of a monitoring agent** (`settings.monitoring.engine`, issue #1135) — instead of a model turn, the OBSERVE tick asks a classification API (OpenAI Decisions or TypeSafe Jev) typed questions on the same evidence and turns answers past a rule's threshold into the existing native tools' calls (`set_labels`, `handoff_to_human`, `private_note`, `set_custom_attribute`), through the same fenced tool objects. `shadow` (default) decides and logs without writing. Never falls back to the `llm` engine. Read before touching `src/modules/decisions/*` or the engine branch in `observe/job.ts`.
+- [`docs/spend-ceiling.md`](docs/spend-ceiling.md): the **per-tenant spend ceiling** (`tenant.settings.spendCeiling`) — the calendar month's cost in USD summed from the local `llm_usage` ledger, read by a per-tenant `SPEND_CEILING_POLL` job into `spend_cost_snapshots` (the gate reads the row, never sums on the hot path; the figure is monotonic inside the month; a block still written in tokens is no ceiling and says so), with SEPARATE ceilings for `inbox` and `playground` so testing cannot silence the agent for customers. Over it: the operator's sentence as the persona, a handoff, a private note; below it, a `warnAtPercent` warn on the FIRST verdict at or past the fraction. Which gate answers for which billed call is written down per ledger node in `spend-ceiling/coverage.ts` and fenced against `USAGE_NODE_IS_AGENT_TURN`. A refusal is only reported where a refusal HAPPENED: every gate sits after whatever would have stopped the call anyway (an unreadable file, a missing agent, a retired job, an empty burst) and immediately before the call. An unreadable ceiling ALLOWS the call. Read before touching `src/modules/spend-ceiling/*` or adding a billed call.
+- [`docs/proactive-breaker.md`](docs/proactive-breaker.md): the **account-wide proactive breaker** — every proactive send of the tenant counted over a rolling 24h under a tenant lock in `reserveProactiveSend`, refused before it goes out once the count reaches the limit, and LATCHED until an admin resumes (a resume is a fresh allowance; changing the limit does not reopen). The automatic limit is 3x the largest 24h volume of the last 30 days (the larger of the delivered proactive rows and the flow log's delivered nudges), never below 1,000. Read before touching `src/modules/proactive-breaker/*` or the reservation.
+- [`docs/occurrences.md`](docs/occurrences.md): the **occurrence monitor** (`tenant.settings.occurrences`, issue #314): the account's own fields, written per conversation by the native `record_reading` tool into `conversation_readings` (granted by name, and its schema never lists values seen before), and the per-account `OCCURRENCE_ROUND` job that, every round, fits subject spellings to canonical names (alias dictionary by exact spelling, never deterministic matching), assigns new problem sentences to themes, consolidates them on its own cadence (merges flattened, splits, renames) and counts the flags exactly (new, above its own usual over the covered time, concentrated). Every similarity is a model's decision on the configured agent's key, billed under its own ledger node. Off by default. Read before touching `src/modules/occurrences/*` or `record_reading`.
+- [`docs/dashboard.md`](docs/dashboard.md): the operator dashboard, block by block, with the route and the query behind each figure. One filter (period, agent, inbox, source) in the URL; one definition of "the view's conversations" (`cohortWhereSql`) and "the view's ledger rows" (`usageWhereSql`) in `src/modules/analytics/filter.ts`; every money figure from `llm_usage.cost_usd`, never Langfuse. Read before adding or changing a dashboard figure.
+- [`docs/dashboards.md`](docs/dashboards.md): **Dashboards** (Pro): panels an admin arranges at `/dashboards/<slug>`, each a closed-vocabulary query (`panelQuerySchema`) over the mirrored conversations or the `llm_usage` ledger, with the 7-day "usual volume" comparison, viewer access at `/d/<account>/<slug>` (a separate principal that is never a user) and MCP tools for every route. Schema identical in Free; code dropped by the derivation. Read before adding a source, a grouping or a visualization.
 
-## Architecture overview
+- [`docs/deploy.md`](docs/deploy.md): the deploy contract — the **two database roles** (superuser for migrate/bootstrap, non-superuser for runtime, with boot fail-fast), the boot ordering, and the **single-replica / one-leader** invariant. Read before touching Dockerfile/compose/`db-bootstrap`/boot sequence. Editing it still runs the full suite in CI while other docs do not (`.github/workflows/changed-code.yml`), though no test reads its prose any more.
+- [`docs/mcp.md`](docs/mcp.md): the **MCP server + OAuth 2.1** (third transport) — discovery order, the access token and its revocation denylist, the grant, per-request principal-bound tools behind the tenant fence, the write tools' dry-run-by-default, and the checkpointer thread-prefix fence. Read before touching anything under `src/modules/mcp/`.
+- [`docs/documents.md`](docs/documents.md): **document templates + issuance + delivery** — the closed block vocabulary, the declared `fields` that BECOME the agent tool's argument list, token resolution, totals computed by the renderer and never by a model, and the two-phase idempotent `issueDocument`. Read before touching the documents module, the document tools, or the attachment queue.
+- [`docs/guardrails-external.md`](docs/guardrails-external.md): the **external guardrail check**: an operator endpoint that answers allow, replace or block for each reply before delivery, signed like the outbound webhooks, with a 15 s budget that follows `guardrails.onFailure`. Read before touching `src/modules/guardrails/external.ts` or its call sites in `runtime.ts`, the playground and the client channel.
+- [`docs/factual-grounding.md`](docs/factual-grounding.md): the **factual-grounding output check**: a reviewer model reads the turn's tool calls with their whole results, the recent conversation and the reply (never the agent's system prompt), and lists the claims the results do not support; it runs only when an operator-named source tool returned something, and acts by `observe`, `revise` (one more generation with the claims in a late system note, through the graph's `reviewReply` hook), `template` or `handoff`. Read before touching `src/modules/guardrails/grounding*.ts` or the `reviewReply` hook.
+- [`docs/logs.md`](docs/logs.md): **execution-flow logs + alerting + retention** — the per-stage `ExecutionLog` (fire-and-forget, PII-free), the alert channels with coalescing dispatch, the per-tenant retention job, and the keyset `GET /v1/logs`. Read before touching the flowlog module, the seam wiring, or the Logs page.
+- [`docs/scheduler.md`](docs/scheduler.md): **what stays in `scheduler_jobs`** — the retention of DONE rows by kind (`JOB_DONE_RETENTION_MS`: a week, forever for the `once` kinds; DEAD and rows with attempts left never leave), run by the flow-log sweep, and the indexes the claims, the reaper and the prefix reads reach under their own role (the partial PENDING and CLAIMED indexes, `starts_with` over the byte-wise key index). Read before adding a job kind, a read of `scheduler_jobs`, or a reader of a DONE row.
+- [`docs/job-libraries.md`](docs/job-libraries.md): why the scheduler stays homegrown: what pg-boss and graphile-worker were measured doing on DEBOUNCE and FOLLOWUP (an expired job's retry runs beside the handler it could not stop; per-key serialization is released by expiry), what neither can express (the turn barrier's prefix claim, RLS, encrypted payloads), and what would reopen the question. Read before proposing a job library.
+- [`docs/bun-compile-segfault.md`](docs/bun-compile-segfault.md): why the deploy runs the TypeScript entrypoint **interpreted** (`bun src/index.ts`) and not a `bun build --compile` binary, which segfaults on boot. Read before changing the Dockerfile entrypoint or reaching for `--compile`.
+- [`.claude/rules/prisma.md`](.claude/rules/prisma.md): the Prisma/migrations constraints — externally-managed tables, the pgvector index Prisma does not model, RLS around data migrations, the querying traps that produce **no error**, the real precondition for `DROP COLUMN`, and the fact that a Postgres catalog column has a version. It carries a `paths:` header, but read it before any schema, migration or bootstrap change.
 
-**"One core, three transports."** All domain logic lives in `src/modules/` (35+ modules — agents, chatwoot, conversations, debounce, stt, tts, split, rag, vault, webhooks, etc.). Three API surfaces consume those services:
+The three operational **skills** (`.claude/skills/agents-{onboarding,operation,dev}/`) are the living, agent-facing procedures for standing up, operating, and developing an instance. Read the relevant one when the task is a full journey (deploy from zero, debug a live conversation, or onboard a contributor) rather than a single-subsystem change.
 
-1. **REST v1** — `src/api/v1/` (Elysia controllers, ~27 files). Admin panel CRUD, agent config, MCP admin, knowledge base, logs.
-2. **MCP server** — `src/api/v1/mcp-*.controller.ts` + `docs/mcp.md`. OAuth 2.1, write tools with dry-run by default, DCR closed. Also mounts on `src/api/v1/v1.controller.ts`.
-3. **UI** — `src/client/` (React 19). Single admin console covering all modules.
+## Development setup
 
-**Free vs Pro editions.** The codebase has Free/Pro markers. Derivation scripts (`derive:pro`/`derive:free` in package.json) strip Pro code for Free builds. `bun run derive:free` outputs a Free-only tree.
-
-## Agent runtime (graph)
-
-`src/graph/` houses the LangGraph TS agent runtime:
-
-- **`graph.ts`** — supervisor graph definition. Orchestrates the agent loop.
-- **`prepare.ts`** (35KB) — prompt assembly: system prompt, tool descriptions, conversation history packing.
-- **`runtime.ts`** (22KB) — `runAgentTurn`, tool execution, error handling, state management.
-- **`checkpointer.ts`** — Postgres-backed checkpointer for per-conversation memory.
-- **`nudge.ts`** — proactive agent wakeup logic.
-- **`tools/`** — native tools available to agents:
-  - `native.ts` (41KB) — first-party tools (knowledge search, conversation state, agent control).
-  - `http.ts` (22KB) — HTTP tool execution (SSRF-safe, credential injection).
-  - `mcp.ts` (18KB) — MCP client tool runner.
-  - `rag.ts` (12KB) — RAG query + document management.
-  - `assemble.ts` — tool selection and grant resolution.
-  - `catalog.ts` — tool catalog registry.
-  - `calculator.ts`, `toolName.ts` — utilities.
-
-Key invariant: all network calls happen *outside* DB transactions (`docs/graph.md`).
-
-## Tests
-
-Extensive test suite at `tests/` mirroring `src/` structure. ~100+ test files covering every module:
-
-- `tests/modules/` — all domain modules.
-- `tests/api/` — API controllers.
-- `tests/graph/` — graph runtime.
-- `tests/client/` — frontend tests.
-- `tests/scripts/` — CLI scripts.
-- `bun test` runs all tests.
-
-Test DB is isolated (`bun db:test:setup`), never uses the main database.
-
-## Biome custom lint plugins
-
-`biome-plugins/` contains GritQL-based custom lint rules enforcing project conventions:
-
-- `require-page-container.grit` — every top-level page must wrap in `<PageContainer>`.
-- `always-render-modal.grit` — `<Modal>` must always be rendered (never conditional).
-- `no-dynamic-i18n-key.grit` / `no-dynamic-translate-key.grit` — i18n keys must be static strings.
-- `no-bun-public-env.grit` — env vars must use `BUN_PUBLIC_*` pattern, not `process.env`.
-- `no-t-rename.grit` — prevent `t()` from being renamed/aliased.
-
-## Domain modules (35+)
-
-Each module in `src/modules/` follows the service pattern (`docs/api-and-fleet.md`):
-
-| Module | Purpose |
-|--------|---------|
-| `agents/` | Agent CRUD, config, behavior settings |
-| `conversations/` | Conversation lifecycle (Chatwoot mirroring) |
-| `rag/` | Knowledge bases, documents, embeddings (pgvector) |
-| `vault/` | Encrypted credential storage (cofre) |
-| `chatwoot/` | Chatwoot client, webhook receiver, provisioning |
-| `debounce/` | Message coalescing + watermark CAS |
-| `stt/` | Speech-to-text provider registry |
-| `tts/` | Text-to-speech provider registry |
-| `split/` | Message splitting + typing pacing |
-| `handoff/` | Agent→human handoff routing |
-| `followups/` | Proactive follow-up scheduling |
-| `flowlog/` | Execution log + retention sweep |
-| `webhooks/` | Outbound webhook delivery + dead-letter queue |
-| `mcp/` | MCP server resources, grants, access tokens |
-| `mcp-connections/` | Outbound MCP server connections |
-| `integrations/` | Toolpack/MCP/Native integration catalog |
-| `tool-definitions/` | HTTP tool definitions (custom tools) |
-| `appointments/` | Google Calendar scheduling |
-| `service-window/` | WhatsApp 24h window compliance |
-| `channel-redirect/` | WhatsApp→web redirect funnel |
-| `quotes/` | Quote/proposal generation |
-| `kanban/` | Sales funnel kanban |
-| `experiments/` | A/B prompt experiments |
-| `business-hours/` | Business hours profiles |
-| `audit/` | Audit log |
-| `api-keys/` | Tenant API keys |
-| `models/` | LLM provider configuration |
-| `analytics/` | Dashboard KPIs + metrics |
-| `updates/` | Version update notifications |
-| `vision/` | Image/document vision processing |
-| `guardrails/` | Content guardrails |
-| `scheduler/` | Background job scheduling |
-| `tenant-settings/` | Tenant-level config (embedding, Langfuse) |
-
-## Auth: first-run setup, signup control, domain restrictions
-
-**Invariant: first account always created via `/setup` (as `ADMIN`).** Other registration requires setup complete + `SIGNUP_ENABLED=true`. Login/linking for existing users never gated.
-
-- **`/setup`.** When no users exist, `SetupGate` redirects to `/setup` → `POST /api/auth/setup` → `refreshSetupState()` self-heals stale flag → creates ADMIN inside advisory lock (`createInitialAdmin`), bypasses `ALLOWED_SIGNUP_DOMAINS`. Sets cookie + `completeSetup()`. State in `setup.service.ts`; `initSetupState()` runs at boot from `src/index.ts`.
-  - Advisory lock serializes `/setup` across replicas, not against `bun set-admin` CLI (benign: `/setup` still produces ≤1 admin).
-  - Setup token + flag are per-process memory: multi-instance → browser must hit the right instance (stale replica self-heals to 409→redirect); deleting all users reopens setup on restart; boot-time DB outage logs warning, self-heals on first POST.
-- **`SETUP_TOKEN_REQUIRED`** (default `true`). Server logs one-time token + ready URL; form verifies timing-safe. Set `false` only on trusted networks.
-- **`SIGNUP_ENABLED`** (default `false`). Master switch. When `false`, signup + first-time Google return 403. Alternatives: enable Google, flip to true, or `bun set-admin`.
-- **`ALLOWED_SIGNUP_DOMAINS`** (csv, default empty=allow any). Gates signup + first-time Google. Existing users unaffected. `/setup` bypasses.
-- **`ADMIN_SIGNUP_DOMAINS`** (csv, default empty). Auto-promotes verified-email Google signups from listed domains to ADMIN. Only enable when Google Workspace operator = app admin group; otherwise use `bun set-admin`. Pre-created admin must log in with password once before Google linking.
-
-## Routing: BrowserRouter + serve.routes carve-out
-
-Uses `BrowserRouter` (canonical URLs). `src/app.ts` registers `.get("/*", indexHandler)` for deep-route refreshes. Four load-bearing pieces:
-
-1. **`serve.routes` carve-out**: `new Elysia({ serve: { routes: { "/api": false, "/api/*": false } } })` — stops Bun's static routes from intercepting `/api` before Elysia handles it.
-2. **GET 404 guards**: explicit `.get("/api", ...)` + `.get("/api/*", ...)` between API group and catch-all returning JSON 404 (catch-all would serve HTML). Non-GETs caught by `onError`. WS upgrades unaffected.
-3. **Dev vs prod `indexHandler`**: dev → `HTMLBundle` from `public/index.html` (HMR); prod → pre-built `dist/index.html` via `Bun.file`.
-4. **`publicPath: "/"` in `build.ts`**: prevents relative asset path failures on deep routes.
-
-Root cause: [oven-sh/bun#17595](https://github.com/oven-sh/bun/issues/17595), [#17363](https://github.com/oven-sh/bun/issues/17363) — static routes table has priority over `fetch`. Confirmed Elysia 1.4.28.
-
-**On Elysia upgrade**: smoke-test by registering `.get("/*", htmlBundle)` + `.get("/api/health", () => ({ ok: true }))` in a temp dir (no carve-out). If JSON, bug fixed → remove carve-out. Only runtime check, not issue/PR status.
-
-## Dev setup
-
-- Scan ports for existing PostgreSQL before setting `DATABASE_URL`. Default 5432, pick next if busy.
-- **Never bare `prisma migrate reset`**: wipes `public` schema grants → `42501`. Use `bun db:reset` or re-run `bun db:bootstrap`.
-- **`psql $DATABASE_URL` returns zero rows for tenant-scoped tables** (RLS enforced on runtime role). Use `MIGRATION_DATABASE_URL` (superuser, read-only) or `SET app.tenant_id = '<id>'` before SELECT. See `docs/tenancy.md`.
+- Before configuring `DATABASE_URL` in `.env`, check for existing PostgreSQL instances by scanning ports (e.g. `lsof -nP -iTCP:5432 -sTCP:LISTEN` on macOS, `ss -tlnp | grep 543` on Linux). Use port 5432 as the default, but if it is already in use by another service, pick the next available port (5433, 5434, etc.) and set `POSTGRES_PORT` accordingly in `.env`
+- **Never run a bare `prisma migrate reset`**: it recreates the `public` schema and wipes the runtime role's grants, so every query on the next boot fails with Postgres `42501` (`permission denied for schema public`). Use `bun db:reset` (reset + `db:bootstrap`) instead, or re-run `bun db:bootstrap` after any reset (including a `migrate dev` that resets on drift). Details in `docs/deploy.md`
+- **Inspecting the DB directly with `psql`: `DATABASE_URL` is the NON-superuser runtime role (`fazerai_app`) and RLS is enforced on it.** A raw `psql "$DATABASE_URL"` query without a tenant context returns **zero rows** for every tenant-scoped table (e.g. `agents`) — the rows are there, RLS is just filtering them. This is a silent empty result, not an error, so it reads like "the record doesn't exist" when it actually does. To read across tenants for diagnostics, either (a) connect as the superuser via `MIGRATION_DATABASE_URL` (the `postgres` role, which BYPASSES RLS — read-only only, never mutate prod), or (b) set the GUC in-session first: `SET app.tenant_id = '<id>';` (or, for the cross-tenant path's own role, `BEGIN; SELECT set_config('role', public.fazerai_fleet_role(), true); SELECT …; COMMIT;` — the `true` is transaction-local, so in psql's autocommit the role resets the moment that `SELECT` returns and the next query runs as the ordinary role again; `SET app.is_super_admin` has granted nothing since #382) before the `SELECT`, matching the `set_config('app.tenant_id', …)` the app issues per request (`src/lib/tenancy/multi-tenant.ts`). Do NOT conclude a row is missing from a bare runtime-role query. See [`docs/tenancy.md`](docs/tenancy.md)
 
 ## Common commands
 
@@ -163,7 +78,9 @@ Root cause: [oven-sh/bun#17595](https://github.com/oven-sh/bun/issues/17595), [#
 | ---------------------------------- | ---------------------------------------------------------------------------------------- |
 | `bun dev`                          | Start dev server with hot reload (port 3000)                                             |
 | `bun build`                        | Build frontend assets to `dist/`                                                         |
-| `bun test`                         | Run tests                                                                                |
+| `bun dev:smoke`                    | Boot the dev server and probe the SPA, asset and API routing (docs/routing.md)           |
+| `bun smoke:prod`                   | Boot the production build and probe the document, missing assets and the cache policy (after `bun build`) |
+| `bun run test`                     | Run tests (`bun test` alone gives every file after the first bun's 5 s default per test) |
 | `bun test:coverage`                | Run tests with coverage report                                                           |
 | `bun lint`                         | Lint with Biome                                                                          |
 | `bun format`                       | Format with Biome                                                                        |
@@ -171,86 +88,82 @@ Root cause: [oven-sh/bun#17595](https://github.com/oven-sh/bun/issues/17595), [#
 | `bun prisma:migrate`               | Run database migrations                                                                  |
 | `bun db:bootstrap`                 | Provision the NON-superuser runtime role + schema grants (run after any reset)           |
 | `bun db:reset`                     | Reset the database AND re-provision runtime-role grants (never bare `migrate reset`)     |
-| `bun db:test:setup`                | Provision/migrate the isolated test database                                             |
+| `bun db:test:setup`                | Provision/migrate this checkout's test database (name derived per checkout; reprovisions it when another branch left a migration behind) |
 | `bun prisma:generate`              | Generate Prisma client                                                                   |
-| `bun i18n:extract`                 | Extract translation keys (also runs in the pre-commit hook)                              |
+| `bun i18n:extract`                 | Extract translation keys (also part of `bun check`)                                      |
 | `bun set-admin <email> [password]` | Promote a user to admin (creates the user if it doesn't exist; optionally sets password) |
+
 
 ## Project layout
 
 **App:**
-- `src/modules/`: core domain services — one folder per subsystem. The "one core, three transports" services here; REST v1 / MCP / UI project over them
-- `src/graph/`: LangGraph TS agent runtime + `tools/` (native tools)
-- `src/api/`: Elysia backend — `features/` (auth, admin, health, i18n), `v1/` (REST v1 + MCP mount), `lib/`, `middlewares/`, `locales/`
+
+- `src/modules/`: the **core** domain services — one folder per subsystem (`agents`, `chatwoot`, `debounce`, `stt`, `tts`, `rag`, `integrations`, `scheduler`, `vault`, `flowlog`, `followups`, `handoff`, `kanban`, `playground`, `service-window`, `split`, `webhooks`, `mcp`, `models`, …). The "one core, three transports" services live here; REST v1 / MCP / UI all project over them
+- `src/graph/`: the LangGraph TS agent runtime + `tools/` (native tools)
+- `src/api/`: Elysia backend — `features/` (auth, admin, health, i18n), `v1/` (REST v1 controllers + the MCP mount — the read API / fleet transport), `lib/`, `middlewares/`, `locales/`
 - `src/lib/`: shared libs, incl. `tenancy/` (Prisma `$extends` + Postgres RLS)
 - `src/client/`: React frontend (`pages/`, `components/`, `contexts/`, `hooks/`, `lib/`, `locales/`)
 - `src/app.ts`: Elysia app setup · `src/config.ts`: env config · `src/index.ts`: entry point
 - `prisma/`: schema + migrations · `public/`: static assets + `index.html` · `build.ts`: custom build (Tailwind plugin)
-- `scripts/`: tooling scripts · `tests/`: test suite mirroring `src/` · `workers/cdn/`: Cloudflare Worker
+- `scripts/`: `db-bootstrap.ts`, `set-admin.ts`, `seed-local-demo.ts`, `i18n-extract.ts`, `gen-onboarding-env.ts`, MCP smoke checks, `setup.ts` (legacy template init)
+- `tests/`: test suite mirroring `src/` (`api/`, `client/`, `graph/`, `lib/`, `modules/`)
+- `workers/cdn/`: Cloudflare Worker for CDN-served frontend assets
 - `Dockerfile` + `docker-compose.yml` (dev) / `.prod.yml` / `.coolify.yml` / `.portainer.yml` (deploy targets)
 
-## Frontend architecture
-
-- `ProtectedRoute` wraps children in `<Layout>`. Page components must NOT wrap in `<Layout>`, render content only
-- `<Layout>` composes `<Header>` + `<Sidebar>` + `<main>`. Nav items defined in `src/client/lib/navigation.tsx`
-- `<UserMenu>` is single entry point for user actions (theme, language, settings, logout). Do not add those to header/sidebar
-- `<Sidebar>` footer block (`SidebarFooter`) with external links via `SUPPORT_LINK`/`SECONDARY_LINKS`. Footer pinned below nav, collapses to icon-only, hidden if both empty
-- `<SidebarProvider>` manages sidebar state (`collapsed`, `width` in localStorage, `mobileOpen`). Ctrl/Cmd+B toggles collapse
-- `<TooltipProvider>` wraps app. `<Modal>`, `<Tooltip>`, `<Toast>`, sidebar drawer, `<UserMenu>` wrap Radix primitives for focus trap + ARIA
-- `<PageContainer>` is single source of page-level max-width. Every top-level page in `src/client/pages/*.tsx` must wrap root JSX in it. Sizes: `narrow` (`max-w-3xl`), `wide` (`max-w-7xl`, default), `full` (no max-width). Enforced by `biome-plugins/require-page-container.grit`. Sub-pages under layout routes out of scope. Auth pages suppress with `// biome-ignore lint/plugin: <reason>`
 
 ## Theming
 
-- Colors are CSS custom properties in `@theme` block (`public/index.css`, dark defaults). Light overrides in `html[data-theme="light"]`
-- Always define both dark + light values for new colors
-- Never hardcoded Tailwind colors or hex values. Use CSS variable classes (`bg-error`, `text-accent`, `border-border`)
-- Use `text-accent-foreground` for text on accent backgrounds
-- Use `useThemedAsset` hook for theme-aware static assets
-- `ThemeProvider` wraps app. Use `useTheme()` for `{ theme, resolvedTheme, setTheme }`
-- Inline script in `public/index.html` sets `data-theme` before hydration (prevents flash)
-- Theme stored in localStorage under `@app:theme` (`auto`, `light`, `dark`)
-
-## CSP
-
-`src/app.ts` configures `elysia-helmet` with CSP always enabled (enforce in prod, Report-Only in dev). Defaults cover `default-src`, `base-uri`, `form-action`, `frame-ancestors`, `object-src`, `script-src-attr`, `upgrade-insecure-requests`. Explicit directives in `src/api/lib/csp.ts`: `script-src`, `style-src`, `img-src`, `font-src`, `connect-src`, `frame-src`.
-
-Inline scripts allowed via `'sha256-...'`. Prod hashes from `dist/index.html`, dev from `public/index.html`. Dev also adds `'unsafe-inline'`/`'unsafe-eval'`.
-
-GSI directives (`accounts.google.com`) added automatically when `GOOGLE_CLIENT_ID` set. When GSI enabled, COOP relaxed to `same-origin-allow-popups` (required for GSI popup).
-
-**Any inline script edit requires `bun run build` before prod start** — hash mismatch blocks the script. Dev shows console warnings only.
+- All colors are CSS custom properties defined in the `@theme` block in `public/index.css` (dark mode defaults). Light mode overrides live in the `html[data-theme="light"]` block in the same file
+- When adding a new color, always define both the dark value (in `@theme`) and the light value (in `html[data-theme="light"]`)
+- The `@theme` block is `@theme static` on purpose: plain `@theme` emits a variable only when a class or a scanned `var(--…)` uses it, so the dark palette would lose every unused token while the always-emitted light block keeps it, and a token read by a computed name (`var(--color-${name})`, `getPropertyValue`) would work in one theme only. `tests/client/theme-emission.test.ts` compiles the real stylesheet with zero classes and fails naming any token that was not emitted
+- Never use hardcoded Tailwind color classes (e.g. `bg-red-500`, `text-blue-100`) or hex values in components. Always use the CSS variable-based classes (`bg-error`, `text-accent`, `border-border`, etc.)
+- `*-soft` tokens are real CSS colors with an alpha channel (`#rrggbb26`), never Tailwind's `#rrggbb/15`: the opacity modifier is class syntax, not a value, and a custom property holding it computes to transparent. `tests/client/theme-contrast.test.ts` refuses any `--color-*` value that is not a CSS color and measures text over each soft tint composited on its surfaces
+- The palette follows Linear's 2026 refresh: warm low-chroma neutrals, the sidebar on the recessed `bg-primary` and the header plus page content in a raised `bg-secondary` panel (`Layout.tsx`), hairline borders instead of shadows (shadows only on floating layers: menus, popovers, toasts). Radius comes from `--radius-*`
+- `accent` is the accent **text** color (links, active labels); `accent-solid` / `accent-solid-hover` are the **fill** (primary button, switch, selected pills, count badges, progress bars) and `text-accent-foreground` is the text on that fill. Never `bg-accent` as a fill, and a tint is `bg-accent-soft`, never `bg-accent/10`
+- The white-label (`BrandingContext`, `src/lib/palette.ts`) writes the same split: in SIMPLE mode the brand color is the fill as-is and the text shade is derived to clear AA on the theme's surfaces; in ADVANCED mode, tokens saved before the split (one `accent` for both) get the fill from that accent (`resolveBrandTokens`)
+- Modal and drawer backdrops use `bg-overlay`, never `bg-black/*`. `<Badge>` tones are each status color over its own `*-soft` tint; there are no badge-only colors
+- A field-like control (a picker trigger, a search box, a raw `<select>`) takes the `<Input>` shape: `h-8 rounded-md border-border-hover bg-bg-tertiary px-2.5 text-sm` with the `focus:ring-2 focus:ring-accent-soft` ring, so it lines up with `<Input>`, `<Select>` and the `md` `<Button>`
+- **Density** (`compact` default, `comfortable`) is a root attribute, `html[data-density]`, set before paint by the inline script in `public/index.html` and by `DensityProvider`, chosen in Settings → Preferences and stored under `@app:density`. Every spacing utility is `--spacing` times a step and every `text-*` reads its own variable, so the comfortable block in `public/index.css` only redefines those. Size controls with the scales (`h-8`, `px-3`, `text-sm`), never pixel literals, or they will not follow the setting
+- For theme-aware static assets (e.g. logos), use the `useThemedAsset` hook from `ThemeContext`. It appends `-light` before the file extension in light mode (e.g. `logo.png` becomes `logo-light.png`)
+- The `ThemeProvider` wraps the entire app in `App.tsx`. Use `useTheme()` to access `{ theme, resolvedTheme, setTheme }`
+- An inline script in `public/index.html` sets `data-theme` before React hydrates to prevent flash of wrong theme
+- Theme preference is stored in localStorage under `@app:theme` (values: `auto`, `light`, `dark`)
 
 ## Encryption
 
-- `ENCRYPTION_KEY` encrypts sensitive data at rest. Use `encryptJson()`/`decryptJson()` from `src/api/lib/crypto.ts`
-- **Store base64 blob in plain `String` column, never `Json`** — prevents accidental logging/serialization
-- Key must be strong (min 32 chars). Changing it invalidates all encrypted data
+- `ENCRYPTION_KEY` env var is used to encrypt sensitive data at rest in the database (API tokens, secrets, credentials)
+- Always use `encryptJson()` / `decryptJson()` from `src/api/lib/crypto.ts` for sensitive data. **Store the resulting base64 blob in a plain `String` (or `Bytes`) column, never a Prisma `Json` column** — `encryptJson` returns a base64 string, and putting secrets in a `Json` column invites accidental logging/serialization. (e.g. `VaultEntry.secret`, `ChatwootInstance.adminToken`/`agentBotToken`/`webhookSecret` are all `String`.) Throw, don't fall back, when a blob fails to decrypt
+- The key must be set to a unique, strong value in production (min 32 characters recommended)
+- Changing the key will invalidate all previously encrypted data. Plan a migration if key rotation is needed
 - Never log, expose in API responses, or include in frontend bundles
 
 ## Code style
 
-- Biome (2-space indent, LF). Path alias `@/`→`src/`. Strict TS. Husky pre-commit hooks
-- Prefer `Bun.file(path).text()`/`.json()` over `node:fs`
-- Always run `bun check` after code changes
-- Comments: only with tags (`// TODO:`, `// NOTE:`, `// FIXME:`), never obvious/redundant
-- **Cursor styles**: `cursor: pointer` global on `button`/`select`/`[role="button"]`. Never `cursor-pointer` individually. Only use for overrides like `cursor-not-allowed`
-- Use `cn()` utility for classNames. Conditional classes with object syntax, not ternary
-- Add `aria-*` for accessibility
-- **FormField `group` prop**: a `<FormField>` whose children are NOT a single focusable control MUST receive `group`. Without it, `<label>` click forwards to first focusable child. Only omit when single child is a real `<input>`/`<select>`/`<textarea>`
-- **Never use HTML `title` attribute** (native tooltip). Use `<Tooltip>` primitive instead. Does NOT apply to `title` prop of components or `<title>` element
-- Always check `.env.example` when adding new env vars
+- Biome for linting and formatting (2-space indent, LF line endings)
+- Path alias: `@/` maps to `src/`
+- Strict TypeScript
+- Husky pre-commit hooks run lint on the staged files, type-check (`scripts/check-staged.sh`), and the tests closest to the commit (`scripts/test-staged.sh`); the whole suite and the whole-tree lint run in CI, also when the commit touches the Prisma schema, the dependencies or the test preloads, where the hook still runs the staged tests, the importers of the rest of the change and the sweeps (`TEST_STAGED_FULL=1` runs the suite locally); `PRECOMMIT_LIGHT=1` skips the whole-project type-checks and the openapi drift check in the hook (the CI `build-check` job runs them), keeping the staged lint, `i18n:extract`, the staged tests and the skills gate
+- Prefer `Bun.file(path).text()` / `Bun.file(path).json()` over `node:fs` for file reads. The Bun API is idiomatic in this runtime and supports both sync and async patterns cleanly.
+- Rely on the end-of-turn check (`.claude/hooks/check-before-stop.sh`, the Stop hook): Biome on the changed files, the domain vocabulary check and the type-checks, only when an uncommitted change touches a file they read. Run the full `bun check` only when the person explicitly asks: the pull request's CI runs the whole suite and the whole-tree checks
+- Only add comments when strictly necessary, never obvious/redundant ones. **A comment states what is true of the code now**, and the story of how it got here goes in the commit and the PR. No issue, PR or review-round citation (a `TODO:`/`FIXME:` may name the issue tracking the owed work), and no block over 8 lines (a longer explanation goes in the module's `docs/*.md`): these two are enforced by `tests/lib/comment-sweep.test.ts` against a ledger that only goes down (`bun run comments:ledger` rewrites it after a cleanup and refuses any count that went up); a block with a real reason to break a rule carries `comment-waiver: <reason>`. History told in words counts as a citation and is enforced the same way when the phrase is unambiguous (`review found`, `flagged by Codex`, `review r6`, `before the fix`, `the first version of this`, `this used to`, `used to be`, `measured on a real …`, `this PR`); the list lives in `tests/utils/comment-blocks.ts`. The broader terms (`measured`, `originally`, `turned out`) are only reported (`COMMENT_SWEEP_REPORT=1`), since they also appear in comments that state a present fact. Restate the fact in the present tense instead: what the code guarantees, and why the obvious alternative is wrong. **Where the tag goes**: a comment that DOCUMENTS a symbol (the module header at the top of a file, or the docstring directly above a declaration, exported or not) carries **no** tag; a comment INSIDE a body must have one: `// TODO:`, `// NOTE:`, or `// FIXME:`. Spelled out because the shorter phrasing reads as "every comment needs a tag", which makes review tooling flag every docstring in the tree. A `const` or `let` inside a function body is a declaration too, so the comment directly above it is its docstring and carries no `NOTE:`. A `NOTE:` directly above a statement-level declaration is refused by `tests/lib/comment-sweep.test.ts` and reported on write by `scripts/comment-check.ts`; class members and object properties are not checked, since the line alone does not tell them apart from a call. **Two positions are outside this**, and both are about the tag having nothing to mark. (1) **A JSX comment** documents the element directly below it, which is the docstring shape above rather than an aside inside a body, so it carries **no** `NOTE:` — `{/* Filters */}`, not `{/* NOTE: Filters */}`. `TODO:`/`FIXME:` stay available there, because work that is owed is owed in markup too. Enforced by `biome-plugins/no-jsx-comment-note.grit`, with `tests/lib/jsx-comment-tag-sweep.test.ts` refusing a file whose JSX comments the scan cannot see, rather than argued per PR (issue #553). (2) **A machine directive** is not prose and can never carry a tag: `biome-ignore` is only honoured at the start of its own comment, so `{/* NOTE: biome-ignore … */}` silently stops suppressing and the rule fires again (measured: a clean file goes to `Found 1 error`). The same holds for the `// t('key', 'Value')` comments the i18n extractor reads
+- **Cursor styles**: `cursor: pointer` is set globally on `button`, `select`, `[role="button"]` in `public/index.css`. Never use `cursor-pointer` on individual elements. Only use cursor utilities for overrides like `cursor-not-allowed` on disabled states
+- Use the `cn` utility for component classNames. For conditional classNames, use object syntax `cn("base", { "active": isActive })`, not ternary operators
+- Add `aria-*` attributes for accessibility on interactive elements
+- **`FormField` `group` prop**: a `<FormField>` whose children are NOT a single focusable control (segmented/pill toggles, a list with an "Add" button, multiple inputs, a custom picker) MUST receive `group`. Without it, `FormField` renders a `<label>` and the browser forwards a click on the field title (and on the empty space beside the children) to the first focusable descendant, so clicking the title silently activates the first button. `group` instead renders `<div role="group" aria-labelledby>` with a plain `<span>` title (clicking it does nothing), keeping screen-reader grouping. Only omit `group` when the single child is a real `<input>`/`<select>`/`<textarea>` that legitimately wants the label-for-control behavior. The same rule is why the field's `?` is a `<span role="button">` and not a `<button>`, and why the description/error sits OUTSIDE the `<label>`: a `<button>` in there becomes the labelled control, and text in there becomes part of the field's name. Reference: `src/client/components/FormField.tsx`
+- **Never use the HTML `title` attribute** (the native browser tooltip: unstyled, no touch/keyboard support, inconsistent across browsers, and it collides with our `<Tooltip>`). When a hover/focus hint adds value, use the `<Tooltip>` primitive (`src/client/components/Tooltip.tsx`): `<Tooltip content={hint}><button …/></Tooltip>`. It wraps a single child via Radix `asChild`, so native elements (`<button>`/`<span>`/`<a>`/`<div>`) go directly inside, but components that don't `forwardRef` (e.g. our `<Button>`) need a `<span className="inline-flex">` wrapper inside the `<Tooltip>` (see `Gated` in `PlaygroundChat.tsx`). This does NOT apply to the `title` **prop** of components (`<Modal>`/`<EmptyState>`/`<Section>`) or the document `<title>` — those are legitimate. **`children` is REQUIRED**: a `<Tooltip>` labels something already on screen, so there is always an element to label. It used to render its own `?` button when given none, which made a tooltip look exactly like the help affordance while being unopenable by touch. **Help behind a `?` is `<HelpPopover>`**, never a tooltip, and the rule for what belongs there rather than inline is in [`docs/ui.md`](docs/ui.md) → Where help goes
+- Always check `.env.example` when adding new environment variables to ensure consistency
 
 ## Branding
 
-- "fazer.ai" always lowercase. "fazer-ai" OK in slugs/identifiers. Never "Fazer.ai" or "Fazer.AI"
+- "fazer.ai" is always lowercase. "fazer-ai" is acceptable in slugs/identifiers. Never "Fazer.ai" or "Fazer.AI"
 
 ## UX
 
-- Always consider loading states, debouncing, error handling, and user feedback
+- Always consider UX for backend requests: loading states, debouncing, error handling, and user feedback
 
 ### Loading states: skeletons over spinners
 
-- **Skeletons default** for content loading (pages, lists, tables, cards, dashboards). Use `<Skeleton>` primitive. Wrap region with `role="status"` + sr-only `t("common.loading")`.
-- **`<DataBoundary>` is the chokepoint.** Its `loading` branch renders skeleton (generic or caller-supplied `skeleton` prop). `role="status"` + sr-only inside `DataBoundary`.
-- **Spinners exceptional** — button loading states (`<Button loading>`) and app-boot/auth/invite-token splash (no meaningful layout to skeleton).
-- Don't skeleton sub-perceptible (<~300ms) or unknown-shape loads.
+- **Skeletons are the default** for content that is loading: page data, lists, tables, cards, dashboards, message threads, anything whose final layout shape is known ahead of time. They preserve layout (no content shift when data arrives), communicate the shape of what's coming, and lower perceived latency. Use the `<Skeleton>` primitive (`src/client/components/Skeleton.tsx`): a single styled `div`, so compose several to mirror the real layout (`<Skeleton className="h-4 w-32" />`). It carries `animate-pulse` (neutralized by the global `prefers-reduced-motion` rule in `public/index.css`) and `aria-hidden` — wrap the loading region with `role="status"` + a visually-hidden `t("common.loading")` label so screen readers still get an announcement.
+- **`<DataBoundary>` is the chokepoint.** Its `loading` branch renders a skeleton, not a spinner: a generic row-skeleton by default (covers the row-list pages: Agents, the Resources pools, Experiments, etc.) and a caller-supplied `skeleton={<…/>}` for distinctive layouts (Dashboard cards+chart, Conversations list, Channels two-section, the Agent editor form). The `role="status"` + sr-only label live inside `DataBoundary`, so a bespoke `skeleton` prop only supplies the visual placeholder. Pages that don't use `DataBoundary` (admin tables, Approvals, the conversation message thread) replace their inline loading branch with the same composition and wrap it in `role="status"` + sr-only themselves.
+- **Spinners are the exception, used sparingly**, reserved for: button loading states (`<Button loading>` renders an inline spinner) and the app-boot / auth-resolution / invite-token splash (`AuthContext`, `ProtectedRoute`, `AcceptInvitePage`, where we can't skeleton the shell because we don't yet know whether to render the app or redirect). Both are intentional, not inconsistencies. Reach for a spinner only when there's no meaningful layout shape to stand in for.
+- **Don't skeleton sub-perceptible or unknown-shape loads.** A skeleton that flashes for a single frame is worse than nothing. For very fast loads (<~300ms) prefer no indicator; for genuine waits on known layout, prefer a skeleton.

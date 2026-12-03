@@ -4,18 +4,52 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getGlobalBranding } from "@/api/features/branding/branding.service";
 import config from "@/config";
+import { CLIENT_AUDIENCES, type ClientAudience } from "@/graph/usage-sources";
+import { AUDIT_SCOPES, isAuditScope } from "@/lib/audit/scope";
 import { AppError } from "@/lib/errors";
+import {
+  CHATWOOT_ID_RANGE,
+  HTTP_STATUS_RANGE,
+  intRange,
+  numberRange,
+  ROW_ID_RANGE,
+  WEEKDAY_RANGE,
+} from "@/lib/number-range";
 import { assertSafeOutboundUrl } from "@/lib/ssrf";
 import type { TenantContext } from "@/lib/tenancy";
+import { ACTOR_TYPES } from "@/lib/tenancy/actor";
+import { AGENT_MODES, type AgentMode } from "@/modules/agents/mode";
+import { AGENT_KINDS, type AgentKind } from "@/modules/agents/service";
+import {
+  BEHAVIOR_PATCH_ARGS_SHAPE,
+  type BehaviorPatchArgs,
+  ranged,
+} from "@/modules/agents/settings-schema";
 import { exportAgent } from "@/modules/agents/transfer";
 import { listConversations } from "@/modules/conversations/service";
+import { NEXT_NUMBER_RANGE } from "@/modules/documents/numbering";
+import { APPROVAL_TTL_HOURS } from "@/modules/documents/templates";
+import { EXPERIMENT_WEIGHT_RANGE } from "@/modules/experiments/service";
+import { FLOW_LEVELS, SELECTABLE_STAGES } from "@/modules/flowlog/stages";
+import { mcpHeadersArg } from "@/modules/mcp-connections/headers";
 import {
   runPlaygroundAudioTurn,
   runPlaygroundFileTurn,
   runPlaygroundTurn,
 } from "@/modules/playground/service";
+import {
+  CHUNK_OVERLAP_RANGE,
+  CHUNK_SIZE_RANGE,
+  SYNC_INTERVAL_MINUTES,
+} from "@/modules/rag/ranges";
+import { LANGFUSE_SAMPLE_RATE_RANGE } from "@/modules/tenant-settings/service";
+import { hasReservedFieldName } from "@/modules/tool-definitions/normalize";
+import { MODEL_RESPONSE_CHAR_RANGE } from "@/modules/tool-definitions/response-template";
+import { OUTBOUND_DELIVERY_STATUSES } from "@/modules/webhooks/outbound/deliveries";
 import { hasScope, type VerifiedToken } from "./oauth/tokens";
 import {
+  agentCallFloor,
+  agentConfigHealth,
   agentGet,
   agentToolsGet,
   alertChannelList,
@@ -23,8 +57,15 @@ import {
   apiKeyList,
   auditList,
   businessHoursList,
+  codeToolGet,
+  codeToolList,
+  codeToolSchema,
   conversationGet,
   conversationMessages,
+  documentStarterList,
+  documentTemplateGet,
+  documentTemplateList,
+  documentTemplateSchema,
   experimentGet,
   experimentList,
   experimentResultsGet,
@@ -33,7 +74,9 @@ import {
   instanceList,
   integrationCatalog,
   integrationList,
+  issuedDocumentList,
   knowledgeApprovalsList,
+  knowledgeDocumentGet,
   knowledgeDocumentsList,
   knowledgeList,
   knowledgeSearch,
@@ -42,11 +85,14 @@ import {
   mcpConnectionList,
   metricsGet,
   metricsTimeseries,
+  proactiveBreakerGet,
   tenantSettingsGet,
   toolGet,
   toolList,
   vaultList,
   vaultReferencesGet,
+  webhookDeliveryGet,
+  webhookDeliveryList,
   webhookEventsList,
   webhookList,
 } from "./read";
@@ -54,6 +100,7 @@ import {
   resolveEffectivePrincipal,
   tenantSelectorField,
 } from "./tenant-target";
+import { publishCompactToolSchemas } from "./tool-listing";
 import {
   agentList,
   agentSettingsGet,
@@ -61,6 +108,7 @@ import {
   brandingAssetSet,
   brandingSet,
   credentialCreate,
+  parseMcpId,
   promptSet,
   tenantUpdate,
   type WriteResult,
@@ -85,21 +133,105 @@ import {
   deploymentListAccounts,
   deploymentRotateToken,
   deploymentSetAccounts,
+  deploymentUpdate,
   inboxBind,
+  inboxBindVoice,
+  inboxObserve,
   inboxReconcile,
   inboxReconnect,
+  inboxRemove,
+  inboxUnobserve,
   instanceDisconnect,
   instanceListAccounts,
   instanceSyncInboxes,
 } from "./write-channels";
 import {
+  type CodeToolWriteArgs,
+  codeToolCreate,
+  codeToolDelete,
+  codeToolUpdate,
+} from "./write-code-tools";
+import {
+  conversationDecisionsTest,
   conversationHandoff,
   conversationReengage,
-  conversationReply,
   conversationReturn,
   conversationStatus,
 } from "./write-conversations";
+import {
+  type DocumentTemplateWriteArgs,
+  documentTemplateCreate,
+  documentTemplateDelete,
+  documentTemplateUpdate,
+} from "./write-documents";
 import { tenantCreate, tenantGet, tenantList } from "./write-fleet";
+import {
+  instanceAlertChannelCreate,
+  instanceAlertChannelDelete,
+  instanceAlertChannelList,
+  instanceAlertChannelTest,
+  instanceAlertChannelUpdate,
+  instanceDatabaseGet,
+  instanceHealthGet,
+  instanceThresholdSet,
+} from "./write-instance-health";
+
+// `input_schema`, with the one field name that cannot survive being parsed. `z.record` rebuilds the
+// map by assignment, so an own `__proto__` key hits the prototype setter and is GONE before any
+// handler runs — the write would then succeed while the argument the caller declared is missing,
+// and a body reading `input.__proto__` would find the prototype. The service refuses it by name
+// (code-tools/service.ts); this is the same refusal at the transport, which is the only place that
+// still holds the raw value.
+export const inputSchemaArg = z.preprocess((value, ctx) => {
+  // Both spellings, because the guard downstream knows both: the compact map with the key at the
+  // root, and the standard JSON Schema with it under `properties` (namespace's caller,
+  // tool-definitions/normalize.ts).
+  if (hasReservedFieldName(value)) {
+    ctx.addIssue({
+      code: "custom",
+      message:
+        "input_schema field `__proto__` is reserved by JavaScript and cannot be a parameter name",
+    });
+    return z.NEVER;
+  }
+  return value;
+}, z.record(z.string(), z.unknown()).optional());
+
+import {
+  APPROVAL_LINK_MODES,
+  APPROVAL_LINK_TEMPLATE_MAX,
+} from "@/modules/documents/approval-link";
+import { MONITOR_NAME_MAX, MONITORS_MAX } from "@/modules/occurrences/monitors";
+import { RUNS_LIMIT_RANGE } from "@/modules/occurrences/runs";
+import {
+  ABOVE_USUAL_RATIO_RANGE,
+  BUSINESS_CONTEXT_MAX,
+  CADENCE_MINUTES_RANGE,
+  CONCENTRATION_SHARE_RANGE,
+  CONSOLIDATION_MINUTES_RANGE,
+  CRITICAL_SUBJECT_MAX,
+  CRITICAL_SUBJECTS_MAX,
+  FIELDS_MAX,
+  FLAG_HOLD_MINUTES_RANGE,
+  INBOXES_MAX,
+  NEW_MIN_CONVERSATIONS_RANGE,
+  NEW_WITHIN_MINUTES_RANGE,
+  type OccurrenceField,
+  type OccurrenceModel,
+  occurrenceFieldSchema,
+  occurrenceModelSchema,
+  PREVIOUS_DAYS_RANGE,
+  WINDOW_MINUTES_RANGE,
+} from "@/modules/occurrences/settings";
+import {
+  FLAG_EPISODES_MAX,
+  THEMES_LIMIT_RANGE,
+} from "@/modules/occurrences/views";
+import {
+  PRICE_OVERRIDE_RATE_MAX,
+  PRICE_OVERRIDES_MAX,
+} from "@/modules/pricing/overrides";
+import { FIXED_LIMIT_RANGE } from "@/modules/proactive-breaker/settings";
 import {
   knowledgeApprove,
   knowledgeCreate,
@@ -107,11 +239,27 @@ import {
   knowledgeDocumentCreate,
   knowledgeDocumentDelete,
   knowledgeDocumentRetry,
+  knowledgeDocumentUpdate,
   knowledgeEdit,
   knowledgeReindex,
   knowledgeReject,
+  knowledgeRequeue,
+  knowledgeSourceRemove,
+  knowledgeSourceSet,
+  knowledgeSourceSync,
   knowledgeUpdate,
 } from "./write-knowledge";
+import {
+  occurrenceFlagEpisodesList,
+  occurrenceMonitorCreate,
+  occurrenceMonitorDelete,
+  occurrenceMonitorsList,
+  occurrenceMonitorUpdate,
+  occurrenceRunsList,
+  occurrencesGet,
+  occurrencesSet,
+  occurrenceThemesList,
+} from "./write-occurrences";
 import {
   apiKeyRevoke,
   businessHoursCreate,
@@ -121,17 +269,23 @@ import {
   experimentDelete,
   experimentUpdate,
   langfuseConnect,
+  type McpApprovalLink,
+  type McpPriceOverride,
+  proactiveBreakerResume,
+  proactiveBreakerSet,
   tenantSettingsUpdate,
 } from "./write-settings";
 import {
   alertChannelCreate,
   alertChannelDelete,
+  alertChannelTest,
   alertChannelUpdate,
   integrationCreate,
   integrationDelete,
   integrationUpdate,
   webhookCreate,
   webhookDelete,
+  webhookDeliveryRequeue,
   webhookTest,
   webhookUpdate,
 } from "./write-webhooks";
@@ -161,33 +315,54 @@ function principalCtx(principal: VerifiedToken): TenantContext {
   };
 }
 
-// Registers a PER-TENANT tool. The tenant target is explicit-per-call for a fleet-level SUPER_ADMIN
-// token (the input schema gains a required `tenant` selector) and implicit/transparent for a
-// tenant-scoped token (the field is omitted). Before the handler runs, the principal is resolved to
-// an "effective principal" whose tenantId is set — so the handler, every gate, and every service
-// below it see one tenant, identical in shape to an ordinary tenant token (the anti-IDOR fence is
-// unchanged). A missing/unknown `tenant` (SUPER_ADMIN only) short-circuits with an isError result,
-// never a thrown 500. See ./tenant-target.ts. Fleet/global tools (whoami, branding_*, tenant_*) are
-// NOT registered through this — they have no tenant target and stay on server.registerTool.
+// Registers a PER-TENANT tool. A fleet-level SUPER_ADMIN token names the tenant per call (a
+// required `tenant` selector); a tenant-scoped token does not see the field. The handler, every
+// gate and every service below it get an effective principal with one tenantId
+// (./tenant-target.ts), and a missing or unknown `tenant` is an isError result, never a 500. Fleet
+// tools (whoami, branding_*, tenant_*) use server.registerTool. `targetless` is for a tool whose
+// OWN arguments can name a tenant-less trail (`audit_list` with `scope=fleet|all`): the selector
+// becomes optional in the schema (the SDK refuses a missing required one before our handler), and
+// an accepted call skips tenant resolution.
 function registerTenantTool(
   server: McpServer,
   principal: VerifiedToken,
   name: string,
-  def: { description: string; inputSchema: z.ZodRawShape },
+  def: {
+    description: string;
+    inputSchema: z.ZodRawShape;
+    targetless?: (args: Record<string, unknown>) => boolean;
+    // Refuse an argument the shape does not name instead of dropping it (the SDK's object strips
+    // them), for a tool whose REST twin refuses an unknown key.
+    strict?: boolean;
+  },
   handler: (
     // biome-ignore lint/suspicious/noExplicitAny: each call site narrows `args` to its own tool shape; `any` lets those narrower handler signatures bind without a per-tool generic.
     args: any,
     eff: VerifiedToken,
+    // The MCP request's own: aborted when the client cancels the call or goes away.
+    signal: AbortSignal,
   ) => CallToolResult | Promise<CallToolResult>,
 ): void {
-  const inputSchema =
+  const shape =
     principal.role === "SUPER_ADMIN"
-      ? { ...def.inputSchema, tenant: tenantSelectorField }
+      ? {
+          ...def.inputSchema,
+          tenant: def.targetless
+            ? tenantSelectorField.optional()
+            : tenantSelectorField,
+        }
       : def.inputSchema;
+  // Typed as the shape so the handler's `extra` keeps its inference; the SDK takes either at runtime.
+  const inputSchema = (
+    def.strict ? z.strictObject(shape) : shape
+  ) as z.ZodRawShape;
   server.registerTool(
     name,
     { description: def.description, inputSchema },
-    async (args: Record<string, unknown>) => {
+    async (args: Record<string, unknown>, extra) => {
+      if (principal.role === "SUPER_ADMIN" && def.targetless?.(args)) {
+        return handler(args, principal, extra.signal);
+      }
       const resolved = await resolveEffectivePrincipal(principal, args);
       if (!resolved.ok) {
         return {
@@ -195,14 +370,23 @@ function registerTenantTool(
           isError: true,
         };
       }
-      return handler(args, resolved.eff);
+      return handler(args, resolved.eff, extra.signal);
     },
   );
 }
 
+// The same ceiling the REST body declares for a price override rate (USD per million tokens).
+const PRICE_RATE_RANGE = numberRange(0, PRICE_OVERRIDE_RATE_MAX);
+
 // Matches the playground service's own audio/file upload caps so the MCP path rejects oversized
 // media before any provider call.
 const MAX_MCP_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+// An occurrence monitor's id; the tools that take it optionally answer for the account's first.
+const monitorIdArg = z
+  .string()
+  .regex(/^[1-9][0-9]{0,18}$/)
+  .optional();
 
 export interface McpPlaygroundAttachment {
   mime: string;
@@ -270,6 +454,17 @@ export function isAudioMime(mime: string): boolean {
   return mime.startsWith("audio/") || mime === "video/webm";
 }
 
+// The per-turn options every playground branch passes on, mapped once. They were read inline in
+// each of the three (text / audio / file), which is how the guardrail toggle reached one of them
+// and not the others. Exported because the forwarding is the whole contract with the third
+// transport, and there is no way to prove it end to end without a real provider call.
+export function playgroundTurnOptions(args: {
+  reply_with_audio?: boolean;
+  guardrails?: boolean;
+}): { forceAudio: boolean | undefined; guardrails: boolean | undefined } {
+  return { forceAudio: args.reply_with_audio, guardrails: args.guardrails };
+}
+
 export function buildMcpServer(principal: VerifiedToken): McpServer {
   const server = new McpServer(
     {
@@ -283,7 +478,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         "This server administers a fazer.ai agents workspace (tenant): its AI " +
         "customer-service agents and their system prompts, behavior settings, granted tools and " +
         "knowledge bases; the Chatwoot channels (instances/inboxes) they answer on; live " +
-        "conversations (read, reply, hand off, re-engage); plus integrations, A/B experiments, " +
+        "conversations (read, hand off, re-engage); plus integrations, A/B experiments, " +
         "business hours, branding, vault credentials (referenced by name/id — secrets are never " +
         "returned), API keys, webhooks, alert channels, and audit/metrics/logs.\n\n" +
         "Access is scoped by the caller's granted scopes: mcp:read for reads, mcp:write for " +
@@ -299,6 +494,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         "workspace.",
     },
   );
+  publishCompactToolSchemas(server);
 
   server.registerTool(
     "whoami",
@@ -336,12 +532,34 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
             .int()
             .optional()
             .describe("Max conversations to return (1-100, default 50)."),
+          agent_id: z
+            .string()
+            .optional()
+            .describe("Only inboxes this agent answers or observes."),
         },
       },
-      async (args: { status?: string; limit?: number }, eff) => {
+      async (
+        args: { status?: string; limit?: number; agent_id?: string },
+        eff,
+      ) => {
+        // Same parser as every other id: a padded or empty agent_id must not resolve to another row.
+        let agentId: bigint | undefined;
+        if (args.agent_id !== undefined) {
+          const parsed = parseMcpId(args.agent_id, "agent_id");
+          if (typeof parsed !== "bigint") {
+            return {
+              content: [
+                { type: "text" as const, text: JSON.stringify(parsed) },
+              ],
+              isError: true,
+            };
+          }
+          agentId = parsed;
+        }
         const list = await listConversations(principalCtx(eff), {
           status: args.status,
           limit: args.limit,
+          agentId,
         });
         return {
           content: [{ type: "text" as const, text: JSON.stringify(list) }],
@@ -396,10 +614,40 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
+      "agent_config_health",
+      {
+        description:
+          "Whether an agent's configuration is HEALTHY, by the checks the console's editor panel runs — a feature switched on with no credential, a credential referenced but never filled (credential_create leaves one that way), two settings that cancel out. Run it at the end of an onboarding: nothing computes these until something asks, and several are silent at runtime — guardrails with no key delivers every message unscreened while the switch reads \"on\". Per issue, `severity` is `blocking` (no answer, or an unscreened one), `degraded` (answers; a feature that is on does not run) or `advisory` (nothing is off). `healthy` = no blocking and no degraded. `unchecked` names live readings this call could not take. Returns `{ health: { agentId, agentName, healthy, counts, issues, unchecked } }`.",
+        inputSchema: {
+          agent_id: z.string(),
+        },
+      },
+      async (args: { agent_id: string }, eff) =>
+        writeContent(await agentConfigHealth(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "agent_call_floor",
+      {
+        description:
+          'Estimated tokens every model call of an agent sends before the history, per part and per tool. Runs low: conversation-only context is not counted. A decisions-engine observer returns `{ engine: "decisions" }`.',
+        inputSchema: {
+          agent_id: z.string(),
+        },
+      },
+      async (args: { agent_id: string }, eff) =>
+        writeContent(await agentCallFloor(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
       "agent_playground",
       {
         description:
-          "Chat with one of the tenant's agents in an isolated PLAYGROUND thread (no Chatwoot, no real customer). Runs the SAME model + system prompt + knowledge/HTTP/MCP/integration tools as production, MINUS the native conversation tools (handoff/resolve/…). Send a text `message`, OR an `attachment` (voice note / image / document) exactly like the console playground does: audio is transcribed (STT) and image/document content is extracted (vision) with the agent's configured providers, then the agent answers what it would in production (the response adds `transcription` for audio or `kind`+`extracted` for files). Returns { reply, threadId, trace, sources, … }: pass threadId back to continue the session with memory; `trace` is the sanitized execution trace (tool calls/args, results, errors — never secrets); `sources` are the KB passages the answer was grounded on. Set `reply_with_audio` to force a spoken (TTS) reply for this turn. CAUTION: the agent's HTTP/integration tools still execute for real (a write tool will write), so treat this as a live test, not a pure simulation.",
+          "Chat with one of the tenant's agents in an isolated PLAYGROUND thread (no Chatwoot, no real customer). Runs the SAME model + system prompt + knowledge/HTTP/MCP/integration tools as production, MINUS the native conversation tools (handoff/resolve/…). Send a text `message`, OR an `attachment` (voice note / image / document) exactly like the console playground does: audio is transcribed (STT) and image/document content is extracted (vision) with the agent's configured providers, then the agent answers what it would in production (the response adds `transcription` for audio or `kind`+`extracted` for files). Returns { reply, threadId, trace, sources, … }: pass threadId back to continue the session with memory; `trace` is the sanitized execution trace (tool calls/args, results, errors — never secrets); `sources` are the KB passages the answer was grounded on. Set `reply_with_audio` to force a spoken (TTS) reply for this turn, and `guardrails: false` to skip the moderation pass (it runs by default, exactly as in the console). CAUTION: the agent's HTTP/integration tools still execute for real (a write tool will write), so treat this as a live test, not a pure simulation.",
         inputSchema: {
           agent_id: z.string(),
           message: z
@@ -438,6 +686,12 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
             .describe(
               "Force an audio (TTS) reply for this turn regardless of the agent's saved reply mode.",
             ),
+          guardrails: z
+            .boolean()
+            .optional()
+            .describe(
+              "Run the agent's guardrails over this turn (default true, matching the console). False skips the screening model call entirely, which is up to two paid calls on an output turn.",
+            ),
         },
       },
       async (
@@ -447,39 +701,58 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           thread_id?: string;
           attachment?: McpPlaygroundAttachment;
           reply_with_audio?: boolean;
+          guardrails?: boolean;
         },
         eff,
       ) => {
         try {
-          const tenantId = eff.tenantId as bigint;
-          const agentId = BigInt(args.agent_id);
+          // The principal's OWN context, not an id rebuilt from it. A fleet token resolved
+          // its `tenant` selector on the way in and keeps SUPER_ADMIN, so the scoped boundary
+          // verifies the target again and a tenant deleted in between answers a refusal rather than
+          // an empty playground.
+          const ctx = principalCtx(eff);
+          // Same parser as every other id: a padded or empty agent_id must not resolve to some
+          // other agent's row.
+          const parsedAgent = parseMcpId(args.agent_id, "agent_id");
+          if (typeof parsedAgent !== "bigint") {
+            return {
+              content: [
+                { type: "text" as const, text: JSON.stringify(parsedAgent) },
+              ],
+              isError: true,
+            };
+          }
+          const agentId = parsedAgent;
           const threadId = args.thread_id;
-          const forceAudio = args.reply_with_audio;
+          const { forceAudio, guardrails } = playgroundTurnOptions(args);
           let res: unknown;
           if (args.attachment) {
             const file = await mcpAttachmentToFile(args.attachment);
             res = isAudioMime(file.type)
               ? await runPlaygroundAudioTurn({
-                  tenantId,
+                  ctx,
                   agentId,
                   file,
                   threadId,
                   forceAudio,
+                  guardrails,
                 })
               : await runPlaygroundFileTurn({
-                  tenantId,
+                  ctx,
                   agentId,
                   file,
                   threadId,
                   forceAudio,
+                  guardrails,
                 });
           } else if (args.message?.trim()) {
             res = await runPlaygroundTurn({
-              tenantId,
+              ctx,
               agentId,
               message: args.message,
               threadId,
               forceAudio,
+              guardrails,
             });
           } else {
             return {
@@ -520,10 +793,16 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       },
       async (args: { agent_id: string }, eff) => {
         try {
-          const data = await exportAgent(
-            principalCtx(eff),
-            BigInt(args.agent_id),
-          );
+          const parsedAgent = parseMcpId(args.agent_id, "agent_id");
+          if (typeof parsedAgent !== "bigint") {
+            return {
+              content: [
+                { type: "text" as const, text: JSON.stringify(parsedAgent) },
+              ],
+              isError: true,
+            };
+          }
+          const data = await exportAgent(principalCtx(eff), parsedAgent);
           return {
             content: [{ type: "text" as const, text: JSON.stringify(data) }],
           };
@@ -541,10 +820,11 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       },
     );
 
-    // ── expanded read coverage (mcp:read) ──
-    // Each tool projects a tenant-scoped service; secret-bearing fields are redacted by the service
-    // (Chatwoot adminToken → hasAdminToken, alert URL → urlMasked, API key → prefix) and credentialRef
-    // values are returned as vault entry NAMES, never secret values.
+    // NOTE: ── expanded read coverage (mcp:read) ── Secret-bearing fields are redacted by each
+    // service. Ref-bearing fields come back in one of two vocabularies, the SERVICE's choice:
+    // settings reads give a vault entry NAME (`vaultNameByRef`), entity reads the stable
+    // `vault:<id>`; a non-reference value reads as null (`readableVaultRef`). The descriptions
+    // below say which vocabulary each tool speaks.
 
     registerTenantTool(
       server,
@@ -565,7 +845,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "agent_tools_get",
       {
         description:
-          "Get an agent's tool GRANTS (the selected set) plus the full tenant CATALOG of selectable tools (native, RAG knowledge bases, HTTP tool definitions, MCP connections, integration instances). Use this to discover ids before agent_tools_set.",
+          "Get an agent's tool GRANTS (the selected set) plus the full tenant CATALOG of selectable tools (native, RAG knowledge bases, HTTP tool definitions, code tools, MCP connections, integration instances, document templates). Use this to discover ids before agent_tools_set.",
         inputSchema: { agent_id: z.string() },
       },
       async (args: { agent_id: string }, eff) =>
@@ -578,7 +858,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "tool_list",
       {
         description:
-          "List the tenant's HTTP tool definitions (id, name, method, urlTemplate, riskTier, enabled, credentialRef as a vault NAME). No secrets.",
+          "List the tenant's HTTP tool definitions (id, name, method, urlTemplate, enabled, credentialRef as a stable vault:<id> ref, null when the stored value is not a reference at all). No secrets.",
         inputSchema: {},
       },
       async (_args, eff) => writeContent(await toolList(eff)),
@@ -590,7 +870,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "tool_get",
       {
         description:
-          "Get one HTTP tool definition in full (schemas, headers, body, allowedHosts, credentialRef as a vault NAME). No secrets.",
+          "Get one HTTP tool definition in full (schemas, headers, body, allowedHosts, credentialRef as a stable vault:<id> ref, null when the stored value is not a reference at all). No secrets.",
         inputSchema: { tool_id: z.string() },
       },
       async (args: { tool_id: string }, eff) =>
@@ -600,10 +880,35 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
+      "code_tool_list",
+      {
+        description:
+          "List the tenant's operator-authored code tools (id, name, label, description, inputSchema, enabled). The body is omitted; code_tool_get returns it.",
+        inputSchema: {},
+      },
+      async (_args, eff) => writeContent(await codeToolList(eff)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "code_tool_get",
+      {
+        description:
+          "Get one code tool in full: the input schema and the body (the function the sandbox runs).",
+        inputSchema: { code_tool_id: z.string() },
+      },
+      async (args: { code_tool_id: string }, eff) =>
+        writeContent(await codeToolGet(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
       "mcp_connection_list",
       {
         description:
-          "List the tenant's outbound MCP server connections (id, name, transport, url/command, enabled, credentialRef as a vault NAME). No secrets.",
+          "List the tenant's outbound MCP server connections (id, name, transport, url/command, enabled, credentialRef as a stable vault:<id> ref, null when the stored value is not a reference at all). No secrets.",
         inputSchema: {},
       },
       async (_args, eff) => writeContent(await mcpConnectionList(eff)),
@@ -615,7 +920,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "integration_list",
       {
         description:
-          "List the tenant's integration instances (id, catalogType, name, enabled, config, credentialRef/inboundSecretRef as vault NAMES, inboundAuthStrategy). No secrets, no route tokens.",
+          "List the tenant's integration instances (id, catalogType, name, enabled, config, credentialRef/inboundSecretRef as stable vault:<id> refs, null when the stored value is not a reference at all). No secrets, no route tokens.",
         inputSchema: {},
       },
       async (_args, eff) => writeContent(await integrationList(eff)),
@@ -639,7 +944,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "knowledge_list",
       {
         description:
-          "List the tenant's knowledge bases (id, name, description, embeddingModel, chunkSize/chunkOverlap, documentCount).",
+          "List the tenant's knowledge bases (id, name, description, embeddingModel, chunkSize/chunkOverlap, stripContactFooters, documentCount).",
         inputSchema: {},
       },
       async (_args, eff) => writeContent(await knowledgeList(eff)),
@@ -683,11 +988,37 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "knowledge_documents_list",
       {
         description:
-          "List the documents in one knowledge base (id, title, sourceType, status, chunkCount, contentChars, error).",
-        inputSchema: { knowledge_base_id: z.string() },
+          "List the documents in one knowledge base, newest first (id, title, sourceType, status, chunkCount, contentChars, error). No text: knowledge_document_get has it.",
+        inputSchema: {
+          knowledge_base_id: z.string(),
+          limit: z
+            .number()
+            .int()
+            .optional()
+            .describe("Page size (1-200); omit for the whole base."),
+          cursor: z
+            .string()
+            .optional()
+            .describe("nextCursor of the previous page."),
+        },
       },
-      async (args: { knowledge_base_id: string }, eff) =>
-        writeContent(await knowledgeDocumentsList(eff, args)),
+      async (
+        args: { knowledge_base_id: string; limit?: number; cursor?: string },
+        eff,
+      ) => writeContent(await knowledgeDocumentsList(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "knowledge_document_get",
+      {
+        description:
+          "Get one knowledge-base document with its full text (content), status and chunkCount.",
+        inputSchema: { document_id: z.string() },
+      },
+      async (args: { document_id: string }, eff) =>
+        writeContent(await knowledgeDocumentGet(eff, args)),
     );
 
     registerTenantTool(
@@ -696,10 +1027,11 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "knowledge_approvals_list",
       {
         description:
-          "List the tenant's PENDING knowledge-suggestion approvals (proposed title/content, rationale, source conversation/playground).",
-        inputSchema: {},
+          "List the tenant's knowledge-suggestion approvals (proposed title/content, rationale, source conversation/playground, reviewer comment). view 'pending' (default) awaits a person; 'discarded' is what the suggestion reviewer held back as a repeat.",
+        inputSchema: { view: z.enum(["pending", "discarded"]).optional() },
       },
-      async (_args, eff) => writeContent(await knowledgeApprovalsList(eff)),
+      async (args: { view?: "pending" | "discarded" }, eff) =>
+        writeContent(await knowledgeApprovalsList(eff, args)),
     );
 
     registerTenantTool(
@@ -733,7 +1065,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "inbox_list",
       {
         description:
-          "List the tenant's Chatwoot inboxes (id, chatwootInstanceId, chatwootInboxId, name, channelType, agentId). agentId is the bound agent (null = unbound).",
+          "List the tenant's Chatwoot inboxes (id, chatwootInstanceId, chatwootInboxId, name, channelType, agentId). agentId is the bound agent (null = unbound). This lists the LOCAL MIRROR, which can lag behind Chatwoot; if an inbox you expect is missing and you have mcp:write, call instance_sync_inboxes with instance_id=chatwootInstanceId and dry_run:false, then list again.",
         inputSchema: {},
       },
       async (_args, eff) => writeContent(await inboxList(eff)),
@@ -766,10 +1098,63 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
+      "webhook_delivery_list",
+      {
+        description:
+          "List outbound webhook DELIVERIES (id, subscriptionId, subscriptionEnabled, event, status, attempts, nextAttemptAt, deliveredAt, lastError), newest first. status=DEAD is the dead-letter view: what the worker gave up on. The payload is never returned. Keyset paginated via cursor; limit max 200. Requeue a dead one with webhook_delivery_requeue.",
+        inputSchema: {
+          // NOTE: derived from the module's vocabulary, never hand-listed — the enum on the model
+          // also carries FAILED, which only the inbound side writes, and a hand copy is how a
+          // filter ends up advertising a value that can never match.
+          status: z.enum(OUTBOUND_DELIVERY_STATUSES).optional(),
+          subscription_id: z.string().optional(),
+          event: z.string().optional(),
+          since: z
+            .string()
+            .optional()
+            .describe("ISO date, lower bound on enqueue time."),
+          until: z
+            .string()
+            .optional()
+            .describe("ISO date, upper bound on enqueue time."),
+          limit: z.number().int().optional(),
+          cursor: z.string().optional(),
+        },
+      },
+      async (
+        args: {
+          status?: string;
+          subscription_id?: string;
+          event?: string;
+          since?: string;
+          until?: string;
+          limit?: number;
+          cursor?: string;
+        },
+        eff,
+      ) => writeContent(await webhookDeliveryList(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "webhook_delivery_get",
+      {
+        description:
+          "Get one outbound webhook delivery by id. Same fields as webhook_delivery_list; the payload is never returned.",
+        inputSchema: { delivery_id: z.string() },
+      },
+      async (args: { delivery_id: string }, eff) =>
+        writeContent(await webhookDeliveryGet(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
       "alert_channel_list",
       {
         description:
-          "List the tenant's flow-log alert channels (id, name, type, urlMasked, minLevel, stages, enabled, hasSecret). The full URL/token is never returned (urlMasked only).",
+          "List the tenant's flow-log alert channels (id, name, type, urlMasked, minLevel, stages, enabled, hasSecret, secretRef as a vault ref). The full URL/token is never returned (urlMasked only), and the signing secret itself never leaves the vault.",
         inputSchema: {},
       },
       async (_args, eff) => writeContent(await alertChannelList(eff)),
@@ -781,7 +1166,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "alert_stage_list",
       {
         description:
-          "List the execution-flow stage and level vocabularies an alert channel can filter on.",
+          "List the stage, level and event vocabularies an alert channel filters on.",
         inputSchema: {},
       },
       async (_args, eff) => writeContent(await alertStageList(eff)),
@@ -851,6 +1236,113 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
+      "proactive_breaker_get",
+      {
+        description:
+          "Get the account-wide proactive breaker: mode, limit in force, the 24h count toward it, and whether it is tripped.",
+        inputSchema: {},
+      },
+      async (_args, eff) => writeContent(await proactiveBreakerGet(eff)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "occurrences_get",
+      {
+        description:
+          "Get an occurrence monitor; without monitor_id, the account's first.",
+        inputSchema: { monitor_id: monitorIdArg },
+      },
+      async (args: { monitor_id?: string }, eff) =>
+        writeContent(await occurrencesGet(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "occurrence_monitors_list",
+      {
+        description: "List the account's occurrence monitors.",
+        inputSchema: {},
+      },
+      async (_args, eff) => writeContent(await occurrenceMonitorsList(eff)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "occurrence_runs_list",
+      {
+        description:
+          "An occurrence monitor's rounds, newest first, and its cost.",
+        inputSchema: {
+          monitor_id: monitorIdArg,
+          limit: ranged(RUNS_LIMIT_RANGE).optional(),
+          before: z
+            .string()
+            .regex(/^[1-9][0-9]{0,18}$/)
+            .optional(),
+        },
+      },
+      async (
+        args: { monitor_id?: string; limit?: number; before?: string },
+        eff,
+      ) => writeContent(await occurrenceRunsList(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "occurrence_themes_list",
+      {
+        description:
+          "List an occurrence monitor's open themes, flagged first; with theme_id, that theme's conversations and sentences.",
+        inputSchema: {
+          monitor_id: monitorIdArg,
+          theme_id: z.string().optional(),
+          flagged: z.boolean().optional(),
+          limit: ranged(THEMES_LIMIT_RANGE).optional(),
+        },
+      },
+      async (
+        args: {
+          monitor_id?: string;
+          theme_id?: string;
+          flagged?: boolean;
+          limit?: number;
+        },
+        eff,
+      ) => writeContent(await occurrenceThemesList(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "occurrence_flag_episodes_list",
+      {
+        description: "List the flag episodes overlapping [since, until).",
+        inputSchema: {
+          monitor_id: monitorIdArg,
+          since: z.string(),
+          until: z.string(),
+          limit: z.number().int().min(1).max(FLAG_EPISODES_MAX).optional(),
+        },
+      },
+      async (
+        args: {
+          monitor_id?: string;
+          since: string;
+          until: string;
+          limit?: number;
+        },
+        eff,
+      ) => writeContent(await occurrenceFlagEpisodesList(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
       "vault_list",
       {
         description:
@@ -891,14 +1383,45 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "audit_list",
       {
         description:
-          "Read the tenant's audit log (most recent first). before/after were allowlist-sanitized at write time (never secrets). Optionally filter by action; limit defaults to 100 (max 500).",
+          "Audit log, newest first. before/after are sanitized at write time, never secrets. Keyset cursor; limit 100 (max 500). `scope`: tenant (default), fleet (rows keyed to no tenant) or all; fleet/all need SUPER_ADMIN. `latestAt` is that trail's newest row, past any filter.",
         inputSchema: {
           action: z.string().optional(),
+          // NOTE: derived from the vocabulary and never hand-listed, for the reason `logs_query`
+          // carries one line below: a copy drifts, and the server then refuses a value it had just
+          // advertised.
+          actor_type: z.enum(ACTOR_TYPES).optional(),
+          actor_id: z.string().optional(),
+          since: z.string().optional(),
+          until: z.string().optional(),
           limit: z.number().int().optional(),
+          cursor: z.string().optional(),
+          // Derived, for the same reason `actor_type` above is: a hand-listed copy drifts, and the
+          // server then refuses a value it had just advertised.
+          scope: z.enum(AUDIT_SCOPES).optional(),
         },
+        // The only tool on this list that can name its own trail. `fleet` and `all` read the rows
+        // keyed to no tenant, so a fleet-level token reaches them WITHOUT selecting one -- which is
+        // the shape a fleet-scoped API key has, and the only shape a deployment with no tenants at
+        // all can offer. A value that is not a scope falls through to the ordinary path and is
+        // rejected by `auditList`, which owns that message.
+        targetless: (args) =>
+          typeof args.scope === "string" &&
+          isAuditScope(args.scope) &&
+          args.scope !== "tenant",
       },
-      async (args: { action?: string; limit?: number }, eff) =>
-        writeContent(await auditList(eff, args)),
+      async (
+        args: {
+          action?: string;
+          actor_type?: string;
+          actor_id?: string;
+          since?: string;
+          until?: string;
+          limit?: number;
+          cursor?: string;
+          scope?: string;
+        },
+        eff,
+      ) => writeContent(await auditList(eff, args)),
     );
 
     registerTenantTool(
@@ -907,30 +1430,23 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "logs_query",
       {
         description:
-          "Query the execution-flow logs (per-stage runtime telemetry, PII-free). Filters: since/until (ISO), level, stage, agent_id, conversation_id, turn_id, source (inbox|all|playground), search (substring on errorMessage). Keyset paginated via cursor; limit max 200.",
+          "Query the execution-flow logs (per-stage runtime telemetry, PII-free). Filters: since/until (ISO), level, stage, agent_id, conversation_id, turn_id, source, search (substring on errorMessage). Keyset paginated via cursor; limit max 200.",
         inputSchema: {
           since: z.string().optional(),
           until: z.string().optional(),
-          level: z.enum(["info", "warn", "error"]).optional(),
-          stage: z
-            .enum([
-              "stt",
-              "embed",
-              "debounce",
-              "generate",
-              "tool",
-              "tts",
-              "split",
-              "handoff",
-            ])
-            .optional(),
+          level: z.enum(FLOW_LEVELS).optional(),
+          // NOTE: derived from the vocabulary, never listed here: a hand copy had drifted to 8 of the
+          // 11 stages while `logs_stages` (mcp/read.ts) advertised all 11, so a caller filtering by a
+          // stage this very server had just told it about was refused.
+          stage: z.enum(SELECTABLE_STAGES).optional(),
           agent_id: z.string().optional(),
           conversation_id: z.string().optional(),
           turn_id: z.string().optional(),
           source: z
-            .enum(["inbox", "all", "playground"])
+            .enum(["inbox", "all", "playground", "client"])
             .optional()
             .describe("Defaults to inbox (real traffic) when omitted."),
+          audience: z.enum(CLIENT_AUDIENCES).optional(),
           search: z.string().optional(),
           limit: z.number().int().optional(),
           cursor: z.string().optional(),
@@ -946,6 +1462,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           conversation_id?: string;
           turn_id?: string;
           source?: string;
+          audience?: ClientAudience;
           search?: string;
           limit?: number;
           cursor?: string;
@@ -960,30 +1477,23 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "logs_export",
       {
         description:
-          "Export the (filtered) execution-flow logs as a downloadable CSV or JSON file, newest first. Same filters as logs_query (since/until ISO, level, stage, agent_id, conversation_id, turn_id, source inbox|all|playground, search). Returns { format, filename, count, truncated, content } — `content` is the serialized file. Bounded by max_rows (default 1000, hard cap 10000); `truncated` is true when more rows matched than were returned.",
+          "Export the (filtered) execution-flow logs as a downloadable CSV or JSON file, newest first. Same filters as logs_query (since/until ISO, level, stage, agent_id, conversation_id, turn_id, source, audience, search). Returns { format, filename, count, truncated, content } — `content` is the serialized file. Bounded by max_rows (default 1000, hard cap 10000); `truncated` is true when more rows matched than were returned.",
         inputSchema: {
           since: z.string().optional(),
           until: z.string().optional(),
-          level: z.enum(["info", "warn", "error"]).optional(),
-          stage: z
-            .enum([
-              "stt",
-              "embed",
-              "debounce",
-              "generate",
-              "tool",
-              "tts",
-              "split",
-              "handoff",
-            ])
-            .optional(),
+          level: z.enum(FLOW_LEVELS).optional(),
+          // NOTE: derived from the vocabulary, never listed here: a hand copy had drifted to 8 of the
+          // 11 stages while `logs_stages` (mcp/read.ts) advertised all 11, so a caller filtering by a
+          // stage this very server had just told it about was refused.
+          stage: z.enum(SELECTABLE_STAGES).optional(),
           agent_id: z.string().optional(),
           conversation_id: z.string().optional(),
           turn_id: z.string().optional(),
           source: z
-            .enum(["inbox", "all", "playground"])
+            .enum(["inbox", "all", "playground", "client"])
             .optional()
             .describe("Defaults to inbox (real traffic) when omitted."),
+          audience: z.enum(CLIENT_AUDIENCES).optional(),
           search: z.string().optional(),
           format: z
             .enum(["csv", "json"])
@@ -1006,6 +1516,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           conversation_id?: string;
           turn_id?: string;
           source?: string;
+          audience?: ClientAudience;
           search?: string;
           format?: string;
           max_rows?: number;
@@ -1020,14 +1531,24 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "metrics_get",
       {
         description:
-          "Get the dashboard KPIs (conversation involvement/resolution/automation rates) plus consolidated LLM usage (tokens/calls by agent/inbox/model/source) and conversation counts by status. Optional since (ISO) and source (inbox|playground).",
+          "Get the dashboard KPIs (conversation involvement/resolution/automation rates) plus consolidated LLM usage (tokens/calls by agent/inbox/model/source) and conversation counts by status. Optional since (ISO), source and audience. A long period may be refused as too slow; a shorter period answers sooner.",
         inputSchema: {
           since: z.string().optional(),
-          source: z.enum(["inbox", "playground"]).optional(),
+          source: z.enum(["inbox", "playground", "client"]).optional(),
+          audience: z.enum(CLIENT_AUDIENCES).optional(),
         },
       },
-      async (args: { since?: string; source?: string }, eff) =>
-        writeContent(await metricsGet(eff, args)),
+      async (
+        args: {
+          since?: string;
+          until?: string;
+          tz?: string;
+          source?: string;
+          audience?: ClientAudience;
+        },
+        eff,
+        signal,
+      ) => writeContent(await metricsGet(eff, args, { signal })),
     );
 
     registerTenantTool(
@@ -1036,14 +1557,25 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "metrics_timeseries",
       {
         description:
-          "Get the LLM usage timeseries (per-bucket calls and token counts). Optional since (ISO) and source (inbox|playground).",
+          "LLM usage per local day, week (past 92 days) or month (past 730), per `grain`; tz is an IANA zone.",
         inputSchema: {
           since: z.string().optional(),
-          source: z.enum(["inbox", "playground"]).optional(),
+          until: z.string().optional(),
+          tz: z.string().optional(),
+          source: z.enum(["inbox", "playground", "client"]).optional(),
+          audience: z.enum(CLIENT_AUDIENCES).optional(),
         },
       },
-      async (args: { since?: string; source?: string }, eff) =>
-        writeContent(await metricsTimeseries(eff, args)),
+      async (
+        args: {
+          since?: string;
+          until?: string;
+          tz?: string;
+          source?: string;
+          audience?: ClientAudience;
+        },
+        eff,
+      ) => writeContent(await metricsTimeseries(eff, args)),
     );
 
     registerTenantTool(
@@ -1070,6 +1602,116 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       },
       async (args: { conversation_id: string }, eff) =>
         writeContent(await conversationMessages(eff, args)),
+    );
+
+    // The document READS live here with every other *_list/*_get, not with the writes below: the
+    // scope contract in docs/mcp.md is that mcp:read sees everything that only reads, and these
+    // five went out inside the write block — invisible to a read-only token even though their own
+    // implementations go through readGate.
+    registerTenantTool(
+      server,
+      principal,
+      "document_template_list",
+      {
+        description:
+          "List the tenant's document templates (id, name, slug, the agent tool name it produces, declared fields, block count, numbering). The blocks themselves come from document_template_get.",
+        inputSchema: {},
+      },
+      async (_args, eff) => writeContent(await documentTemplateList(eff)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "document_template_get",
+      {
+        description:
+          "Get one document template in full: its blocks, declared fields and style, exactly as document_template_update accepts them.",
+        inputSchema: { document_template_id: z.string() },
+      },
+      async (args: { document_template_id: string }, eff) =>
+        writeContent(await documentTemplateGet(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "document_starters_list",
+      {
+        description:
+          "Ready-made document templates (quote, proposal, receipt, blank) that document_template_create can start from with `starter`.",
+        inputSchema: { locale: z.enum(["pt-BR", "en-US"]).optional() },
+      },
+      async (args: { locale?: "pt-BR" | "en-US" }, eff) =>
+        writeContent(await documentStarterList(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "issued_document_list",
+      {
+        description:
+          "Issued documents, newest first (id, title, number, template, status, thread, approval, revoked). `q` matches number or title; `before` an id pages back. PDFs: console only.",
+        inputSchema: {
+          template_id: z.string().optional(),
+          thread_id: z.string().optional(),
+          limit: z.number().int().optional(),
+          before: z.string().optional(),
+          q: z.string().optional(),
+        },
+      },
+      async (
+        args: {
+          template_id?: string;
+          thread_id?: string;
+          limit?: number;
+          before?: string;
+          q?: string;
+        },
+        eff,
+      ) => writeContent(await issuedDocumentList(eff, args)),
+    );
+  }
+
+  // The two AUTHORING CONTRACTS, outside both blocks because they belong to both. Each is a
+  // constant that a write tool's description names as the place its contract lives, and
+  // `filterScopes` grants exactly the scopes a client asked for, so `mcp:write` without
+  // `mcp:read` is a real token; registering these in the read block alone pointed that client at
+  // a tool it could neither list nor call. They stay visible to a read-only token too, which is
+  // what the `*_schema` sweep in tests/modules/mcp-tool-descriptions.test.ts asserts.
+  if (hasScope(principal, "mcp:read") || hasScope(principal, "mcp:write")) {
+    // NOTE: The authoring contract, served on demand like document_template_schema: only a caller
+    // actually writing a body needs it.
+    registerTenantTool(
+      server,
+      principal,
+      "code_tool_schema",
+      {
+        description:
+          "The authoring contract for a code tool body: every `context` key with its type and whether it can be ABSENT, what a return and a throw mean, and the sandbox limits. Generated from the modules that enforce them. Call it once before writing `code`.",
+        inputSchema: {},
+      },
+      async (_args, eff) => writeContent(codeToolSchema(eff)),
+    );
+
+    // NOTE: the block vocabulary is served HERE, on demand, instead of being published in every
+    // tools/list as the input schema of the two write tools. A document block is a six-variant
+    // discriminated union, and JSON Schema publishes a union by inlining every variant — measured at
+    // ~3.2k characters per tool, paid by every client on every session, for a contract only a caller
+    // actually authoring a template needs. Nothing on the client side renders a form for a six-way
+    // oneOf, so the cost buys nothing. The enforcement is not weakened: the service validates
+    // strictly, and its refusal names the block and the rule.
+    registerTenantTool(
+      server,
+      principal,
+      "document_template_schema",
+      {
+        description:
+          "The authoring contract for document templates: JSON Schema for every block type, for a declared field and for the style, plus the full {{token}} list. Generated from the validator itself, so it is exactly what document_template_create accepts. Call it once before authoring blocks.",
+        inputSchema: {},
+      },
+      async (_args, eff) => writeContent(await documentTemplateSchema(eff)),
     );
   }
 
@@ -1103,39 +1745,15 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "agent_settings_set",
       {
         description:
-          "Patch an agent's BEHAVIOR config. Each block (debounce, stt, tts, split, serviceWindow, grounding, limits) is a PARTIAL patch MERGED into the existing settings (untouched keys preserved) and re-validated/clamped by the runtime readers. Previews a normalized diff and applies NOTHING unless dry_run is false. credentialRef accepts a vault entry NAME or a stable vault:<id> ref (use vault:<id> when multiple entries share the same name). debounce: {enabled,windowSeconds,maxMessagesPerBurst,maxWindowSeconds}. stt: {enabled,provider,model,language,credentialRef,baseURL}. tts: {mode(never|mirror|preference),provider,model,voice,credentialRef,normalize(bool: LLM rewrite of the reply for natural speech before TTS, any language)}. vision: {enabled,provider(openai|gemini|anthropic),model,credentialRef,baseURL,extractionPrompt} — image/document reading at message arrival. split: {enabled,maxChars,typingWpm,minDelayMs,maxDelayMs,maxChunks}. serviceWindow: {enabled,windowHours,templateName,templateLanguage,templateCategory,templateParams,templateContent}. grounding: {maxDistance}. followUp: {enabled,pauseWhileAppointment,steps:[{delayValue,delayUnit(minutes|hours|days),instructions,assignLabels?,resolve?(last step only)}]}. handoff: {mode(route|pinned|agent_choice),targetAgentId?,targetTeamId?,targetInstanceId?,instructions?}. limits: {maxToolCalls(1-50, default 10)}. channelRedirect (WhatsApp→web-chat funnel): {enabled,entryInboxId,widgetInboxId,redirectMessage(with {link}),resendDelayValue,resendDelayUnit(minutes|hours|days),maxResends,openWidget,cloneWaMessage,chatFollowupEnabled,chatFollowupDelayValue,chatFollowupDelayUnit,chatFollowupInstructions,waFollowupEnabled,waFollowupDelayValue,waFollowupDelayUnit,waFollowupMessage(fixed text with {link}, re-sends the redirect link on WhatsApp — NOT AI),closingEnabled,closingDelayValue,closingDelayUnit,closingMessage(fixed goodbye, posted on BOTH chat + WhatsApp — NOT AI)} — the follow-up chain is a timed ladder (chat→whatsapp→closing); widgetInboxId is provisioned via the console (the web widget inbox), not set by hand. (Appointment reminders live on the Calendar integration's config, not here — see integration_update.)",
+          "Patch an agent's BEHAVIOR config. Each block is a PARTIAL patch MERGED into the existing settings (untouched keys preserved) and re-validated by the runtime readers, which CLAMP rather than refuse: a number outside its band is stored at the nearest end, and a value they cannot use at all is stored as the block's default. Previews a normalized diff and applies NOTHING unless dry_run is false \u2014 read the diff, it is where a clamp becomes visible. credentialRef accepts a vault entry NAME or a stable vault:<id> ref (use vault:<id> when several entries share a name). The fields, choices and ranges of every block are in this tool's SCHEMA; what each block does, and what it costs, is in docs/ (tts, stt, split, service-window, channel-redirect, graph, logs, chatwoot). REFUSED, as opposed to clamped: operator free text over its cap is refused, not trimmed, on the preview as well as the apply \u2014 handoff.instructions 1500, followUp step instructions 2000, availability.awayMessage 2000, vision.extractionPrompt 4000. Also refused: a contactFields.writable field outside contactFields.context (the stored one when omitted). Only text this write INTRODUCES or CHANGES, so re-sending a stored over-cap value untouched is not a refusal. SAVED BUT DEAD, as opposed to refused: a tts block that ends up carrying normalizeModel or normalizeCredentialRef with no normalizeProvider (even the agent's own value) is stored without complaint and the rewrite NEVER RUNS \u2014 a model id and a key belong to the vendor they were picked from, so name it. On memory.compaction that same mistake, or a provider other than the agent's with no credentialRef of its own, stops the SUMMARISER instead and the thread stays raw. Same shape: an availability.awayMessage carrying {proximo_atendimento}/{next_open} is WITHHELD ENTIRELY when the schedule never reopens, because there is no honest value to interpolate. (Appointment reminders live on the Calendar integration's config \u2014 see integration_update.)",
         inputSchema: {
           agent_id: z.string(),
-          debounce: z.record(z.string(), z.unknown()).optional(),
-          stt: z.record(z.string(), z.unknown()).optional(),
-          tts: z.record(z.string(), z.unknown()).optional(),
-          vision: z.record(z.string(), z.unknown()).optional(),
-          split: z.record(z.string(), z.unknown()).optional(),
-          serviceWindow: z.record(z.string(), z.unknown()).optional(),
-          grounding: z.record(z.string(), z.unknown()).optional(),
-          followUp: z.record(z.string(), z.unknown()).optional(),
-          handoff: z.record(z.string(), z.unknown()).optional(),
-          limits: z.record(z.string(), z.unknown()).optional(),
-          channelRedirect: z.record(z.string(), z.unknown()).optional(),
+          ...BEHAVIOR_PATCH_ARGS_SHAPE,
           dry_run: z.boolean().optional(),
         },
       },
       async (
-        args: {
-          agent_id: string;
-          debounce?: Record<string, unknown>;
-          stt?: Record<string, unknown>;
-          tts?: Record<string, unknown>;
-          vision?: Record<string, unknown>;
-          split?: Record<string, unknown>;
-          serviceWindow?: Record<string, unknown>;
-          grounding?: Record<string, unknown>;
-          followUp?: Record<string, unknown>;
-          handoff?: Record<string, unknown>;
-          limits?: Record<string, unknown>;
-          channelRedirect?: Record<string, unknown>;
-          dry_run?: boolean;
-        },
+        args: BehaviorPatchArgs & { agent_id: string; dry_run?: boolean },
         eff,
       ) => writeContent(await agentSettingsSet(eff, args)),
     );
@@ -1162,7 +1780,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "credential_create",
       {
         description:
-          "Create a PENDING credential reference in the vault (a placeholder, NO secret). This tool NEVER accepts a secret value — it only declares that a credential will be needed and returns a fillAt deeplink for the operator to fill the secret in the console. Other write tools can reference the entry by NAME immediately (so you can wire model/integration/tool config now), but it resolves as 'missing' at runtime until filled; the vault list and the agent editor flag the pending state. kind = a vault secret type id (default 'generic'); pass base_url/param_name when the kind requires them (these are not secrets). Previews and creates NOTHING unless dry_run is false.",
+          "Create a PENDING credential reference in the vault (a placeholder). This tool NEVER accepts a secret value: it returns a fillAt deeplink where the operator fills the secret in the console, plus, for some kinds, a fillHint to relay with it (how that kind's form is filled). Other write tools can reference the entry by NAME immediately, but it resolves as 'missing' at runtime until filled; the vault list and the agent editor flag the pending state. kind = a vault secret type id (default 'generic'); pass base_url/param_name when the kind requires them (these are not secrets). Previews and creates NOTHING unless dry_run is false.",
         inputSchema: {
           name: z.string(),
           kind: z.string().optional(),
@@ -1191,12 +1809,13 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "agent_create",
       {
         description:
-          "Create an agent. Previews the normalized input and creates NOTHING unless dry_run is false. model_config may carry a credentialRef as a vault entry NAME (resolved server-side; never a raw key). Use prompt_set for the system prompt and agent_settings_set for behavior.",
+          'Create an agent. kind is fixed at creation: "text" (default) or "voice" (WhatsApp calls; bind with inbox_bind_voice). Previews the normalized input and creates NOTHING unless dry_run is false. model_config may carry a credentialRef as a vault entry NAME (resolved server-side; never a raw key). Use prompt_set for the system prompt and agent_settings_set for behavior.',
         inputSchema: {
           name: z.string(),
           system_prompt: z.string().optional(),
           enabled: z.boolean().optional(),
-          mode: z.enum(["test", "production"]).optional(),
+          mode: z.enum(AGENT_MODES).optional(),
+          kind: z.enum(AGENT_KINDS).optional(),
           transfer_with_summary: z.boolean().optional(),
           model_config: z.record(z.string(), z.unknown()).optional(),
           business_hours_id: z.string().nullable().optional(),
@@ -1209,7 +1828,8 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           name: string;
           system_prompt?: string;
           enabled?: boolean;
-          mode?: "test" | "production";
+          mode?: AgentMode;
+          kind?: AgentKind;
           transfer_with_summary?: boolean;
           model_config?: Record<string, unknown>;
           business_hours_id?: string | null;
@@ -1226,12 +1846,12 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "agent_update",
       {
         description:
-          "Update an agent's name/enabled/mode/transfer_with_summary/model_config/business_hours_id/follow_up_hours_id. mode is 'test' (silent until the customer sends /teste) or 'production' (answers normally). Previews a diff and applies NOTHING unless dry_run is false. (System prompt → prompt_set; behavior → agent_settings_set.) model_config credentialRef accepts a vault NAME.",
+          "Update an agent's name/enabled/mode/transfer_with_summary/model_config/business_hours_id/follow_up_hours_id. mode is 'test' (silent until /teste), 'production' (answers) or 'monitoring' (reads, never answers). Previews a diff and applies NOTHING unless dry_run is false. (System prompt → prompt_set; behavior → agent_settings_set.) model_config credentialRef accepts a vault NAME.",
         inputSchema: {
           agent_id: z.string(),
           name: z.string().optional(),
           enabled: z.boolean().optional(),
-          mode: z.enum(["test", "production"]).optional(),
+          mode: z.enum(AGENT_MODES).optional(),
           transfer_with_summary: z.boolean().optional(),
           model_config: z.record(z.string(), z.unknown()).optional(),
           business_hours_id: z.string().nullable().optional(),
@@ -1244,7 +1864,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           agent_id: string;
           name?: string;
           enabled?: boolean;
-          mode?: "test" | "production";
+          mode?: AgentMode;
           transfer_with_summary?: boolean;
           model_config?: Record<string, unknown>;
           business_hours_id?: string | null;
@@ -1314,15 +1934,25 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "agent_tools_set",
       {
         description:
-          "REPLACE an agent's entire set of tool grants (it is not additive — pass the full desired set). Discover ids via agent_tools_get. Each grant has a source (NATIVE/RAG/HTTP/MCP/INTEGRATION) and the matching id(s): toolDefinitionId (HTTP), mcpServerConnectionId (MCP), integrationInstanceId (INTEGRATION), knowledgeBaseIds (RAG), enabledTools (names to enable within the source). For a RAG grant, omitting enabledTools defaults to search_knowledge (the knowledge base would otherwise be granted but unreachable). Previews current vs next and applies NOTHING unless dry_run is false.",
+          "REPLACE an agent's entire set of tool grants (it is not additive — pass the full desired set). Discover ids via agent_tools_get. Each grant has a source (NATIVE/RAG/HTTP/MCP/INTEGRATION/DOCUMENT/CODE) and the matching id(s): toolDefinitionId (HTTP), mcpServerConnectionId (MCP), integrationInstanceId (INTEGRATION), documentTemplateId (DOCUMENT), codeToolDefinitionId (CODE, from code_tool_list), knowledgeBaseIds (RAG), enabledTools (names to enable within the source). For a RAG grant, omitting enabledTools defaults to search_knowledge (the knowledge base would otherwise be granted but unreachable). Previews current vs next and applies NOTHING unless dry_run is false.",
         inputSchema: {
           agent_id: z.string(),
           grants: z.array(
             z.object({
-              source: z.enum(["NATIVE", "RAG", "HTTP", "MCP", "INTEGRATION"]),
+              source: z.enum([
+                "NATIVE",
+                "RAG",
+                "HTTP",
+                "MCP",
+                "INTEGRATION",
+                "DOCUMENT",
+                "CODE",
+              ]),
               toolDefinitionId: z.string().nullable().optional(),
               mcpServerConnectionId: z.string().nullable().optional(),
               integrationInstanceId: z.string().nullable().optional(),
+              documentTemplateId: z.string().nullable().optional(),
+              codeToolDefinitionId: z.string().nullable().optional(),
               knowledgeBaseIds: z.array(z.string()).optional(),
               enabledTools: z.array(z.string()).optional(),
             }),
@@ -1338,6 +1968,8 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
             toolDefinitionId?: string | null;
             mcpServerConnectionId?: string | null;
             integrationInstanceId?: string | null;
+            documentTemplateId?: string | null;
+            codeToolDefinitionId?: string | null;
             knowledgeBaseIds?: string[];
             enabledTools?: string[];
           }>;
@@ -1353,7 +1985,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "tool_create",
       {
         description:
-          "Create an HTTP tool definition. Previews the normalized input and creates NOTHING unless dry_run is false. credential_ref accepts a vault entry NAME (resolved server-side; never a raw secret). allowed_hosts is the SSRF allowlist.",
+          'Create an HTTP tool definition. Previews the normalized input and creates NOTHING unless dry_run is false. input_schema is a compact field map — {"field": {"type": "string"|"integer"|"number"|"boolean"|"enum"|"array"|"object", "required"?: true, "description"?: "...", "enumValues"?: [...], "itemType"?: "..."}} — standard JSON Schema ({"properties": ..., "required": [...]}) is also accepted and converted to that shape. Reference a field as {{field}} inside url_template, query values, headers and the body; {{secret}} injects the credential and context vars like {{conversation_id}}/{{contact_name}} also resolve. body is {"mode":"kv","rows":[{"key":…,"value":…}]} for a flat payload or {"mode":"raw","raw":"…"} for anything else — write a NESTED payload with raw; an object of your own keys is refused, because it is not a template and would be dropped (empty/absent keeps the legacy assembly from the declared fields). Single-brace {field} is normalized to {{field}} when it matches a declared field or context var; the dry-run preview reports conversions and unrecognized placeholders as warnings. credential_ref accepts a vault entry NAME (resolved server-side; never a raw secret). allowed_hosts is the SSRF allowlist.',
         inputSchema: {
           name: z.string(),
           label: z.string().optional(),
@@ -1362,15 +1994,50 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).optional(),
           description: z.string().nullable().optional(),
           headers: z.record(z.string(), z.unknown()).optional(),
-          input_schema: z.record(z.string(), z.unknown()).optional(),
-          output_schema: z.record(z.string(), z.unknown()).optional(),
+          input_schema: inputSchemaArg,
+          output_schema: z
+            .record(z.string(), z.unknown())
+            .optional()
+            .describe(
+              'How the response reaches the model: {"mode":"template","template":"**{{razao_social}}**\nStatus: {{situacao}}"}. A token is a dotted path into the response body, a number for a list position (data.items.0.name); one that does not resolve renders "(not returned)". A list: {{#each items}}- {{name}}\n{{/each}} repeats per item, paths inside are relative to the item and {{.}} is the item; 50 items at most, the rest counted. Rendered BEFORE the max_response_chars clip. Omitted, or any other shape: the raw body, clipped.',
+            ),
           query: z.record(z.string(), z.unknown()).optional(),
           body: z.record(z.string(), z.unknown()).optional(),
           credential_ref: z.string().nullable().optional(),
           enabled: z.boolean().optional(),
-          risk_tier: z.enum(["low", "medium", "high"]).optional(),
+          expected_statuses: z
+            .array(ranged(HTTP_STATUS_RANGE))
+            .optional()
+            .describe(
+              "HTTP statuses this tool treats as ordinary results instead of integration failures (e.g. [404] where 'not found' is data). The model receives the same 'HTTP <status>' text either way; only the log level and the alert dispatch change. Empty keeps every non-2xx a failure.",
+            ),
           ack_enabled: z.boolean().optional(),
           ack_message: z.string().nullable().optional(),
+          max_response_chars: ranged(MODEL_RESPONSE_CHAR_RANGE)
+            .nullable()
+            .optional()
+            .describe(
+              "Characters of the response the model gets; null is the default, 4000.",
+            ),
+          silence_truncation_alert: z
+            .boolean()
+            .optional()
+            .describe(
+              "true: an expected cut of the response logs at info and stops alerting. Default false.",
+            ),
+          sensitive: z
+            .boolean()
+            .optional()
+            .describe(
+              "true: its arguments and result are never logged nor sent to Langfuse, whatever logToolValues and sendContent say. Default false.",
+            ),
+          conversation_ref_integration_id: z
+            .union([z.string(), ranged(ROW_ID_RANGE)])
+            .nullable()
+            .optional()
+            .describe(
+              "GENERIC integration id this tool mints {{conversation_ref}} for (your system posts it back to that webhook). Required when a template uses it; null clears.",
+            ),
           dry_run: z.boolean().optional(),
         },
       },
@@ -1389,9 +2056,13 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           body?: Record<string, unknown>;
           credential_ref?: string | null;
           enabled?: boolean;
-          risk_tier?: "low" | "medium" | "high";
+          expected_statuses?: number[];
           ack_enabled?: boolean;
           ack_message?: string | null;
+          max_response_chars?: number | null;
+          silence_truncation_alert?: boolean;
+          sensitive?: boolean;
+          conversation_ref_integration_id?: string | number | null;
           dry_run?: boolean;
         },
         eff,
@@ -1404,7 +2075,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "tool_update",
       {
         description:
-          "Update an HTTP tool definition. Previews a diff and applies NOTHING unless dry_run is false. credential_ref accepts a vault entry NAME (null clears it).",
+          'Update an HTTP tool definition. Previews a diff and applies NOTHING unless dry_run is false. Same authoring contract as tool_create: input_schema is the compact field map (standard JSON Schema is accepted and converted), fields are referenced as {{field}} in url_template/query/headers/body, body is {"mode":"kv","rows":[…]} or {"mode":"raw","raw":"…"} (nested payloads go in raw), and single-brace {field} is normalized when it matches a declared field or context var — the dry-run diff shows the canonical form plus warnings. credential_ref accepts a vault entry NAME (null clears it).',
         inputSchema: {
           tool_id: z.string(),
           name: z.string().optional(),
@@ -1414,15 +2085,50 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).optional(),
           description: z.string().nullable().optional(),
           headers: z.record(z.string(), z.unknown()).optional(),
-          input_schema: z.record(z.string(), z.unknown()).optional(),
-          output_schema: z.record(z.string(), z.unknown()).optional(),
+          input_schema: inputSchemaArg,
+          output_schema: z
+            .record(z.string(), z.unknown())
+            .optional()
+            .describe(
+              'How the response reaches the model: {"mode":"template","template":"**{{razao_social}}**\nStatus: {{situacao}}"}. A token is a dotted path into the response body, a number for a list position (data.items.0.name); one that does not resolve renders "(not returned)". A list: {{#each items}}- {{name}}\n{{/each}} repeats per item, paths inside are relative to the item and {{.}} is the item; 50 items at most, the rest counted. Rendered BEFORE the max_response_chars clip. Omitted, or any other shape: the raw body, clipped.',
+            ),
           query: z.record(z.string(), z.unknown()).optional(),
           body: z.record(z.string(), z.unknown()).optional(),
           credential_ref: z.string().nullable().optional(),
           enabled: z.boolean().optional(),
-          risk_tier: z.enum(["low", "medium", "high"]).optional(),
+          expected_statuses: z
+            .array(ranged(HTTP_STATUS_RANGE))
+            .optional()
+            .describe(
+              "HTTP statuses this tool treats as ordinary results instead of integration failures (e.g. [404] where 'not found' is data). The model receives the same 'HTTP <status>' text either way; only the log level and the alert dispatch change. Empty keeps every non-2xx a failure.",
+            ),
           ack_enabled: z.boolean().optional(),
           ack_message: z.string().nullable().optional(),
+          max_response_chars: ranged(MODEL_RESPONSE_CHAR_RANGE)
+            .nullable()
+            .optional()
+            .describe(
+              "Characters of the response the model gets; null is the default, 4000.",
+            ),
+          silence_truncation_alert: z
+            .boolean()
+            .optional()
+            .describe(
+              "true: an expected cut of the response logs at info and stops alerting. Default false.",
+            ),
+          sensitive: z
+            .boolean()
+            .optional()
+            .describe(
+              "true: its arguments and result are never logged nor sent to Langfuse, whatever logToolValues and sendContent say. Default false.",
+            ),
+          conversation_ref_integration_id: z
+            .union([z.string(), ranged(ROW_ID_RANGE)])
+            .nullable()
+            .optional()
+            .describe(
+              "GENERIC integration id this tool mints {{conversation_ref}} for (your system posts it back to that webhook). Required when a template uses it; null clears.",
+            ),
           dry_run: z.boolean().optional(),
         },
       },
@@ -1442,9 +2148,13 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           body?: Record<string, unknown>;
           credential_ref?: string | null;
           enabled?: boolean;
-          risk_tier?: "low" | "medium" | "high";
+          expected_statuses?: number[];
           ack_enabled?: boolean;
           ack_message?: string | null;
+          max_response_chars?: number | null;
+          silence_truncation_alert?: boolean;
+          sensitive?: boolean;
+          conversation_ref_integration_id?: string | number | null;
           dry_run?: boolean;
         },
         eff,
@@ -1467,6 +2177,186 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
+      "code_tool_create",
+      {
+        description:
+          'Create a code tool: a JavaScript function the operator writes, which an agent calls with typed arguments and whose return value it reads. Previews the normalized input plus the body\'s static warnings and creates NOTHING unless dry_run is false. code is the body of `function (input, context) { … }` and answers with `return` (the value reaches the agent as JSON). input is the arguments declared in input_schema, the compact field map tool_create takes (standard JSON Schema is accepted and converted). Call code_tool_schema for what `context` carries, what is available inside the body, the limits, and which of them mark the call failed. Code that does not parse is SAVED and reported in `warnings`; it fails at call time. name shares one namespace with HTTP tools and the built-in tools. Grant it with agent_tools_set: source "CODE", codeToolDefinitionId.',
+        inputSchema: {
+          name: z.string(),
+          label: z.string().optional(),
+          description: z.string(),
+          input_schema: inputSchemaArg,
+          code: z.string(),
+          enabled: z.boolean().optional(),
+          silence_truncation_alert: z
+            .boolean()
+            .optional()
+            .describe(
+              "true: an expected cut of the result logs at info and stops alerting. Default false.",
+            ),
+          sensitive: z
+            .boolean()
+            .optional()
+            .describe(
+              "true: its arguments and result are never logged nor sent to Langfuse, whatever logToolValues and sendContent say. Default false.",
+            ),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: CodeToolWriteArgs & { dry_run?: boolean }, eff) =>
+        writeContent(await codeToolCreate(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "code_tool_update",
+      {
+        description:
+          "Update a code tool. Previews a diff and applies NOTHING unless dry_run is false. Same authoring contract as code_tool_create: code is the body of `function (input, context) { … }`, input_schema is the compact field map (standard JSON Schema is accepted and converted, and the diff shows the canonical form). A new body that does not parse is SAVED and reported in `warnings`; it fails at call time.",
+        inputSchema: {
+          code_tool_id: z.string(),
+          name: z.string().optional(),
+          label: z.string().optional(),
+          description: z.string().optional(),
+          input_schema: inputSchemaArg,
+          code: z.string().optional(),
+          enabled: z.boolean().optional(),
+          silence_truncation_alert: z
+            .boolean()
+            .optional()
+            .describe(
+              "true: an expected cut of the result logs at info and stops alerting. Default false.",
+            ),
+          sensitive: z
+            .boolean()
+            .optional()
+            .describe(
+              "true: its arguments and result are never logged nor sent to Langfuse, whatever logToolValues and sendContent say. Default false.",
+            ),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: CodeToolWriteArgs & { code_tool_id: string; dry_run?: boolean },
+        eff,
+      ) => writeContent(await codeToolUpdate(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "code_tool_delete",
+      {
+        description:
+          "Delete a code tool. Previews the target and deletes NOTHING unless dry_run is false; an agent that had it granted loses the grant.",
+        inputSchema: {
+          code_tool_id: z.string(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: { code_tool_id: string; dry_run?: boolean }, eff) =>
+        writeContent(await codeToolDelete(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "document_template_create",
+      {
+        description:
+          'Create a document template (quote, proposal, receipt, service order) that an agent can issue and attach to a reply. Previews by RENDERING the document and creates NOTHING unless dry_run is false. Call document_template_schema first for the exact shape of blocks/fields/style; a property outside it is REFUSED by name, never ignored — this description carries only what that cannot tell you. Pass `starter` ("quote"|"proposal"|"receipt"|"blank", see document_starters_list) to begin from a ready-made template and override what you need; that is the cheapest way in. `blocks` lays the document out (header, text, fields, lineItems, totals, divider); `fields` declares what the AGENT fills at issue time, and becomes the argument list of the tool that agent gets. Rules that REFUSE the call: a field name may not start with company_, empresa_, doc_ or documento_ (those already resolve to the letterhead or to the document itself); a lineItems or totals block may only point at a field of type lineItems; and any {{token}} naming neither a declared field nor a reserved name is refused, because it would render as a blank space in a document the customer keeps. totals computes its own arithmetic from the line items — never ask a model for a sum, and never declare a field to hold one. Text blocks take **bold**, *italic* and "- " bullets and nothing else; anything richer renders as its own source. The letterhead (name, tax id, address, logo) comes from the tenant company profile, not from here.',
+        inputSchema: {
+          name: z.string().optional(),
+          slug: z.string().optional(),
+          description: z.string().nullable().optional(),
+          blocks: z.array(z.record(z.string(), z.unknown())).optional(),
+          fields: z.array(z.record(z.string(), z.unknown())).optional(),
+          style: z.record(z.string(), z.unknown()).optional(),
+          number_prefix: z.string().nullable().optional(),
+          next_number: ranged(NEXT_NUMBER_RANGE).optional(),
+          enabled: z.boolean().optional(),
+          requires_approval: z
+            .boolean()
+            .optional()
+            .describe(
+              "A person approves each document issued from this template before the customer gets it. Off by default.",
+            ),
+          approval_ttl_hours: ranged(
+            intRange(APPROVAL_TTL_HOURS.min, APPROVAL_TTL_HOURS.max),
+          )
+            .optional()
+            .describe(
+              "How long an approval request waits, in whole hours. Defaults to 24.",
+            ),
+          starter: z.string().optional(),
+          locale: z.enum(["pt-BR", "en-US"]).optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: DocumentTemplateWriteArgs, eff) =>
+        writeContent(await documentTemplateCreate(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "document_template_update",
+      {
+        description:
+          "Patch a document template; omitted fields keep their value. blocks/fields/style take the shapes document_template_schema publishes, and sending either blocks or fields re-validates BOTH — half the rules are about how the two refer to each other. Previews by rendering the result and changes NOTHING unless dry_run is false.",
+        inputSchema: {
+          document_template_id: z.string(),
+          name: z.string().optional(),
+          slug: z.string().optional(),
+          description: z.string().nullable().optional(),
+          blocks: z.array(z.record(z.string(), z.unknown())).optional(),
+          fields: z.array(z.record(z.string(), z.unknown())).optional(),
+          style: z.record(z.string(), z.unknown()).optional(),
+          number_prefix: z.string().nullable().optional(),
+          next_number: ranged(NEXT_NUMBER_RANGE).optional(),
+          enabled: z.boolean().optional(),
+          requires_approval: z
+            .boolean()
+            .optional()
+            .describe(
+              "A person approves each document issued from this template before the customer gets it. Off by default.",
+            ),
+          approval_ttl_hours: ranged(
+            intRange(APPROVAL_TTL_HOURS.min, APPROVAL_TTL_HOURS.max),
+          )
+            .optional()
+            .describe(
+              "How long an approval request waits, in whole hours. Defaults to 24.",
+            ),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: DocumentTemplateWriteArgs & { document_template_id: string },
+        eff,
+      ) => writeContent(await documentTemplateUpdate(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "document_template_delete",
+      {
+        description:
+          "Delete a document template. Previews the target and deletes NOTHING unless dry_run is false. Documents already issued from it keep their own frozen copy and stay readable.",
+        inputSchema: {
+          document_template_id: z.string(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: { document_template_id: string; dry_run?: boolean }, eff) =>
+        writeContent(await documentTemplateDelete(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
       "mcp_connection_create",
       {
         description:
@@ -1477,6 +2367,11 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           url: z.string().nullable().optional(),
           command: z.string().nullable().optional(),
           credential_ref: z.string().nullable().optional(),
+          headers: mcpHeadersArg
+            .optional()
+            .describe(
+              "Sent on tools/call only, not on discovery. Name -> text with HTTP tool context placeholders ({{contact_id}}, ...), empty when unknown, non-ASCII %-encoded. Refused on stdio and for the credential's header.",
+            ),
           enabled: z.boolean().optional(),
           dry_run: z.boolean().optional(),
         },
@@ -1488,6 +2383,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           url?: string | null;
           command?: string | null;
           credential_ref?: string | null;
+          headers?: Record<string, unknown>;
           enabled?: boolean;
           dry_run?: boolean;
         },
@@ -1509,6 +2405,11 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           url: z.string().nullable().optional(),
           command: z.string().nullable().optional(),
           credential_ref: z.string().nullable().optional(),
+          headers: mcpHeadersArg
+            .optional()
+            .describe(
+              "Replaces the whole map; rules as in mcp_connection_create.",
+            ),
           enabled: z.boolean().optional(),
           dry_run: z.boolean().optional(),
         },
@@ -1521,6 +2422,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           url?: string | null;
           command?: string | null;
           credential_ref?: string | null;
+          headers?: Record<string, unknown>;
           enabled?: boolean;
           dry_run?: boolean;
         },
@@ -1584,7 +2486,32 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "inbox_bind",
       {
         description:
-          "Bind an inbox to an agent (agent_id) or unbind it (agent_id null). Binding provisions/connects the agent's bot on Chatwoot. Previews current vs new and applies NOTHING unless dry_run is false.",
+          "Bind an inbox to an agent (agent_id) or unbind it (agent_id null). Binding provisions/connects the agent's bot on Chatwoot. Previews current vs new; replacing a bot we do not own needs replace_foreign_bot. Applies NOTHING unless dry_run is false.",
+        inputSchema: {
+          inbox_id: z.string(),
+          agent_id: z.string().nullable().optional(),
+          replace_foreign_bot: z.boolean().optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: {
+          inbox_id: string;
+          agent_id?: string | null;
+          replace_foreign_bot?: boolean;
+          dry_run?: boolean;
+        },
+        eff,
+      ) => writeContent(await inboxBind(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "inbox_bind_voice",
+      {
+        description:
+          "Bind a voice agent to an inbox's WhatsApp calls, or unbind it (agent_id null); the text agent stays. Calls ring only while the agent is enabled and in production. Previews; applies NOTHING unless dry_run is false.",
         inputSchema: {
           inbox_id: z.string(),
           agent_id: z.string().nullable().optional(),
@@ -1598,7 +2525,61 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           dry_run?: boolean;
         },
         eff,
-      ) => writeContent(await inboxBind(eff, args)),
+      ) => writeContent(await inboxBindVoice(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "inbox_observe",
+      {
+        description:
+          "Attach a MONITORING agent to an inbox as an observer: it receives every event and never answers, and the inbox keeps starting conversations open for whoever answers it. Provisions the agent's bot and attaches it on Chatwoot (needs the fazer.ai Chatwoot with agent bot observers). Previews and applies NOTHING unless dry_run is false.",
+        inputSchema: {
+          inbox_id: z.string(),
+          agent_id: z.string(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: { inbox_id: string; agent_id: string; dry_run?: boolean },
+        eff,
+      ) => writeContent(await inboxObserve(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "inbox_unobserve",
+      {
+        description:
+          "Detach an agent as an observer of an inbox (calls Chatwoot). Previews and applies NOTHING unless dry_run is false.",
+        inputSchema: {
+          inbox_id: z.string(),
+          agent_id: z.string(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: { inbox_id: string; agent_id: string; dry_run?: boolean },
+        eff,
+      ) => writeContent(await inboxUnobserve(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "inbox_remove",
+      {
+        description:
+          "Remove the LOCAL mirror of an inbox that was deleted in Chatwoot. Refused while the inbox still exists there. Previews whether Chatwoot says it is gone and applies NOTHING unless dry_run is false.",
+        inputSchema: {
+          inbox_id: z.string(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: { inbox_id: string; dry_run?: boolean }, eff) =>
+        writeContent(await inboxRemove(eff, args)),
     );
 
     registerTenantTool(
@@ -1623,7 +2604,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "inbox_reconcile",
       {
         description:
-          "Check every bound inbox's bot against Chatwoot and re-provision missing ones. Calls Chatwoot. Previews a note and acts ONLY when dry_run is false.",
+          "Report which bound inboxes have a live bot in Chatwoot and which do not, ONLY when dry_run is false. Calls Chatwoot; changes nothing. Repair one with inbox_reconnect.",
         inputSchema: { dry_run: z.boolean().optional() },
       },
       async (args: { dry_run?: boolean }, eff) =>
@@ -1707,6 +2688,22 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
+      "webhook_delivery_requeue",
+      {
+        description:
+          "Put a DEAD outbound webhook delivery back in the worker queue: status returns to PENDING and attempts resets to 0, so the full retry ladder runs again. Only DEAD is accepted — any other status is refused, naming it. Previews the row and changes NOTHING unless dry_run is false.",
+        inputSchema: {
+          delivery_id: z.string(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: { delivery_id: string; dry_run?: boolean }, eff) =>
+        writeContent(await webhookDeliveryRequeue(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
       "webhook_test",
       {
         description:
@@ -1723,13 +2720,16 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "alert_channel_create",
       {
         description:
-          "Create a flow-log alert channel (discord or generic webhook). url_ref is a vault entry NAME holding the FULL token-bearing destination URL (resolved server-side; never passed raw). secret_ref optionally holds an HMAC signing secret (vault NAME). min_level is info/warn/error; stages restrict which flow stages alert. Previews and creates NOTHING unless dry_run is false.",
+          "Create a flow-log alert channel (discord or generic webhook). Destination: url (the full token-bearing URL, write-only: never returned or audited, shown masked) or url_ref (a vault entry NAME holding it), exactly one. secret_ref optionally holds an HMAC signing secret (vault NAME). min_level is info/warn/error; stages restrict which flow stages alert; exclude_agent_ids never alert here (still logged). Previews and creates NOTHING unless dry_run is false.",
         inputSchema: {
           name: z.string(),
           type: z.enum(["discord", "webhook"]),
-          url_ref: z.string(),
+          url: z.string().optional(),
+          url_ref: z.string().optional(),
           min_level: z.enum(["info", "warn", "error"]).optional(),
           stages: z.array(z.string()).optional(),
+          exclude_events: z.array(z.string()).max(100).optional(),
+          exclude_agent_ids: z.array(z.string()).max(200).optional(),
           secret_ref: z.string().nullable().optional(),
           enabled: z.boolean().optional(),
           dry_run: z.boolean().optional(),
@@ -1739,9 +2739,12 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         args: {
           name: string;
           type: "discord" | "webhook";
-          url_ref: string;
+          url?: string;
+          url_ref?: string;
           min_level?: "info" | "warn" | "error";
           stages?: string[];
+          exclude_events?: string[];
+          exclude_agent_ids?: string[];
           secret_ref?: string | null;
           enabled?: boolean;
           dry_run?: boolean;
@@ -1756,14 +2759,17 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "alert_channel_update",
       {
         description:
-          "Update a flow-log alert channel. url_ref rotates the token-bearing URL (vault NAME; never raw, never in the diff). secret_ref is a vault NAME (null clears it). Previews and applies NOTHING unless dry_run is false.",
+          "Update a flow-log alert channel. url (write-only, shown masked) or url_ref (vault NAME), not both, rotates the destination. secret_ref is a vault NAME (null clears it). Previews and applies NOTHING unless dry_run is false.",
         inputSchema: {
           channel_id: z.string(),
           name: z.string().optional(),
           type: z.enum(["discord", "webhook"]).optional(),
+          url: z.string().optional(),
           url_ref: z.string().optional(),
           min_level: z.enum(["info", "warn", "error"]).optional(),
           stages: z.array(z.string()).optional(),
+          exclude_events: z.array(z.string()).max(100).optional(),
+          exclude_agent_ids: z.array(z.string()).max(200).optional(),
           secret_ref: z.string().nullable().optional(),
           enabled: z.boolean().optional(),
           dry_run: z.boolean().optional(),
@@ -1774,9 +2780,12 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           channel_id: string;
           name?: string;
           type?: "discord" | "webhook";
+          url?: string;
           url_ref?: string;
           min_level?: "info" | "warn" | "error";
           stages?: string[];
+          exclude_events?: string[];
+          exclude_agent_ids?: string[];
           secret_ref?: string | null;
           enabled?: boolean;
           dry_run?: boolean;
@@ -1804,10 +2813,23 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
+      "alert_channel_test",
+      {
+        description:
+          "Post a sample alert to an alert channel's EXTERNAL destination and return the outcome (ok/status/error/signed/enabled/durationMs). Works on a DISABLED channel, reporting that it is. Sends a real request; runs immediately; records nothing.",
+        inputSchema: { channel_id: z.string() },
+      },
+      async (args: { channel_id: string }, eff) =>
+        writeContent(await alertChannelTest(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
       "integration_create",
       {
         description:
-          "Instantiate an integration from the catalog (see integration_catalog). credential_ref/inbound_secret_ref are vault entry NAMES (resolved server-side). The inbound route token is a generated secret: it is NOT returned here — the response gives a console URL to reveal it. Previews and creates NOTHING unless dry_run is false.",
+          "Instantiate an integration from integration_catalog (its GENERIC entry also takes payment gateways). credential_ref/inbound_secret_ref are vault entry NAMES, resolved server-side. The inbound route token is not returned: the response gives a console URL to reveal it. Previews and creates NOTHING unless dry_run is false.",
         inputSchema: {
           catalog_type: z.string(),
           name: z.string(),
@@ -1842,7 +2864,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "integration_update",
       {
         description:
-          'Update an integration instance (name, enabled, config, credentials, inbound auth). credential_ref/inbound_secret_ref are vault entry NAMES (null clears). Previews a diff and applies NOTHING unless dry_run is false. The `config` shape depends on catalogType. GOOGLE_CALENDAR: {calendarIds(allowlist of calendar ids the agent may operate on; empty ⇒ ["primary"]), calendarLabels(map of id→friendly name), timeZone(IANA, e.g. America/Sao_Paulo), slotDurationMinutes, slotGranularityMinutes, appointmentReminders:{enabled,offsetsHours(array of hours-before-start, e.g. [24,1]),askConfirmationOnLast}}. GOOGLE_DRIVE: {folderId, folderName}.',
+          'Update an integration instance (name, enabled, config, credentials, inbound auth). credential_ref/inbound_secret_ref are vault entry NAMES (null clears). Previews a diff and applies NOTHING unless dry_run is false. The `config` shape depends on catalogType. GOOGLE_CALENDAR: {calendarIds(allowlist of calendar ids the agent may operate on; empty ⇒ the tools refuse until one is picked), blockingCalendarIds(calendars only RESPECTED by availability, never operated on, e.g. holidays/closures; EVERY event on them blocks slots; max 10, availability refuses beyond that), calendarLabels(id→name), timeZone(IANA), businessHoursId(the BusinessHours profile bounding bookable slots; empty ⇒ no time-of-day limit), slotDurationMinutes, slotGranularityMinutes, createMeetLink(default true: calendar_create_event asks Google for a Meet room and returns its meetLink; set false when the calendar is a pure busy-block), inviteCustomer("contact"|"agent"; absent ⇒ off), appointmentReminders:{enabled,offsetsHours(array of hours-before-start, e.g. [24,1]),askConfirmationOnLast}}. GOOGLE_DRIVE: {folderId, folderName}. GOOGLE_SHEETS: {spreadsheetId, sheetId(numeric tab gid)}.',
         inputSchema: {
           integration_id: z.string(),
           name: z.string().optional(),
@@ -1900,6 +2922,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           name: z.string(),
           description: z.string().optional(),
           embedding_model: z.string().optional(),
+          strip_contact_footers: z.boolean().optional(),
           dry_run: z.boolean().optional(),
         },
       },
@@ -1908,6 +2931,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           name: string;
           description?: string;
           embedding_model?: string;
+          strip_contact_footers?: boolean;
           dry_run?: boolean;
         },
         eff,
@@ -1920,13 +2944,14 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "knowledge_update",
       {
         description:
-          "Update a knowledge base (name, description, chunk_size, chunk_overlap). Previews a diff and applies NOTHING unless dry_run is false.",
+          "Update a knowledge base (name, description, chunk_size, chunk_overlap, strip_contact_footers). Previews a diff and applies NOTHING unless dry_run is false.",
         inputSchema: {
           knowledge_base_id: z.string(),
           name: z.string().optional(),
           description: z.string().nullable().optional(),
-          chunk_size: z.number().int().optional(),
-          chunk_overlap: z.number().int().optional(),
+          chunk_size: ranged(CHUNK_SIZE_RANGE).optional(),
+          chunk_overlap: ranged(CHUNK_OVERLAP_RANGE).optional(),
+          strip_contact_footers: z.boolean().optional(),
           dry_run: z.boolean().optional(),
         },
       },
@@ -1937,6 +2962,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           description?: string | null;
           chunk_size?: number;
           chunk_overlap?: number;
+          strip_contact_footers?: boolean;
           dry_run?: boolean;
         },
         eff,
@@ -2003,6 +3029,31 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
+      "knowledge_document_update",
+      {
+        description:
+          "Edit a document's title and/or text in place, keeping its id; a changed text or title is re-embedded. Previews and changes NOTHING unless dry_run is false.",
+        inputSchema: {
+          document_id: z.string(),
+          title: z.string().optional(),
+          text: z.string().optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: {
+          document_id: string;
+          title?: string;
+          text?: string;
+          dry_run?: boolean;
+        },
+        eff,
+      ) => writeContent(await knowledgeDocumentUpdate(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
       "knowledge_document_retry",
       {
         description:
@@ -2022,10 +3073,11 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "knowledge_reindex",
       {
         description:
-          "Bulk-index a knowledge base: re-queue every not-yet-indexed (UNINDEXED) document in one call — the 'index all' after an agent import. Set include_failed to also recover FAILED docs. If the tenant's embedding credential is unconfigured or its secret is not filled yet, nothing is queued and the result is `blocked` (with a fillAt deeplink for a pending credential) — fix that first, then re-run. Previews (counts + any block) and acts ONLY when dry_run is false.",
+          "Bulk-index a knowledge base: re-queue every not-yet-indexed (UNINDEXED) document in one call — the 'index all' after an agent import. Set include_failed to also recover FAILED docs, include_indexed to re-embed READY ones (a base indexed before titles entered the vectors). If the tenant's embedding credential is unconfigured or its secret is not filled yet, nothing is queued and the result is `blocked` (with a fillAt deeplink for a pending credential) — fix that first, then re-run. Previews (counts + any block) and acts ONLY when dry_run is false.",
         inputSchema: {
           knowledge_base_id: z.string(),
           include_failed: z.boolean().optional(),
+          include_indexed: z.boolean().optional(),
           dry_run: z.boolean().optional(),
         },
       },
@@ -2033,6 +3085,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         args: {
           knowledge_base_id: string;
           include_failed?: boolean;
+          include_indexed?: boolean;
           dry_run?: boolean;
         },
         eff,
@@ -2042,17 +3095,85 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
-      "knowledge_approve",
+      "knowledge_source_set",
       {
         description:
-          "Approve a pending knowledge suggestion: creates a document and queues embedding. Previews the item and acts ONLY when dry_run is false.",
+          'Mirror a Chatwoot help center portal into a knowledge base (kind "chatwoot_portal"): each published article becomes a document keyed by its article id, kept in sync. Documents without an external id are never touched. Replaces an existing source. Changes nothing unless dry_run is false.',
         inputSchema: {
-          approval_id: z.string(),
+          knowledge_base_id: z.string(),
+          kind: z.string(),
+          base_url: z.string(),
+          slug: z.string(),
+          locale: z.string(),
+          exclude_ids: z.array(ranged(CHATWOOT_ID_RANGE)).optional(),
+          interval_minutes: ranged(SYNC_INTERVAL_MINUTES).optional(),
           dry_run: z.boolean().optional(),
         },
       },
-      async (args: { approval_id: string; dry_run?: boolean }, eff) =>
-        writeContent(await knowledgeApprove(eff, args)),
+      async (
+        args: {
+          knowledge_base_id: string;
+          kind: string;
+          base_url: string;
+          slug: string;
+          locale: string;
+          exclude_ids?: number[];
+          interval_minutes?: number;
+          dry_run?: boolean;
+        },
+        eff,
+      ) => writeContent(await knowledgeSourceSet(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "knowledge_source_sync",
+      {
+        description:
+          "Sync a knowledge base against its portal now. Asynchronous: the outcome shows on the base's source state. Acts only when dry_run is false.",
+        inputSchema: {
+          knowledge_base_id: z.string(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: { knowledge_base_id: string; dry_run?: boolean }, eff) =>
+        writeContent(await knowledgeSourceSync(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "knowledge_source_remove",
+      {
+        description:
+          "Stop syncing a knowledge base from its portal. The synced documents stay, and a source set again readopts them. Changes nothing unless dry_run is false.",
+        inputSchema: {
+          knowledge_base_id: z.string(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: { knowledge_base_id: string; dry_run?: boolean }, eff) =>
+        writeContent(await knowledgeSourceRemove(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "knowledge_approve",
+      {
+        description:
+          "Approve a pending knowledge suggestion: creates a document and queues embedding, or replaces the document the reviewer named unless as_new is true. Previews the item and acts ONLY when dry_run is false.",
+        inputSchema: {
+          approval_id: z.string(),
+          as_new: z.boolean().optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: { approval_id: string; as_new?: boolean; dry_run?: boolean },
+        eff,
+      ) => writeContent(await knowledgeApprove(eff, args)),
     );
 
     registerTenantTool(
@@ -2061,14 +3182,33 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "knowledge_reject",
       {
         description:
-          "Reject a pending knowledge suggestion. Previews the item and acts ONLY when dry_run is false.",
+          "Reject a pending knowledge suggestion, with an optional reason the reviewer of later suggestions reads. Previews the item and acts ONLY when dry_run is false.",
+        inputSchema: {
+          approval_id: z.string(),
+          reason: z.string().max(1000).optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: { approval_id: string; reason?: string; dry_run?: boolean },
+        eff,
+      ) => writeContent(await knowledgeReject(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "knowledge_requeue",
+      {
+        description:
+          "Send a suggestion the reviewer discarded to the pending list. Previews the item and acts ONLY when dry_run is false.",
         inputSchema: {
           approval_id: z.string(),
           dry_run: z.boolean().optional(),
         },
       },
       async (args: { approval_id: string; dry_run?: boolean }, eff) =>
-        writeContent(await knowledgeReject(eff, args)),
+        writeContent(await knowledgeRequeue(eff, args)),
     );
 
     registerTenantTool(
@@ -2106,14 +3246,14 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "experiment_create",
       {
         description:
-          "Create an A/B prompt experiment. variants is an array of { key, weight?, system_prompt? }. agent_id optionally scopes it. Previews and creates NOTHING unless dry_run is false.",
+          "Create an A/B prompt experiment. variants is an array of { key, weight?, system_prompt? }. agent_id is required: a variant resolves for one agent. Previews and creates NOTHING unless dry_run is false.",
         inputSchema: {
           name: z.string(),
-          agent_id: z.string().nullable().optional(),
+          agent_id: z.string(),
           variants: z.array(
             z.object({
               key: z.string(),
-              weight: z.number().optional(),
+              weight: ranged(EXPERIMENT_WEIGHT_RANGE).optional(),
               system_prompt: z.string().optional(),
             }),
           ),
@@ -2147,12 +3287,12 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         inputSchema: {
           experiment_id: z.string(),
           name: z.string().optional(),
-          agent_id: z.string().nullable().optional(),
+          agent_id: z.string().optional(),
           variants: z
             .array(
               z.object({
                 key: z.string(),
-                weight: z.number().optional(),
+                weight: ranged(EXPERIMENT_WEIGHT_RANGE).optional(),
                 system_prompt: z.string().optional(),
               }),
             )
@@ -2200,16 +3340,29 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "business_hours_create",
       {
         description:
-          "Create a business-hours profile. windows is an array of { day (0-6), start (HH:mm), end (HH:mm) }. Previews and creates NOTHING unless dry_run is false.",
+          "Create a business-hours profile. windows is an array of { day (0-6), start (HH:mm), end (HH:mm) }. exceptions is an array of date overrides that REPLACE the weekly grid on the dates they match: { date (YYYY-MM-DD), dateEnd (optional, inclusive span end), recurring (optional, matches the same month-day every year), label, ranges (array of { start, end }; empty = closed all day) }. Previews and creates NOTHING unless dry_run is false.",
         inputSchema: {
           name: z.string(),
           timezone: z.string().optional(),
           windows: z
             .array(
               z.object({
-                day: z.number().int(),
+                day: ranged(WEEKDAY_RANGE),
                 start: z.string(),
                 end: z.string(),
+              }),
+            )
+            .optional(),
+          exceptions: z
+            .array(
+              z.object({
+                date: z.string(),
+                dateEnd: z.string().optional(),
+                recurring: z.boolean().optional(),
+                label: z.string().optional(),
+                ranges: z.array(
+                  z.object({ start: z.string(), end: z.string() }),
+                ),
               }),
             )
             .optional(),
@@ -2221,6 +3374,13 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           name: string;
           timezone?: string;
           windows?: Array<{ day: number; start: string; end: string }>;
+          exceptions?: Array<{
+            date: string;
+            dateEnd?: string;
+            recurring?: boolean;
+            label?: string;
+            ranges: Array<{ start: string; end: string }>;
+          }>;
           dry_run?: boolean;
         },
         eff,
@@ -2233,7 +3393,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "business_hours_update",
       {
         description:
-          "Update a business-hours profile (name, timezone, windows). Previews a diff and applies NOTHING unless dry_run is false.",
+          "Update a business-hours profile (name, timezone, windows, exceptions). exceptions is an array of date overrides that REPLACE the weekly grid on the dates they match: { date (YYYY-MM-DD), dateEnd (optional, inclusive span end), recurring (optional, matches the same month-day every year), label, ranges (array of { start, end }; empty = closed all day) }. Previews a diff and applies NOTHING unless dry_run is false.",
         inputSchema: {
           business_hours_id: z.string(),
           name: z.string().optional(),
@@ -2241,9 +3401,22 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           windows: z
             .array(
               z.object({
-                day: z.number().int(),
+                day: ranged(WEEKDAY_RANGE),
                 start: z.string(),
                 end: z.string(),
+              }),
+            )
+            .optional(),
+          exceptions: z
+            .array(
+              z.object({
+                date: z.string(),
+                dateEnd: z.string().optional(),
+                recurring: z.boolean().optional(),
+                label: z.string().optional(),
+                ranges: z.array(
+                  z.object({ start: z.string(), end: z.string() }),
+                ),
               }),
             )
             .optional(),
@@ -2256,6 +3429,13 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
           name?: string;
           timezone?: string;
           windows?: Array<{ day: number; start: string; end: string }>;
+          exceptions?: Array<{
+            date: string;
+            dateEnd?: string;
+            recurring?: boolean;
+            label?: string;
+            ranges: Array<{ start: string; end: string }>;
+          }>;
           dry_run?: boolean;
         },
         eff,
@@ -2284,7 +3464,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "tenant_settings_update",
       {
         description:
-          "Update the tenant's embedding and/or Langfuse settings. credential_ref values are vault entry NAMES (resolved server-side; null clears). embedding accepts { credential_ref }; langfuse accepts { enabled, credential_ref, send_content, debug }. debug attaches the full tool schemas to every trace (heavy; tool names are always sent). Previews and applies NOTHING unless dry_run is false.",
+          "Update the tenant's embedding and/or Langfuse settings. credential_ref values are vault entry NAMES (resolved server-side; null clears). debug attaches the full tool schemas to every trace (heavy; tool names are always sent). sample_rate is the share of turns traced, each whole or not at all; null follows LANGFUSE_SAMPLE_RATE. Previews and applies NOTHING unless dry_run is false.",
         inputSchema: {
           embedding: z
             .object({ credential_ref: z.string().nullable().optional() })
@@ -2295,8 +3475,37 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
               credential_ref: z.string().nullable().optional(),
               send_content: z.boolean().optional(),
               debug: z.boolean().optional(),
+              sample_rate: ranged(LANGFUSE_SAMPLE_RATE_RANGE)
+                .nullable()
+                .optional(),
             })
             .optional(),
+          price_overrides: z
+            .array(
+              z.object({
+                provider: z.string(),
+                model: z.string(),
+                input: ranged(PRICE_RATE_RANGE),
+                output: ranged(PRICE_RATE_RANGE),
+                cached_input: ranged(PRICE_RATE_RANGE).optional(),
+                cache_write: ranged(PRICE_RATE_RANGE).optional(),
+              }),
+            )
+            .max(PRICE_OVERRIDES_MAX)
+            .optional()
+            .describe("USD per 1M tokens; replaces the saved list"),
+          approval_link: z
+            .object({
+              mode: z.enum(APPROVAL_LINK_MODES),
+              url_template: z
+                .string()
+                .max(APPROVAL_LINK_TEMPLATE_MAX)
+                .optional(),
+            })
+            .optional()
+            .describe(
+              "Link in approval notes: console (default), custom (url_template, http(s) with {id}; empty = console; absent keeps the saved one) or none",
+            ),
           dry_run: z.boolean().optional(),
         },
       },
@@ -2308,11 +3517,164 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
             credential_ref?: string | null;
             send_content?: boolean;
             debug?: boolean;
+            sample_rate?: number | null;
           };
+          price_overrides?: McpPriceOverride[];
+          approval_link?: McpApprovalLink;
           dry_run?: boolean;
         },
         eff,
       ) => writeContent(await tenantSettingsUpdate(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "proactive_breaker_set",
+      {
+        description:
+          "Set the account-wide proactive breaker: mode auto, fixed (needs limit, per 24h) or off. Does not reopen a tripped breaker. Previews unless dry_run is false.",
+        inputSchema: {
+          mode: z.enum(["auto", "fixed", "off"]).optional(),
+          limit: ranged(FIXED_LIMIT_RANGE).nullable().optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: {
+          mode?: "auto" | "fixed" | "off";
+          limit?: number | null;
+          dry_run?: boolean;
+        },
+        eff,
+      ) => writeContent(await proactiveBreakerSet(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "proactive_breaker_resume",
+      {
+        description:
+          "Resume proactive messages after the breaker tripped; the count restarts from zero. Previews unless dry_run is false.",
+        inputSchema: { dry_run: z.boolean().optional() },
+      },
+      async (args: { dry_run?: boolean }, eff) =>
+        writeContent(await proactiveBreakerResume(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "occurrences_set",
+      {
+        description:
+          "Set an occurrence monitor (without monitor_id, the first, created if none); fields and inboxIds replace their lists. Switching on needs inboxIds, model and reasonField; without referenceField the concentration flag is off. Previews unless dry_run is false.",
+        strict: true,
+        inputSchema: {
+          monitor_id: monitorIdArg,
+          enabled: z.boolean().optional(),
+          inboxIds: z.array(z.string()).max(INBOXES_MAX).optional(),
+          fields: z.array(occurrenceFieldSchema).max(FIELDS_MAX).optional(),
+          reasonField: z.string().nullable().optional(),
+          referenceField: z.string().nullable().optional(),
+          cadenceMinutes: ranged(CADENCE_MINUTES_RANGE).optional(),
+          consolidationMinutes: ranged(CONSOLIDATION_MINUTES_RANGE).optional(),
+          newMinConversations: ranged(NEW_MIN_CONVERSATIONS_RANGE).optional(),
+          windowMinutes: ranged(WINDOW_MINUTES_RANGE).optional(),
+          previousDays: ranged(PREVIOUS_DAYS_RANGE).optional(),
+          aboveUsualRatio: ranged(ABOVE_USUAL_RATIO_RANGE).optional(),
+          concentrationShare: ranged(CONCENTRATION_SHARE_RANGE).optional(),
+          flagHoldMinutes: ranged(FLAG_HOLD_MINUTES_RANGE).optional(),
+          newWithinMinutes: ranged(NEW_WITHIN_MINUTES_RANGE).optional(),
+          model: occurrenceModelSchema.nullable().optional(),
+          businessContext: z.string().max(BUSINESS_CONTEXT_MAX).optional(),
+          criticalSubjects: z
+            .array(z.string().max(CRITICAL_SUBJECT_MAX))
+            .max(CRITICAL_SUBJECTS_MAX)
+            .optional(),
+          recoverMedia: z.boolean().optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: {
+          monitor_id?: string;
+          enabled?: boolean;
+          inboxIds?: string[];
+          fields?: OccurrenceField[];
+          reasonField?: string | null;
+          referenceField?: string | null;
+          cadenceMinutes?: number;
+          consolidationMinutes?: number;
+          newMinConversations?: number;
+          windowMinutes?: number;
+          previousDays?: number;
+          aboveUsualRatio?: number;
+          concentrationShare?: number;
+          flagHoldMinutes?: number;
+          newWithinMinutes?: number;
+          model?: OccurrenceModel | null;
+          businessContext?: string;
+          criticalSubjects?: string[];
+          recoverMedia?: boolean;
+          dry_run?: boolean;
+        },
+        eff,
+      ) => writeContent(await occurrencesSet(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "occurrence_monitor_create",
+      {
+        description: `Create an occurrence monitor, off; duplicate_of copies that one's configuration, with no inboxes. At most ${MONITORS_MAX}. Previews unless dry_run is false.`,
+        inputSchema: {
+          name: z.string().max(MONITOR_NAME_MAX).optional(),
+          duplicate_of: monitorIdArg,
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: { name?: string; duplicate_of?: string; dry_run?: boolean },
+        eff,
+      ) => writeContent(await occurrenceMonitorCreate(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "occurrence_monitor_update",
+      {
+        description:
+          "Rename an occurrence monitor. Previews unless dry_run is false.",
+        inputSchema: {
+          monitor_id: z.string(),
+          name: z.string().max(MONITOR_NAME_MAX),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: { monitor_id: string; name: string; dry_run?: boolean },
+        eff,
+      ) => writeContent(await occurrenceMonitorUpdate(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "occurrence_monitor_delete",
+      {
+        description:
+          "Delete an occurrence monitor and what it read; the preview counts it. Previews unless dry_run is false.",
+        inputSchema: {
+          monitor_id: z.string(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: { monitor_id: string; dry_run?: boolean }, eff) =>
+        writeContent(await occurrenceMonitorDelete(eff, args)),
     );
 
     registerTenantTool(
@@ -2367,38 +3729,13 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
-      "conversation_reply",
-      {
-        description:
-          "Reply in a conversation. dry_run (default) previews the EXACT text that would be sent; with dry_run false it sends a real message to the customer (private true posts an internal note instead). Not reversible.",
-        inputSchema: {
-          conversation_id: z.string(),
-          content: z.string(),
-          private: z.boolean().optional(),
-          dry_run: z.boolean().optional(),
-        },
-      },
-      async (
-        args: {
-          conversation_id: string;
-          content: string;
-          private?: boolean;
-          dry_run?: boolean;
-        },
-        eff,
-      ) => writeContent(await conversationReply(eff, args)),
-    );
-
-    registerTenantTool(
-      server,
-      principal,
       "conversation_handoff",
       {
         description:
           "Hand a conversation off to a human (optionally assignee_id; status → open, bot stops). Calls Chatwoot. Previews and acts ONLY when dry_run is false.",
         inputSchema: {
           conversation_id: z.string(),
-          assignee_id: z.number().int().nullable().optional(),
+          assignee_id: ranged(CHATWOOT_ID_RANGE).nullable().optional(),
           dry_run: z.boolean().optional(),
         },
       },
@@ -2418,7 +3755,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "conversation_return",
       {
         description:
-          "Return a conversation to the bot (unassign human, status → pending). Calls Chatwoot. Previews and acts ONLY when dry_run is false.",
+          "Hand a conversation to its inbox's bot (status → pending). Calls Chatwoot. Previews and acts ONLY when dry_run is false.",
         inputSchema: {
           conversation_id: z.string(),
           dry_run: z.boolean().optional(),
@@ -2454,6 +3791,22 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
     registerTenantTool(
       server,
       principal,
+      "conversation_decisions_test",
+      {
+        description:
+          "Dry-run a decisions observer's saved questions and rules on this conversation: answers and the rules that would fire. One paid classification, billed as the playground.",
+        inputSchema: {
+          conversation_id: z.string(),
+          agent_id: z.string(),
+        },
+      },
+      async (args: { conversation_id: string; agent_id: string }, eff) =>
+        writeContent(await conversationDecisionsTest(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
       "conversation_reengage",
       {
         description:
@@ -2475,13 +3828,16 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "branding_set",
       {
         description:
-          "Set the GLOBAL app identity (SUPER_ADMIN token only). Previews a diff and applies NOTHING unless dry_run is false. brand_name is the white-label display name (title + auth footer; null = default). color_mode SIMPLE uses brand_color (a #rrggbb hex); ADVANCED uses the tokens_light/tokens_dark maps. Logo and favicon are uploaded via branding_asset_set (or cropped in the UI at /admin/branding).",
+          "Set the GLOBAL app identity (SUPER_ADMIN token only). Previews a diff and applies NOTHING unless dry_run is false. brand_name is the white-label display name (title + auth footer; null = default). color_mode SIMPLE uses brand_color (a #rrggbb hex); ADVANCED uses the tokens_light/tokens_dark maps. site_url (absolute http(s) URL) and support_email replace the sidebar-footer defaults (null/empty = back to the default); hide_github_link is a boolean — true removes the footer GitHub entry, false restores it. Assets are uploaded via branding_asset_set (or cropped in the UI at /admin/branding).",
         inputSchema: {
           brand_name: z.string().nullable().optional(),
           color_mode: z.enum(["SIMPLE", "ADVANCED"]).optional(),
           brand_color: z.string().nullable().optional(),
           tokens_light: z.record(z.string(), z.unknown()).optional(),
           tokens_dark: z.record(z.string(), z.unknown()).optional(),
+          site_url: z.string().nullable().optional(),
+          support_email: z.string().nullable().optional(),
+          hide_github_link: z.boolean().optional(),
           dry_run: z.boolean().optional(),
         },
       },
@@ -2491,6 +3847,9 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         brand_color?: string | null;
         tokens_light?: Record<string, unknown>;
         tokens_dark?: Record<string, unknown>;
+        site_url?: string | null;
+        support_email?: string | null;
+        hide_github_link?: boolean;
         dry_run?: boolean;
       }) => writeContent(await brandingSet(principal, args)),
     );
@@ -2499,9 +3858,9 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "branding_asset_set",
       {
         description:
-          'Upload a GLOBAL branding asset — a logo or favicon image (SUPER_ADMIN token only). kind is "logo" or "favicon"; variant is "dark" or "light" (one variant is enough — the app falls back to the other per theme). content_base64 is the raw image bytes, base64-encoded (a data: URL prefix is tolerated); mime is one of image/png, image/jpeg, image/webp, image/svg+xml, image/x-icon. Per-kind size caps apply (logo 1 MB, favicon 512 KB). Previews metadata and writes NOTHING unless dry_run is false. Cropping/preview is in the UI at /admin/branding.',
+          'Upload a GLOBAL branding asset — a logo, favicon or mark image (SUPER_ADMIN token only). kind is "logo", "favicon" or "mark" (collapsed-sidebar icon); variant is "dark" or "light" (one variant is enough — the app falls back to the other per theme). content_base64 is the raw image bytes, base64-encoded (a data: URL prefix is tolerated); mime is one of image/png, image/jpeg, image/webp, image/svg+xml, image/x-icon. Per-kind size caps apply (logo 1 MB, favicon and mark 512 KB). Previews metadata and writes NOTHING unless dry_run is false. Cropping/preview is in the UI at /admin/branding.',
         inputSchema: {
-          kind: z.enum(["logo", "favicon"]),
+          kind: z.enum(["logo", "favicon", "mark"]),
           variant: z.enum(["dark", "light"]),
           content_base64: z.string(),
           mime: z.string(),
@@ -2509,7 +3868,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         },
       },
       async (args: {
-        kind: "logo" | "favicon";
+        kind: "logo" | "favicon" | "mark";
         variant: "dark" | "light";
         content_base64: string;
         mime: string;
@@ -2531,6 +3890,20 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         inputSchema: {
           base_url: z.string(),
           admin_token: z.string(),
+          webhook_base_url: z
+            .string()
+            .nullable()
+            .optional()
+            .describe(
+              "The base this Chatwoot calls the agents on (each bot's webhook). Omit or null for PUBLIC_URL; the agents' private address when the Chatwoot reaches them on a private network.",
+            ),
+          public_url: z
+            .string()
+            .nullable()
+            .optional()
+            .describe(
+              "The address people open this Chatwoot on, for the links in the console and case notes. Omit or null for base_url.",
+            ),
           dry_run: z.boolean().optional(),
         },
       },
@@ -2538,10 +3911,39 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         args: {
           base_url: string;
           admin_token: string;
+          webhook_base_url?: string | null;
+          public_url?: string | null;
           dry_run?: boolean;
         },
         eff,
       ) => writeContent(await deploymentConnect(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "deployment_update",
+      {
+        description:
+          "Edit the Chatwoot connection. base_url moves it to a new address of the same Chatwoot (a domain change): verified with the token (admin_token when sent, else the saved one) to be the same user with every connected account under its id, refused otherwise with nothing written; Agent Bots keep their webhook. admin_token replaces the shared token. And the two optional addresses: webhook_base_url (the base this Chatwoot calls the agents on; null for PUBLIC_URL) and public_url (the address people open this Chatwoot on, for links; null for base_url). A new webhook base moves the deployment's live bots onto it. Previews and applies NOTHING unless dry_run is false.",
+        inputSchema: {
+          base_url: z.string().optional(),
+          admin_token: z.string().optional(),
+          webhook_base_url: z.string().nullable().optional(),
+          public_url: z.string().nullable().optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: {
+          base_url?: string;
+          admin_token?: string;
+          webhook_base_url?: string | null;
+          public_url?: string | null;
+          dry_run?: boolean;
+        },
+        eff,
+      ) => writeContent(await deploymentUpdate(eff, args)),
     );
 
     registerTenantTool(
@@ -2621,6 +4023,142 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       },
       async (args: { base_url: string; admin_token: string }, eff) =>
         writeContent(await instanceListAccounts(eff, args)),
+    );
+
+    // ── fleet: the instance's own load and its alert channels (SUPER_ADMIN only) ──
+
+    server.registerTool(
+      "instance_health_get",
+      {
+        description:
+          "Read the instance's own load: every signal (scheduler queue age per lane, model permit waiters, debounce lane, ingress lag, event-loop delay, pending Chatwoot deliveries, pool waiters, lock timeouts, how long the follow-up sweep furthest behind has gone without completing a pass, and per job kind deleted on completion its completions and failures per minute and how long its due jobs have gone without a completion) with its last value, the last hour sampled every 5 s, its threshold (\"above X for Y seconds\") and whether it is firing, plus each signal's default. `schedulerThroughput` reads each of those kinds as idle, draining or stuck; `followUpSweeps` lists every tenant's follow-up sweep with the time since its last completed pass and whether that is above the `followup_sweep_stalled_ms` threshold. In memory: a restart starts the history empty. SUPER_ADMIN only.",
+        inputSchema: {},
+      },
+      async () => writeContent(await instanceHealthGet(principal)),
+    );
+
+    server.registerTool(
+      "instance_database_get",
+      {
+        description:
+          "Read the instance's database figures, the same as the console's Admin → Database screen: the two statement signals (statement_timeouts_per_min, statement_mean_budget_pct) with value, threshold and state (ok, firing, stale, muted, no_data); `driftFloor`, the statements statement_mean_budget_pct did not count over the last hour for having fewer than `minCalls` calls though their mean share is larger than its value (each with calls, mean and share), so the value is not read as covering them; pg_stat_statements deltas over a window (top statements by total and by mean time, with calls, rows, the mean as a share of DB_TX_TIMEOUT_MS and a mean-time series; or, when the extension is missing, how to enable it), the statements that hit their statement_timeout with the work that ran them, the tenant scope and budget, and the EXPLAIN plan captured under that scope, the size of the database's tables and their growth, per table size, growth, tuples, dead-row ratio, whether autovacuum is overdue and vacuum times, never-scanned indexes, and the tables read most by sequential scan. Statement texts come normalized ($N for values). Read-only: nothing here runs SQL you pass. SUPER_ADMIN only.",
+        inputSchema: {
+          window: z
+            .enum(["1h", "24h", "7d"])
+            .optional()
+            .describe("The window the statement figures cover. Default 1h."),
+        },
+      },
+      async (args: { window?: "1h" | "24h" | "7d" }) =>
+        writeContent(await instanceDatabaseGet(principal, args)),
+    );
+
+    server.registerTool(
+      "instance_alert_channel_list",
+      {
+        description:
+          "List the instance's alert channels (not a tenant's): url masked, secret never shown; a channel with urlMasked null has no URL yet (set it with instance_alert_channel_update or in the console). SUPER_ADMIN only.",
+        inputSchema: {},
+      },
+      async () => writeContent(await instanceAlertChannelList(principal)),
+    );
+
+    server.registerTool(
+      "instance_alert_channel_create",
+      {
+        description:
+          "Create an instance alert channel (Discord or webhook). url (destination) and secret (optional HMAC signing secret) are write-only: never returned or audited, the URL shown masked. With url it is created enabled unless enabled is false; without, disabled, and fillAt is a console link to set the URL. Previews and creates NOTHING unless dry_run is false. SUPER_ADMIN only.",
+        inputSchema: {
+          name: z.string(),
+          type: z.enum(["discord", "webhook"]),
+          signals: z.array(z.string()).optional(),
+          url: z.string().optional(),
+          secret: z.string().optional(),
+          enabled: z.boolean().optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: {
+        name: string;
+        type: "discord" | "webhook";
+        signals?: string[];
+        url?: string;
+        secret?: string;
+        enabled?: boolean;
+        dry_run?: boolean;
+      }) => writeContent(await instanceAlertChannelCreate(principal, args)),
+    );
+
+    server.registerTool(
+      "instance_alert_channel_update",
+      {
+        description:
+          "Rename, enable/disable, change the signal allowlist (empty = all signals), or set url and secret (null clears it; both write-only, shown masked) of an instance alert channel. Previews and applies NOTHING unless dry_run is false. SUPER_ADMIN only.",
+        inputSchema: {
+          id: z.string(),
+          name: z.string().optional(),
+          signals: z.array(z.string()).optional(),
+          url: z.string().optional(),
+          secret: z.string().nullable().optional(),
+          enabled: z.boolean().optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: {
+        id: string;
+        name?: string;
+        signals?: string[];
+        url?: string;
+        secret?: string | null;
+        enabled?: boolean;
+        dry_run?: boolean;
+      }) => writeContent(await instanceAlertChannelUpdate(principal, args)),
+    );
+
+    server.registerTool(
+      "instance_alert_channel_delete",
+      {
+        description:
+          "Delete an instance alert channel. Previews and deletes NOTHING unless dry_run is false. SUPER_ADMIN only.",
+        inputSchema: { id: z.string(), dry_run: z.boolean().optional() },
+      },
+      async (args: { id: string; dry_run?: boolean }) =>
+        writeContent(await instanceAlertChannelDelete(principal, args)),
+    );
+
+    server.registerTool(
+      "instance_alert_channel_test",
+      {
+        description:
+          "Post a sample alert to an instance alert channel through the same send a real alert takes, and return the outcome. Writes no delivery. SUPER_ADMIN only.",
+        inputSchema: { id: z.string() },
+      },
+      async (args: { id: string }) =>
+        writeContent(await instanceAlertChannelTest(principal, args)),
+    );
+
+    server.registerTool(
+      "instance_threshold_set",
+      {
+        description:
+          "Set one instance signal's threshold (in the signal's unit) and duration_seconds (how long above before it alerts; 0 = first sample), or enabled=false to never alert on it; reset=true returns it to the default. Previews and applies NOTHING unless dry_run is false. SUPER_ADMIN only.",
+        inputSchema: {
+          signal: z.string(),
+          threshold: z.number().min(0).optional(),
+          duration_seconds: z.number().int().min(0).max(3600).optional(),
+          enabled: z.boolean().optional(),
+          reset: z.boolean().optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (args: {
+        signal: string;
+        threshold?: number;
+        duration_seconds?: number;
+        enabled?: boolean;
+        reset?: boolean;
+        dry_run?: boolean;
+      }) => writeContent(await instanceThresholdSet(principal, args)),
     );
 
     // ── fleet: tenants across the whole instance (cross-tenant; SUPER_ADMIN only) ──

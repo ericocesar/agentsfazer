@@ -1,12 +1,14 @@
 import type { PrismaClient } from "@/../generated/prisma/client";
 import basePrisma from "@/api/lib/prisma";
+import { isElevenLabsMediaUrl } from "@/lib/elevenlabs-media";
 import { AppError } from "@/lib/errors";
 import { assertSafeOutboundUrl as defaultAssertSafeOutboundUrl } from "@/lib/ssrf";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
+import { readProviderJson } from "@/modules/models/provider-listing";
 import {
   isVaultIdRef,
   resolveVaultRefByName,
-  tryResolveVaultEntry,
+  tryResolveApiKeyEntry,
 } from "@/modules/vault/service";
 import { TTS_PROVIDER_NAMES } from "./providers";
 
@@ -18,6 +20,19 @@ import { TTS_PROVIDER_NAMES } from "./providers";
 export interface TtsListItem {
   id: string;
   label?: string;
+  // A short sample of the voice the console can play beside the option (ElevenLabs' `preview_url`).
+  previewUrl?: string;
+  // The same voice speaking each language it is verified in, so the console can play the sample in
+  // the operator's language instead of the general one (usually English).
+  languageSamples?: TtsLanguageSample[];
+}
+
+export interface TtsLanguageSample {
+  // ISO 639-1, as ElevenLabs reports it ("pt").
+  language: string;
+  // BCP 47 when ElevenLabs gives one ("pt-BR"), so Brazilian and European Portuguese stay apart.
+  locale?: string;
+  url: string;
 }
 
 export type TtsListKind = "voices" | "models";
@@ -37,15 +52,10 @@ const OPENAI_VOICES = [
 ];
 const OPENAI_MODELS = ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"];
 
-// OpenRouter's audio API (launched 2026-05-01) DOES expose a live catalog (GET
-// /models?output_modalities=speech, each entry carrying a `supported_voices` array), but voices are
-// scoped per model and this function isn't passed the currently-selected model — wiring true live
-// listing needs that extra parameter. Until then: curated, verified live against the real catalog
-// (no openai/* entries exist here, unlike chat/vision/transcription) AND against a real
-// /audio/speech call (confirms the model/voice/response_format combination actually works — see
-// providers.ts on why kokoro, not the also-real gemini TTS, is the default). Voices are the default
-// model's `supported_voices`; picking a different model needs different voices (combobox "use
-// custom" covers it).
+// OpenRouter exposes a live speech catalog, but voices are scoped per model and this function is not
+// given the selected model, so the list is curated and verified against a real /audio/speech call.
+// Voices are the default model's (see providers.ts for why kokoro); another model needs other
+// voices, which the combobox's "use custom" covers.
 const OPENROUTER_VOICES = [
   "af_alloy",
   "af_bella",
@@ -72,16 +82,17 @@ async function resolveApiKey(
   credentialRef: string,
 ): Promise<string | null> {
   // credentialRef can be a vault entry NAME (stored by older agent configs) or a vault:<id> ref.
-  // Names must be resolved to vault:<id> first — tryResolveVaultEntry expects the ref format.
+  // Names must be resolved to vault:<id> first — tryResolveApiKeyEntry expects the ref format.
   const ref = isVaultIdRef(credentialRef)
     ? credentialRef
     : await resolveNameToRef(base, ctx, credentialRef);
   if (!ref) return null;
   const entry = await runScopedOn(base, ctx, (db) =>
-    tryResolveVaultEntry<unknown>(db, ref),
+    tryResolveApiKeyEntry(db, ref),
   );
-  if (!entry) return null;
-  return typeof entry.secret === "string" ? entry.secret : null;
+  // NOTE: One null for three states, on purpose: the picker lists what it can, and an unusable credential
+  // yields the same empty list as a missing one. The `state` split serves the runtime's log lines.
+  return entry.state === "ok" ? entry.secret : null;
 }
 
 async function resolveNameToRef(
@@ -116,9 +127,10 @@ export async function listTtsOptions(
 
   if (!TTS_PROVIDER_NAMES.includes(provider)) {
     throw new AppError(
-      `unknown TTS provider: ${provider}`,
+      `unknown tts provider: ${provider}`,
       400,
       "errors.unknownProvider",
+      { capability: "tts", provider },
     );
   }
 
@@ -141,17 +153,20 @@ export async function listTtsOptions(
 
   if (!credentialRef) {
     throw new AppError(
-      "credentialRef is required to list ElevenLabs options",
+      "A credential is required to list provider models.",
       400,
       "errors.credentialRequired",
     );
   }
   const apiKey = await resolveKey(base, ctx, credentialRef);
   if (!apiKey) {
+    // NOTE: the sentence names three possibilities and picks none, because the resolver returns `null`
+    // for all three (no entry, no secret, or a multi-field credential) and naming one would invent a
+    // cause. Telling them apart would need a read-back on the failure path.
     throw new AppError(
-      "credential not found or invalid",
+      "credential did not resolve to an API key",
       400,
-      "errors.credentialRequired",
+      "errors.credentialNotUsable",
     );
   }
 
@@ -172,23 +187,35 @@ export async function listTtsOptions(
         `ElevenLabs ${kind} endpoint returned ${res.status}`,
         502,
         "errors.providerModelsFailed",
+        { provider, status: res.status },
       );
     }
-    const json = (await res.json()) as unknown;
+    const json = await readProviderJson(res, provider);
     if (kind === "voices") {
       const voices = (json as { voices?: unknown[] }).voices;
       if (!Array.isArray(voices)) {
         throw new AppError(
           "unexpected ElevenLabs voices response",
           502,
-          "errors.providerModelsFailed",
+          "errors.providerListUnexpectedResponse",
+          { provider },
         );
       }
       return voices
-        .map((v) => v as { voice_id?: unknown; name?: unknown })
+        .map(
+          (v) =>
+            v as {
+              voice_id?: unknown;
+              name?: unknown;
+              preview_url?: unknown;
+              verified_languages?: unknown;
+            } | null,
+        )
         .map((v) => ({
-          id: typeof v.voice_id === "string" ? v.voice_id : "",
-          label: typeof v.name === "string" ? v.name : undefined,
+          id: typeof v?.voice_id === "string" ? v.voice_id : "",
+          label: typeof v?.name === "string" ? v.name : undefined,
+          previewUrl: playableSampleOrUndefined(v?.preview_url),
+          languageSamples: languageSamplesOf(v?.verified_languages),
         }))
         .filter((v) => v.id.length > 0);
     }
@@ -200,7 +227,8 @@ export async function listTtsOptions(
       throw new AppError(
         "unexpected ElevenLabs models response",
         502,
-        "errors.providerModelsFailed",
+        "errors.providerListUnexpectedResponse",
+        { provider },
       );
     }
     return arr
@@ -210,20 +238,56 @@ export async function listTtsOptions(
             model_id?: unknown;
             name?: unknown;
             can_do_text_to_speech?: unknown;
-          },
+          } | null,
       )
-      .filter((m) => m.can_do_text_to_speech !== false)
+      .filter((m) => m?.can_do_text_to_speech !== false)
       .map((m) => ({
-        id: typeof m.model_id === "string" ? m.model_id : "",
-        label: typeof m.name === "string" ? m.name : undefined,
+        id: typeof m?.model_id === "string" ? m.model_id : "",
+        label: typeof m?.name === "string" ? m.name : undefined,
       }))
       .filter((m) => m.id.length > 0);
   } catch (e) {
     if (e instanceof AppError) throw e;
+    // NOTE: the sentence carries the provider, not the error text: Bun's header validation puts the
+    // header VALUE in its message (`'Bearer <the vault secret>'`), which would echo a write-only
+    // credential to the caller. The text stays in `message`, the log line.
     throw new AppError(
       `failed to list ElevenLabs ${kind}: ${e instanceof Error ? e.message : String(e)}`,
       502,
-      "errors.providerModelsFailed",
+      "errors.providerListUnreachable",
+      { provider },
     );
   }
+}
+
+// The console hands this URL straight to an <audio> element, so only a sample the page's CSP lets it
+// load passes: anything else (null on a cloned voice, a relative path that would resolve against the
+// console, another host) would leave a control that can never play.
+function playableSampleOrUndefined(value: unknown): string | undefined {
+  return typeof value === "string" && isElevenLabsMediaUrl(value)
+    ? value
+    : undefined;
+}
+
+function languageSamplesOf(value: unknown): TtsLanguageSample[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const samples = value.flatMap((entry): TtsLanguageSample[] => {
+    const e = entry as {
+      language?: unknown;
+      locale?: unknown;
+      preview_url?: unknown;
+    } | null;
+    const url = playableSampleOrUndefined(e?.preview_url);
+    if (!url || typeof e?.language !== "string" || !e.language) return [];
+    return [
+      {
+        language: e.language,
+        ...(typeof e.locale === "string" && e.locale
+          ? { locale: e.locale }
+          : {}),
+        url,
+      },
+    ];
+  });
+  return samples.length > 0 ? samples : undefined;
 }

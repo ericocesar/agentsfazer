@@ -1,26 +1,30 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import config from "@/config";
-import { AppError } from "@/lib/errors";
+import config, { type InternalTarget } from "@/config";
+import { AppError, phrase, type TranslatedParam } from "@/lib/errors";
 
 // Anti-SSRF guard for every configurable outbound URL (webhooks, custom HTTP tools, MCP
 // connections, integration callbacks). Blocks private / loopback / link-local / CGNAT /
 // metadata ranges (IPv4, IPv6, and IPv4-mapped IPv6), enforces https, and resolves
 // hostnames to check the actual target. See docs/api-and-fleet.md.
-//
-// NOTE: this resolves-and-checks immediately before use, which closes most of the gap but
-// not a determined DNS-rebinding TOCTOU (a hostname's record can flip to a private/metadata
-// IP between this lookup and the socket connect, since fetch re-resolves independently —
-// Bun fetch exposes no per-request DNS/connect hook to pin the validated IP). Full mitigation
-// pins the connection to the resolved IP via a custom dispatcher; TRACKED for the fetch
-// wrapper (known HIGH limitation, surfaced by the review). Until then, callers should
-// lock origins to an allowlist where the set of legitimate hosts is known. The outbound
-// webhook URL is set by a TENANT_ADMIN, so the residual threat is a privileged operator, not
-// an anonymous attacker.
+
+// Known limitation: this resolves-and-checks right before use, but fetch re-resolves on its own, so
+// a DNS-rebinding TOCTOU can still flip the record to a private IP before connect (Bun fetch has no
+// hook to pin the validated IP; full mitigation needs a custom dispatcher). Lock origins to an
+// allowlist where the legitimate hosts are known. The outbound webhook URL is set by a TENANT_ADMIN,
+// so the residual threat is a privileged operator, not an anonymous attacker.
 
 export class SsrfError extends AppError {
-  constructor(message: string) {
-    super(`Blocked outbound URL: ${message}`, 400);
+  // Why the URL was refused, without the "Blocked outbound URL" frame: a refusal that quotes it inside
+  // its own sentence reads it in the caller's language when it is one of ours (a phrase).
+  readonly reason: string | TranslatedParam;
+  constructor(reason: string | TranslatedParam) {
+    const english = typeof reason === "string" ? reason : reason.message;
+    super(`Blocked outbound URL: ${english}`, 400, "errors.ssrfBlocked", {
+      reason: english,
+    });
+    this.reason = reason;
+    if (typeof reason !== "string") this.translatedParams = { reason };
   }
 }
 
@@ -70,7 +74,7 @@ export function isBlockedIpv4(ip: string): boolean {
 // embedded dotted-decimal IPv4 tail. Returns null on anything malformed (caller fails closed).
 // We parse to groups ourselves because `new URL()` rewrites embedded IPv4 into HEX hextets
 // (https://[::ffff:169.254.169.254] → [::ffff:a9fe:a9fe]); a text regex over the original
-// string misses that form and was a real SSRF bypass to metadata/loopback/RFC1918.
+// string misses that form, which would let a request through to metadata/loopback/RFC1918.
 function ipv6Groups(ip: string): number[] | null {
   let s = ip.toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
   const zone = s.indexOf("%");
@@ -162,6 +166,19 @@ export function isBlockedIp(ip: string): boolean {
   return true; // not an IP literal → fail-closed
 }
 
+// The resolver codes that mean "this name does not exist", as opposed to "ask again later". Under
+// Bun every lookup failure arrives as `ENOTFOUND`, so this is always true in production; Node keeps
+// other failures distinct (`EAI_AGAIN`, `EMFILE`). It stays a GATE rather than "any failure refuses"
+// because the resolver is injectable and a runtime that distinguishes should propagate a transient
+// failure. Refusing on Bun is what a fail-closed guard owes anyway, and it is a 400 to match the
+// empty-result branch below, which answers the same fact.
+const PERMANENT_DNS_FAILURES = new Set(["ENOTFOUND"]);
+
+export function isNameNotFound(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code;
+  return typeof code === "string" && PERMANENT_DNS_FAILURES.has(code);
+}
+
 export interface SafeUrlOptions {
   // NOTE: default https-only. Dev/self-hosted integrations may opt into http.
   allowHttp?: boolean;
@@ -171,6 +188,38 @@ export interface SafeUrlOptions {
   // SSRF_ALLOW_PRIVATE_TARGETS=true is set explicitly). Protocol and URL-parseability checks
   // always run regardless — file:, ftp:, etc. are never allowed.
   allowPrivate?: boolean;
+  // The internal targets THIS call may reach with the guard on, normally
+  // `config.ssrf.internalTargets`. Passed by two call sites only: the HTTP tool, for a tool whose own
+  // allowedHosts names the host, and the Chatwoot client, for the deployment's base URL (an attachment
+  // included only when it is fetched from that base). A call site that does not pass it keeps the full
+  // guard, which is the property the instance-wide flag lacks. See `matchInternalTarget`.
+  internalTargets?: readonly InternalTarget[];
+  // NOTE: the resolver, injectable. Same seam as `deps.assertSafe` elsewhere in the tree, and it
+  // exists for one thing the real resolver cannot be made to do on demand: fail TRANSIENTLY. Which
+  // failures become a 400 and which propagate is a decision with no other way to exercise it.
+  lookup?: typeof lookup;
+}
+
+function effectivePort(url: URL): number {
+  return Number(url.port || (url.protocol === "https:" ? 443 : 80));
+}
+
+// Whether a URL is one of the declared internal targets. The match is on the host AS WRITTEN in the
+// URL, never on what it resolves to: two names for the same private address are two different
+// declarations, and an entry for `sidecar` must not open `10.0.0.5` or another name that happens to
+// resolve there. The port is the effective one (80/443 when the URL omits it). A host that is
+// declared with a different port is its own answer, `port`, so the refusal can say which port was
+// declared instead of reading as the generic blocked-range refusal.
+export function matchInternalTarget(
+  url: URL,
+  targets: readonly InternalTarget[] | undefined,
+): "match" | "port" | null {
+  if (!targets || targets.length === 0) return null;
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  const port = effectivePort(url);
+  const sameHost = targets.filter((t) => t.host === host);
+  if (sameHost.length === 0) return null;
+  return sameHost.some((t) => t.port === port) ? "match" : "port";
 }
 
 export async function assertSafeOutboundUrl(
@@ -181,14 +230,50 @@ export async function assertSafeOutboundUrl(
   try {
     url = new URL(rawUrl);
   } catch {
-    throw new SsrfError("invalid URL");
+    throw new SsrfError(phrase("errors.ssrfInvalidUrl", "invalid URL"));
   }
 
   const privateAllowed = opts.allowPrivate ?? config.ssrf.allowPrivateTargets;
   const httpAllowed = opts.allowHttp || privateAllowed;
 
+  // A declared internal target skips the range check and may be plaintext http, for that host and
+  // port only. The protocol is still http(s): the entry opens a service, not a scheme. Asked only
+  // with the guard on, because with it off every private target already passes and a port refusal
+  // there would close something the instance chose to open.
+  const internal = privateAllowed
+    ? null
+    : matchInternalTarget(url, opts.internalTargets);
+  if (internal === "match") {
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
+      throw new SsrfError(
+        phrase("errors.ssrfProtocol", `protocol ${url.protocol} not allowed`, {
+          protocol: url.protocol,
+        }),
+      );
+    }
+    return url;
+  }
+  if (internal === "port") {
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    const declared = (opts.internalTargets ?? [])
+      .filter((t) => t.host === host)
+      .map((t) => t.port)
+      .join(", ");
+    throw new SsrfError(
+      phrase(
+        "errors.ssrfInternalTargetPort",
+        `${host} is a declared internal target only on port ${declared}, not ${effectivePort(url)}`,
+        { host, declared, port: effectivePort(url) },
+      ),
+    );
+  }
+
   if (url.protocol !== "https:" && !(httpAllowed && url.protocol === "http:")) {
-    throw new SsrfError(`protocol ${url.protocol} not allowed`);
+    throw new SsrfError(
+      phrase("errors.ssrfProtocol", `protocol ${url.protocol} not allowed`, {
+        protocol: url.protocol,
+      }),
+    );
   }
 
   if (privateAllowed) return url;
@@ -197,15 +282,57 @@ export async function assertSafeOutboundUrl(
 
   if (isIP(host)) {
     if (isBlockedIp(host))
-      throw new SsrfError(`address ${host} is in a blocked range`);
+      throw new SsrfError(
+        phrase(
+          "errors.ssrfBlockedAddress",
+          `address ${host} is in a blocked range`,
+          {
+            host,
+          },
+        ),
+      );
     return url;
   }
 
-  const addresses = await lookup(host, { all: true });
-  if (addresses.length === 0) throw new SsrfError(`${host} did not resolve`);
+  // A PERMANENT not-found is the same answer as an empty result (the host does not exist) and
+  // leaves as the same 400, not a 500 for a mistyped URL. Everything else propagates: `EAI_AGAIN` or
+  // a timeout means the RESOLVER failed, and a 400 would tell the caller not to retry a valid name.
+  let addresses: { address: string }[];
+  try {
+    addresses = await (opts.lookup ?? lookup)(host, { all: true });
+  } catch (e) {
+    // NOTE: the code goes in the sentence. Under Bun it is `ENOTFOUND` for everything, so the
+    // message is the only place an operator debugging a resolver outage can see that the lookup
+    // threw rather than came back empty.
+    if (isNameNotFound(e)) {
+      const code = String((e as { code?: string }).code);
+      throw new SsrfError(
+        phrase(
+          "errors.ssrfDidNotResolveCode",
+          `${host} did not resolve (${code})`,
+          {
+            host,
+            code,
+          },
+        ),
+      );
+    }
+    throw e;
+  }
+  if (addresses.length === 0) {
+    throw new SsrfError(
+      phrase("errors.ssrfDidNotResolve", `${host} did not resolve`, { host }),
+    );
+  }
   for (const { address } of addresses) {
     if (isBlockedIp(address)) {
-      throw new SsrfError(`${host} resolves to blocked address ${address}`);
+      throw new SsrfError(
+        phrase(
+          "errors.ssrfResolvesToBlocked",
+          `${host} resolves to blocked address ${address}`,
+          { host, address },
+        ),
+      );
     }
   }
   return url;

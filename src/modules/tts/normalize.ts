@@ -1,3 +1,4 @@
+import type { BaseCallbackHandler } from "@langchain/core/callbacks/base";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import {
   type BaseMessage,
@@ -6,25 +7,33 @@ import {
 } from "@langchain/core/messages";
 import { runModelCall } from "@/graph/model-limit";
 
-// LLM text-for-speech normalization. Runs AFTER prepareSpeechText, only when the agent opts in
-// (`agent.settings.tts.normalize`) and only on the audio path. Rewrites what a TTS engine reads wrong
-// or inconsistently — currency, numbers, dates, times, abbreviations, addresses — into the way it is
-// spoken, IN THE SAME LANGUAGE as the reply (so it is not hard-coded to one locale, unlike a regex
-// pass would be). Plain text in, plain text out: we never emit SSML (fragmented and brittle across
-// providers and model versions — see docs/tts.md).
-//
-// Best-effort: the CALLER wraps this in try/catch and falls back to the un-normalized text, so a slow
-// or failing normalization never blocks or breaks the audio reply.
+// The reply, rewritten to be SPOKEN. Runs after prepareSpeechText, on the audio path only, on its own
+// model call: currency, numbers, dates, times and abbreviations in words, enumerations said as a
+// person says them, in the reply's language. Plain text, no SSML (brittle across providers, see
+// docs/tts.md). The prompt's fact-preservation rule keeps the rewrite from inventing; the original
+// stays in Chatwoot and the checkpointer. Best-effort: the caller falls back to the raw text.
 
 const NORMALIZE_TIMEOUT_MS = 20_000;
 
+// Every line earns its place against the battery in docs/tts.md, which is the bar for adding another:
+// rewriting "08:00, 08:30 e 09:00" item by item fuses the last two into a time never offered.
+// "Keep every fact" (not "preserve the wording") gives the freedom to restructure, the enumeration
+// line prevents the fusion, and the date line stops "18/08" being read digit by digit. A rule spelled
+// out at length does no better and can make the prompt worse.
 const SYSTEM_PROMPT =
   "You prepare an assistant's chat message to be read aloud by a text-to-speech engine. " +
-  "Rewrite the user message so it is SPOKEN naturally, in the SAME language, changing ONLY what a TTS " +
-  "would read wrong: write currency, numbers, percentages, dates, times, phone numbers, ordinals and " +
-  "unit symbols the way they are spoken, and expand common abbreviations (street and title " +
-  "abbreviations, etc.). Preserve the wording, tone, meaning, punctuation and line breaks otherwise. " +
-  "Do not translate, summarize, answer, add, or remove information. Do not add quotes, markdown, or any " +
+  "Rewrite it so it SOUNDS like a person speaking, in the SAME language as the message.\n" +
+  "- Write currency, numbers, percentages, dates, times, phone numbers, ordinals and unit symbols the " +
+  "way they are spoken, and expand common abbreviations (street and title abbreviations, etc.).\n" +
+  "- Offer a set of options the way a person would say them out loud, not as a comma-separated list: " +
+  "repeat the word that introduces each option instead of stacking them behind a single one, and do " +
+  "not announce them with a colon.\n" +
+  "- Say a date the way it is said aloud, naming the month, never digit group by digit group.\n" +
+  "- Join clipped, telegraphic sentences into connected speech, and drop commas that exist only for " +
+  "the eye.\n" +
+  "- Keep every fact exactly as given: each number, date, time, amount, name and place in the message " +
+  "must appear in your output with the SAME value. Never introduce a fact that is not in the message.\n" +
+  "- Do not translate, summarize, answer, or leave anything out. Do not add quotes, markdown, or any " +
   "preface. Output only the rewritten text.";
 
 function messageText(content: BaseMessage["content"]): string {
@@ -45,14 +54,20 @@ function messageText(content: BaseMessage["content"]): string {
 
 // Rewrites `text` for natural speech via the model. Returns the original text if the model yields
 // nothing. Throws on a model/timeout error (the caller falls back to the un-normalized text).
+// `callbacks` carries the turn's usage/trace handlers: this is a billed model call like any other, and
+// without them it is spent money with no row, no span and no webhook event.
 export async function llmNormalizeForSpeech(
   model: BaseChatModel,
   text: string,
+  callbacks?: BaseCallbackHandler[],
 ): Promise<string> {
-  const res = await runModelCall(() =>
-    model.invoke([new SystemMessage(SYSTEM_PROMPT), new HumanMessage(text)], {
-      signal: AbortSignal.timeout(NORMALIZE_TIMEOUT_MS),
-    }),
+  const res = await runModelCall(
+    (signal) =>
+      model.invoke([new SystemMessage(SYSTEM_PROMPT), new HumanMessage(text)], {
+        signal,
+        callbacks,
+      }),
+    { deadlineMs: NORMALIZE_TIMEOUT_MS },
   );
   const out = messageText(res.content).trim();
   return out || text;

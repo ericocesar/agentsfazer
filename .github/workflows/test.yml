@@ -3,13 +3,142 @@ name: Run Tests on PR
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
+  # Nightly full run; only agents-pro acts on it (see the job's `if`).
+  schedule:
+    - cron: '0 6 * * *'
   workflow_dispatch:
 
+# A newer push on the same ref supersedes the run in progress: with 10-20 pushes a day per PR, the
+# superseded runs were 4-9% of the bill for a verdict nobody reads.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # WHAT CHANGED, asked instead of filtered. `paths-ignore` used to sit on the two triggers above and
+  # skip the WORKFLOW, and a workflow that never starts leaves its required contexts absent, which
+  # GitHub blocks exactly as it blocks a red one (issue #643). The path list itself lives in
+  # changed-code.yml, once, instead of in six trigger blocks.
+  #
+  # The `if` is the SAME question the suite below used to ask, hoisted to the top of the graph: when
+  # this repo and this event do not want the suite, nothing here runs and the mirror push stays free.
+  # Leaving it on the suite would have charged agents-pro two runners per workflow on all 267 of its
+  # monthly mirror pushes, which is the bill that condition exists to avoid.
+  changes:
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+      && ((github.event_name == 'schedule' && github.repository == 'fazer-ai/agents-pro')
+          || (github.event_name != 'schedule' && !(github.repository == 'fazer-ai/agents-pro' && github.event_name == 'push')))
+    uses: ./.github/workflows/changed-code.yml
+
+  # A squash merge lands the tree this workflow already passed on the PR, and running the four shards again
+  # on it measures nothing new (already-tested.yml says how the PR's run is found and why it can be
+  # trusted). Only on the master, the one repo whose pushes to main come from merged PRs: agents-pro
+  # and the public agents receive mirror pushes that no PR run of their own tested, so there `skip`
+  # stays empty and nothing changes. It needs `changes` so that a docs-only push, which runs nothing
+  # anyway, does not pay for the lookup either.
+  already-tested:
+    needs: changes
+    if: >-
+      github.event_name == 'push'
+      && github.repository == 'fazer-ai/agents-master'
+      && needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/already-tested.yml
+    with:
+      workflow: test
+      suites: 'test ('
+    permissions:
+      actions: read
+      contents: read
+
   test:
+    # agents-pro only ever receives mirror pushes of a tree this master already tested, and the
+    # stripped Pro tree is lint + build-checked by `check:editions` before it is mirrored. Its own
+    # copy of this workflow therefore runs on a nightly schedule and on dispatch, not on push:
+    # 267 mirror pushes in August cost 1,469 paid minutes for a second verdict on the same code.
+    # agents (public, free) keeps running on push as the visible proof of green.
+    # No CI while the PR is a draft: the autonomous loop opens its PRs as drafts and marks them ready
+    # once the review loop is clean, so the suite runs on the final HEAD, not on every fix push.
+    needs: [changes, already-tested]
+    if: >-
+      !cancelled()
+      && needs.changes.outputs.code == 'true'
+      && needs.already-tested.outputs.skip != 'true'
     runs-on: ubuntu-latest
+
+    strategy:
+      # Every shard runs: one red shard must not cancel the other three, or the report names one
+      # failure when there may be four.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+
+    name: test (${{ matrix.shard }}/4)
+
+    # SHARDED FOUR WAYS. Each job gets its own runner, its own vCPUs and its own database, and
+    # `--shard=k/4` splits the files by index so the four sets are disjoint and cover the tree.
+    #
+    # It could not be turned on before, and the reason was never the split: this suite was only ever
+    # green in the order the full serial run happens to give it, so `--shard=1/4` failed on a clean
+    # main. Two rounds found and fixed the causes, all of them the same shape: a test writing to
+    # something the whole process shares, undone by nothing:
+    #
+    #   - src/app.ts exported ONE Elysia instance and three files mutated it.
+    #   - `mock.module` on a module whose teardown handed the registry back the namespace
+    #     `await import()` returned, which is the object the rewrite already changed in place. Six
+    #     files; biome-plugins/no-module-mock-live-namespace.grit now refuses the shape.
+    #   - `mock.module("react-i18next", …)` in nine client test files, each freezing `i18n.language`
+    #     at a literal for every file downstream. Replaced by a per-file instance delivered through
+    #     `I18nextProvider` (tests/utils/i18n.tsx).
+    #   - an unfenced `runSchedulerTick` draining rows other files had enqueued
+    #     (biome-plugins/require-tenant-on-scheduler-drain.grit).
+    #
+    # Every one of them failed in a DIFFERENT file than the one at fault, which is why three of the
+    # four are now static sweeps rather than notes.
+    #
+    # HOW THEY WERE FOUND, because two full pairwise sweeps (133 files each) found none of them: bun
+    # ignores argument order, so narrow with `--shard=k/N` doubling N. A file in `1/8` is in `1/16`
+    # or `9/16`. When the victim lands alone in a passing shard, the culprit is in the sibling shard.
+    # Neutralise candidates in halves by replacing their CONTENTS, never their paths: moving a file
+    # moves it in the ordering, which is also why adding one test file reshuffles every shard.
+    #
+    # `bun test --parallel` stays off here. It is right on a developer machine (189s to 51s at 18
+    # workers) and wrong on a 4-vCPU runner, measured at 257s against a 187s serial baseline: four
+    # workers take all four vCPUs and take them from the Postgres container beside them. Sharding
+    # buys the same wall clock by adding runners instead of dividing one.
+    services:
+      postgres:
+        # Pinned to one build of the tag deployments pull (`pg17`, here 17.12), so the suite measures the
+        # planner they run: a minor can change a plan tests/modules/scoped-index-plans.test.ts reads. Move
+        # it forward when the tag moves, in every workflow at once (tests/tooling/postgres-image-pin.test.ts).
+        image: pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        # tmpfs for the DATA DIRECTORY: this database is created, migrated, written to for three
+        # minutes and thrown away, so nothing it writes has to survive the job, and 183 of this
+        # suite's files are database-backed. On a 4-vCPU runner the server competes for the same
+        # cores as the tests, and every fsync it does is paid out of them. Borrowed from the
+        # Chatwoot upstream, which does the same on its own spec matrix.
+        options: >-
+          --mount type=tmpfs,destination=/var/lib/postgresql/data
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    # Two URLs and nothing else: `tests/setup.ts` derives every connection the suite uses from them,
+    # and `scripts/db-bootstrap.ts` creates the app role from the first. Two ROLES because that is
+    # the point of running a real server: the app connection is NON-superuser and NON-BYPASSRLS, so
+    # row-level security is actually exercised, while the superuser one does DDL and the tests' own
+    # setup and teardown. The credentials are throwaway and reachable only from inside this job.
+    env:
+      TEST_APP_DATABASE_URL: postgres://fazerai_app:fazerai_app@localhost:5432/agents_ci_test
+      TEST_MIGRATION_DATABASE_URL: postgres://postgres:postgres@localhost:5432/agents_ci_test
 
     steps:
       - name: Checkout Repository
@@ -23,6 +152,8 @@ jobs:
 
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
 
       - name: Cache Dependencies
         uses: actions/cache@v6
@@ -38,5 +169,59 @@ jobs:
       - name: Generate Prisma Client
         run: bun run prisma:generate
 
+      # CREATE DATABASE, then db-bootstrap (vector extension, app role, grants, langgraph schema),
+      # then `prisma migrate deploy`. The same command a developer runs after cloning.
+      - name: Provision Test Database
+        run: bun run db:test:setup
+
+      # The deadline goes on the command line: under `--shard` bun applies the preload's
+      # `jest.setTimeout` to the first file of the process only, and every later file ran with bun's
+      # 5 s default. A `timeout` under `[test]` in bunfig.toml is ignored there too. The number is the
+      # one `tests/setup.ts` sets, read from the same constant and printed, so the log says which
+      # deadline the shard ran under.
       - name: Run Tests
-        run: bun run test
+        run: |
+          timeout_ms=$(bun -e 'console.log((await import("./tests/utils/timeouts.ts")).TEST_TIMEOUT_MS)')
+          echo "per-test timeout: ${timeout_ms} ms"
+          bun test --shard=${{ matrix.shard }}/4 --timeout "$timeout_ms"
+
+  # Evidence for `already-tested`, once the four shards passed (mark-tested.yml: a job of its own, no checkout,
+  # no PR code). `!cancelled()` because a skip propagates through `needs` transitively:
+  # `already-tested`, skipped on every pull request, would otherwise skip this job too.
+  mark-tested:
+    needs: [test]
+    if: >-
+      !cancelled()
+      && github.event_name == 'pull_request'
+      && github.repository == 'fazer-ai/agents-master'
+      && needs.test.result == 'success'
+    uses: ./.github/workflows/mark-tested.yml
+    with:
+      workflow: test
+    permissions:
+      contents: read
+
+  # THE REQUIRED CONTEXT IS THIS JOB, NOT THE SHARDS, and that is measurement rather than taste.
+  # On agents-pro, where the condition above already skips this matrix on push, a skipped MATRIX job
+  # does not expand its matrix: it publishes ONE check named `test (${{ matrix.shard }}/4)`,
+  # uninterpolated. So `test (1/4)`..`test (4/4)` would be absent on every skipped run, and an absent
+  # required context blocks the merge exactly as a red one does — the bug issue #643 set out to fix
+  # would have survived the fix.
+  #
+  # Requiring one name instead of four also unties the branch rule from the shard COUNT. Before this,
+  # changing `shard: [1, 2, 3, 4]` to six would have blocked every merge in the repo until somebody
+  # edited the rule, with nothing in the diff saying so.
+  tests:
+    needs: [changes, test]
+    # `always()` so it still reports when the suite was skipped. PULL REQUESTS ONLY, because
+    # publishing a required context is the entire reason this job exists and only a PR has one.
+    if: always() && github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when a shard did not pass
+        # `skipped` passes on purpose: a docs-only change skips the suite, and that is not a verdict
+        # against the code. A failure in `changes` itself is NOT passed over: not knowing what
+        # changed is not evidence that nothing did. `failure` covers ANY red shard, because
+        # `fail-fast: false` lets all four report.
+        if: needs.test.result == 'failure' || needs.test.result == 'cancelled' || needs.changes.result != 'success'
+        run: exit 1

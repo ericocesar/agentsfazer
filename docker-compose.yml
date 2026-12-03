@@ -4,17 +4,27 @@ services:
     # the validated isolation spike.
     image: pgvector/pgvector:pg17
     container_name: agents-postgres
+    # The Database screen's query statistics (docs/logs.md, "Database"): pg_stat_statements has to be
+    # preloaded, and changing these restarts Postgres. Without them the screen still works and says so.
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
+      - -c
+      - pg_stat_statements.track_utility=off
     restart: unless-stopped
     ports:
       - '${POSTGRES_PORT:-5432}:5432'
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: secretaria_v4_db
+      POSTGRES_DB: fazerai_agents_db
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U postgres -d secretaria_v4_db']
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d fazerai_agents_db']
       interval: 10s
       timeout: 5s
       retries: 5

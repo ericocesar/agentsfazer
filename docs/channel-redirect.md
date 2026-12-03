@@ -49,6 +49,30 @@ conversation link). The gate is called from
   `hmac_verified` flag is what makes Chatwoot resume the contact's conversation across sessions/devices
   (`Api::V1::Widget::BaseController#conversations` → `conversations.last`), so re-entry never forks a new
   conversation.
+- **The identifier is settled per contact, and then kept.** Before minting, the gate reads what the
+  WhatsApp contact carries. If it is already `fzwa:<X>` (or a moved value, below) it is kept as is and
+  nothing is written: a live token was minted for it, and links outlive the resend cooldown by design
+  (24h), so re-deriving a value on each delivery would detach the one issued minutes ago.
+- **A held identifier is answered by taking a different one.** `identifier` is unique per Chatwoot
+  account, so if any other contact holds `fzwa:<X>` the stamp is refused with
+  `422 Identifier has already been taken`, and with a fixed value every later redirect for that lead
+  fails the same way, permanently and in silence. The gate stamps `fzwa:<X>:<8 random hex>` instead and
+  mints the token for **that** value. The old one is abandoned where it sits: whoever holds it keeps
+  it, inert, because this side never asks for it again.
+  - A contact that moved keeps its value **even if the base later becomes free**, for the same reason
+    it is kept at all: a token is out there carrying it.
+  - Unification still happens through the normal path: the widget identifies with whatever the token
+    carries, and Chatwoot merges that contact onto whoever holds it, which is the WhatsApp contact.
+  - Squatting stops working, because an identifier that does not exist until it is minted cannot be
+    claimed in advance.
+  - The read-then-write is serialized per contact (process-local), so two deliveries arriving together
+    cannot mint two different suffixes and leave one of the links pointing at a value the contact no
+    longer holds.
+  - Nothing about the other contact is read, trusted or written. That is deliberate: this API has no
+    way to answer "who holds exactly this identifier" (`/contacts/search` matches a substring across
+    four fields, 15 rows a page; `/contacts/filter` is exact but case-insensitive, paged the same way,
+    and its base narrows to `contact_type: 'lead'` once `crm_v2` is on) and no conditional write, so
+    any repair aimed at the holder rests on an answer that can be wrong or stale.
 
 ### Cross-conversation link (on merge)
 
@@ -64,6 +88,18 @@ gate, it:
   conversation's dashboard deep link (`<base>/app/accounts/<acct>/conversations/<display_id>`), so
   whoever picks up either channel sees the continuous history. Best-effort; the watermark is set
   regardless, so a transient failure never re-spams.
+
+### Which conversation is the episode's WhatsApp half
+
+The WhatsApp entry half of a widget conversation's episode is read, never inferred. The fork's token resolve writes the origin (`redirectOriginDisplayId`) onto the widget conversation at the one moment both halves are known together, and it reaches us on the webhook payload. Every inference about that event is wrong in some case: recent activity is not the funnel (writing into an old entry conversation makes it the latest), the most recent `redirectSentAt` can name a link that was never clicked, `/reset` clears that anchor without revoking the link already sent, and uniqueness on the inbox proves uniqueness, not origin. The consumers act on the answer destructively (the closing RESOLVES the conversation it names), so the most-recently-active predicate survives only as a fallback for episodes and Chatwoot instances that never stored an origin. A null origin means two different things, told apart by the pairing's version mark (`chatwootRedirectOriginAt`): with no mark, nobody ever told us and the fallback applies; with a mark, the fork stated the episode has no WhatsApp half, and there is no sibling at all. Only the mark's nullness is ever compared, never its value, because it advances on every payload that states a pairing, including the same one. A Chatwoot too old to send `updated_at` stamps no mark, so its stated clear degrades to the fallback.
+
+### The closing, at most once
+
+The closing (message on both conversations, both resolved) is delivered at most once per episode through a CAS on `Conversation.redirectClosedAt`. Two callers reach it: the ladder's last stage, which holds a job whose claim token it can re-ask, and the resolve trigger, which comes straight from a webhook with no job. `/reset` clears `redirectClosedAt` so the funnel can be tested again, which means a null watermark cannot tell "never closed" from "just reset". The resolve trigger therefore compares `lastInboundAt` (cleared by the same reset) between its read and its claim, and does not claim at all when it is null. The claim also requires the origin read at the top to still be the stored one, so a re-entry accepted mid-run stands the run down instead of sending the goodbye to a thread no longer paired. After the claim, the job (when there is one) is asked last before the sends, and the claim itself is re-read before each of the two sends; a stand-down releases the claim (CAS'd on the instant it wrote), while a claim lost to another run is never released. Once the first goodbye has left, nothing stops the second: a half-closed episode is worse than a rare duplicate. When the agent's proactive limit is on, its count sits between those fences and the first goodbye, so the claim and the job are asked once more after it (graph.md, "Proactive limit").
+
+### The ladder's retirement
+
+A change of pairing retires the REDIRECT_FOLLOWUP ladder armed for the previous episode, because clearing the row's watermarks frees the next episode's one-shots and does nothing about work already armed: a worker that already read its sibling passes every fence it has left, and the retirement is the one signal that reaches a run already claimed. The retirement runs inside the mirror's transaction under a savepoint, since a statement Postgres rejects aborts the whole transaction at the server and every later statement then fails with `current transaction is aborted`, whatever the JavaScript caller did with the rejection; a plain catch would turn a degradation into a rollback. When the retirement cannot run, the new pairing is held back with it: committed over a ladder that could not be retired, that ladder would re-read the pairing and run the previous episode's schedule against the new one, a nudge and a resolve on a conversation that just started. Nothing is lost, because every later payload for the conversation restates the pairing and the version mark has not moved, so the next delivery applies both together. The dedupe key names the conversation, not the episode, and the arm keys off the widget inbox without reading the pairing, so a delivery whose retirement was rejected can still arm the new episode's ladder, and the next successful retirement would take it too; nothing re-arms it, since the cross-link that reads `redirectLinkedAt` only runs on an inbound event and the lead just redirected has stopped talking. The job therefore carries the episode it was armed for and a retirement keeps its own. A payload with no episode on it is the previous episode's by construction.
 
 ## Manual setup (once per instance)
 
@@ -137,3 +173,15 @@ The widget patch and the two endpoints live in the fazer.ai Chatwoot fork (not t
   through (`misconfigured` → the lead is served on WhatsApp as a fallback rather than dead-ended).
 - The `Inbox.webWidget` column and `writeWebWidgetBlob` are legacy from the removed provisioning path and
   are no longer read; `website_url` now comes back from the mint call.
+
+## Where the orphan contact comes from, and why identity cannot come from the identifier
+
+`ContactIdentifyAction` (upstream) decides by identifier: it **merges** the visitor into the contact holding the value, and **assigns** the value to the visitor when nobody holds it. That second half is what creates the `fzwa:` orphan — the value is derived from a sequential id and belongs to ONE contact, so handing it to a browser session leaves the lead with two contacts, and the second one squats the identifier every later redirect needs. PR #272 recorded that it could not reproduce how the identifier ended up on the other contact; this is that branch. Reproduced by RSpec and then live (A/B against a real Chatwoot): without the fix, 2 contacts with the visitor holding the lead's `fzwa:`; with it, 1.
+
+**The proof of identity comes from the mint, never from the identifier.** `POST /api/v1/accounts/:id/redirect_tokens` is authenticated per account: the caller names `contact_id`, the token payload stores `identified_contact_id`, and resolve merges into that contact. The token is single-use, server-side, and the widget never reads it.
+
+Three traps that apply to any future change to that endpoint:
+
+1. **`contact_id` is optional on purpose.** Without it the endpoint keeps the old contract — a pre-authenticated deep link that CREATES a new identity (a CRM handing over `crm-user-42`, say). Making the rule mandatory breaks that use.
+2. **"This browser is already somebody" is THREE fields**, the same ones `ContactIdentifyAction` merges on: `identifier`, `email`, `phone_number`. Asking only about the identifier reads a pre-chat contact as anonymous, and anonymous is the only kind that branch can consume — the customer becomes the mergee and is destroyed.
+3. **A refused write dirties the in-memory object.** A non-bang `update` that fails on uniqueness leaves the attempted value on the attribute, and `Message.create!(sender: @contact)` re-runs the validation and answers **422**, so the lead never enters the chat. `restore_attributes` closes it.

@@ -1,9 +1,11 @@
 import { Elysia, t } from "elysia";
 import { doc, errors } from "@/api/lib/openapi";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
+import { requireDbId } from "@/lib/db-id";
 import { ForbiddenError, TenantTargetRequiredError } from "@/lib/errors";
 import { instanceIdentity } from "@/lib/instance";
 import type { TenantContext } from "@/lib/tenancy";
+import { MCP_HEADERS_DESCRIPTION } from "@/modules/mcp-connections/headers";
 import {
   createMcpConnection,
   deleteMcpConnection,
@@ -15,6 +17,31 @@ import {
   mcpReferences,
   updateMcpConnection,
 } from "@/modules/mcp-connections/service";
+
+// The error catalog this controller's routes answer with (`bun i18n:extract` reads these lines).
+// translate('errors.mcpCommandInvalid', 'The stdio command contains unsupported characters.')
+// translate('errors.mcpCommandRequired', 'The stdio transport requires a command.')
+// translate('errors.mcpConnectionNotFound', 'MCP connection not found.')
+// translate('errors.mcpDiscoveryAuth', 'The MCP server refused the credential (HTTP {{status}}). Check the credential on this connection.')
+// translate('errors.mcpDiscoveryFailed', 'The MCP server could not be listed. Its answer is in the server log.')
+// translate('errors.mcpDiscoveryHttp', 'The MCP server answered with an error (HTTP {{status}}).')
+// translate('errors.mcpDiscoveryTimeout', 'The MCP server did not answer within {{seconds}} seconds.')
+// translate('errors.mcpDiscoveryUnreachable', 'Could not reach the MCP server. Check the URL and that the server is running.')
+// translate('errors.mcpHeadersInvalid', 'Invalid headers: {{reason}}.')
+// translate('errors.mcpHeadersStdio', 'headers apply to network transports only; a stdio server is a local process')
+// translate('errors.mcpHeadersTooMany', 'at most {{max}} headers')
+// translate('errors.mcpHeaderBadName', '"{{name}}" is not a valid header name')
+// translate('errors.mcpHeaderNotText', 'header "{{name}}" must be text')
+// translate('errors.mcpHeaderDuplicate', 'header "{{name}}" is declared twice')
+// translate('errors.mcpHeaderTransport', 'header "{{name}}" is set by the MCP transport')
+// translate('errors.mcpHeaderCredential', 'header "{{name}}" carries the connection\'s credential')
+// translate('errors.mcpHeaderTooLong', 'header "{{name}}" is longer than {{max}} characters')
+// translate('errors.mcpHeaderUnsafeCharacter', 'header "{{name}}" has a character a header cannot carry (printable ASCII only; a conversation value is encoded for you)')
+// translate('errors.mcpHeaderUnknownVariable', 'header "{{name}}" uses {{token}}, which is not a conversation variable ({{variables}})')
+// translate('errors.mcpLauncherInvalid', 'The stdio command must start with a supported launcher ({{launchers}}).')
+// translate('errors.mcpNameTaken', 'That MCP connection name is already in use.')
+// translate('errors.mcpStdioDisabled', 'The stdio transport is disabled on this server.')
+// translate('errors.mcpUrlRequired', 'The http/sse transport requires a URL.')
 
 // Consumed MCP server connections (per-tenant). TENANT_ADMIN. Mounted at /v1/mcp-connections, NOT
 // /v1/mcp (that prefix is the MCP transport this app EXPOSES). `discover` connects to the server to
@@ -59,13 +86,31 @@ const writeBody = t.Object({
   credentialRef: t.Optional(
     t.Union([t.String(), t.Null()], {
       description:
-        "Vault reference for the credential used to authenticate to the server; null if none.",
+        "Vault reference (`vault:<id>`, from GET /v1/vault) for the credential used to authenticate to the server; never an entry name, null if none.",
+    }),
+  ),
+  headers: t.Optional(
+    // NOTE: t.Record drops a `__proto__` key before the service could refuse it, so the map is
+    // passed through unparsed and validated by the service.
+    t.Unknown({
+      patternProperties: { "^(.*)$": { type: "string" } },
+      description: MCP_HEADERS_DESCRIPTION,
     }),
   ),
   enabled: t.Optional(
     t.Boolean({ description: "Whether the connection is active." }),
   ),
 });
+
+// The CREATE route's own body. Borrowing the PATCH `writeBody` (every field optional) would let a
+// POST missing a required field reach the service's zod, whose `ZodError` src/app.ts answers as a
+// 500. Composed from `writeBody` so a field added there cannot be missing here, and
+// tests/api/v1/write-body-required.test.ts checks the required set against the service's schema.
+const CREATE_REQUIRED = ["name", "transport"] as const;
+const createBody = t.Composite([
+  t.Omit(writeBody, CREATE_REQUIRED),
+  t.Required(t.Pick(writeBody, CREATE_REQUIRED)),
+]);
 
 export const mcpConnectionsController = new Elysia({
   prefix: "/v1/mcp-connections",
@@ -84,7 +129,7 @@ export const mcpConnectionsController = new Elysia({
         "List MCP connections",
         "Returns the tenant's consumed MCP server connections.",
       ),
-      response: errors(401, 403),
+      response: errors(401, 403, 404),
     },
   )
   .get(
@@ -93,7 +138,7 @@ export const mcpConnectionsController = new Elysia({
       instance: instanceIdentity,
       connection: await getMcpConnection(
         ctxOrThrow(tenantContext),
-        BigInt(params.id),
+        requireDbId(params.id),
       ),
     }),
     {
@@ -103,7 +148,7 @@ export const mcpConnectionsController = new Elysia({
         "Returns a single consumed MCP server connection by id.",
       ),
       params: idParams,
-      response: errors(401, 403, 404),
+      response: errors(400, 401, 403, 404),
     },
   )
   .get(
@@ -112,7 +157,7 @@ export const mcpConnectionsController = new Elysia({
       instance: instanceIdentity,
       references: await mcpReferences(
         ctxOrThrow(tenantContext),
-        BigInt(params.id),
+        requireDbId(params.id),
       ),
     }),
     {
@@ -140,8 +185,8 @@ export const mcpConnectionsController = new Elysia({
         "Create MCP connection",
         "Registers a new consumed MCP server connection for the tenant.",
       ),
-      body: writeBody,
-      response: errors(400, 401, 403),
+      body: createBody,
+      response: errors(400, 401, 403, 404, 422),
     },
   )
   .patch(
@@ -150,7 +195,7 @@ export const mcpConnectionsController = new Elysia({
       instance: instanceIdentity,
       connection: await updateMcpConnection(
         ctxOrThrow(tenantContext),
-        BigInt(params.id),
+        requireDbId(params.id),
         body as McpConnectionUpdate,
       ),
     }),
@@ -160,14 +205,18 @@ export const mcpConnectionsController = new Elysia({
         "Update MCP connection",
         "Updates a consumed MCP server connection of the tenant.",
       ),
-      params: t.Object({ id: t.String() }),
+      params: idParams,
       body: writeBody,
+      response: errors(400, 401, 403, 404, 422),
     },
   )
   .delete(
     "/:id",
     async ({ tenantContext, params }) => {
-      await deleteMcpConnection(ctxOrThrow(tenantContext), BigInt(params.id));
+      await deleteMcpConnection(
+        ctxOrThrow(tenantContext),
+        requireDbId(params.id),
+      );
       return { instance: instanceIdentity, success: true };
     },
     {
@@ -176,7 +225,8 @@ export const mcpConnectionsController = new Elysia({
         "Delete MCP connection",
         "Removes a consumed MCP server connection from the tenant.",
       ),
-      params: t.Object({ id: t.String() }),
+      params: idParams,
+      response: errors(400, 401, 403, 404),
     },
   )
   .post(
@@ -184,7 +234,7 @@ export const mcpConnectionsController = new Elysia({
     async ({ tenantContext, params }) => {
       const discovered = await discoverMcpTools(
         ctxOrThrow(tenantContext),
-        BigInt(params.id),
+        requireDbId(params.id),
       );
       return {
         instance: instanceIdentity,
@@ -198,6 +248,7 @@ export const mcpConnectionsController = new Elysia({
         "Discover MCP tools",
         "Connects to the MCP server behind the connection and lists the tools and instructions it exposes.",
       ),
-      params: t.Object({ id: t.String() }),
+      params: idParams,
+      response: errors(400, 401, 403, 404, 502),
     },
   );

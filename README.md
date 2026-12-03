@@ -7,8 +7,10 @@
 
 # fazer.ai agents
 
-**Agentes de IA de atendimento sobre o Chatwoot.**
-WhatsApp em primeiro lugar. Multimodais, humanizados e self-hosted.
+**Agentes de IA que assumem seu atendimento.**
+Falam como gente, agendam, cobram e vendem. Self-hosted, com qualquer modelo.
+
+**Português (Brasil)** · [English](README-en.md)
 
 ![Free: Apache 2.0](https://img.shields.io/badge/Free-Apache%202.0-3B82F6)
 ![Bun](https://img.shields.io/badge/Bun-000?logo=bun&logoColor=fff)
@@ -21,7 +23,7 @@ WhatsApp em primeiro lugar. Multimodais, humanizados e self-hosted.
 
 ---
 
-**fazer.ai agents** transforma o WhatsApp num canal de atendimento com IA de verdade. Os agentes rodam sobre o seu Chatwoot e atendem com cara de gente: transcrevem áudios, leem imagens, respondem por texto ou por voz, consultam a base de conhecimento, agendam, orçam, movem o funil e passam para o time humano na hora certa. Tudo na sua própria infraestrutura.
+**fazer.ai agents** é a plataforma self-hosted de agentes de IA que tocam o atendimento: transcrevem áudios, leem imagens, respondem por texto ou por voz, consultam a base de conhecimento, agendam, orçam, cobram, movem o funil e sabem quando passar para o time humano. No WhatsApp e em qualquer outro canal, tudo na sua própria infraestrutura.
 
 ### Destaques
 
@@ -95,7 +97,7 @@ Três skills acompanham a operação, desde a instalação ao uso no dia a dia:
 
 ### 🖥️ Console do operador
 
-- Dashboard com KPIs e **custo real de LLM** (via Langfuse).
+- Dashboard com KPIs e **custo real de LLM**, somado dos registros de uso do próprio app.
 - Conversas com detalhe, aviso de erro e ação de re-engajar.
 - Componentes reutilizáveis (pools de building blocks) para montar o comportamento do agente.
 - Canais, Webhooks, API keys, Logs, Admin e Configurações.
@@ -141,10 +143,17 @@ bun prisma:migrate
 bun dev                   # http://localhost:3000
 ```
 
+## Licença
+
+A licença desta edição está em [LICENSE](LICENSE). Os componentes de terceiros com obrigações próprias estão nomeados em [NOTICE](NOTICE), entre eles a libheif e a libde265 (LGPL-3.0), usadas sem modificação, carregadas de arquivos em disco e substituíveis por outra build compatível em interface sem recompilar nada.
+
+**A libde265 decodifica HEVC/H.265, e a licença de patente de HEVC é administrada por pools independentes desses projetos: nenhuma licença de patente é concedida pela LGPL, por esta licença ou pelo NOTICE.** A decisão de embarcar o decodificador foi tomada contra UM modelo de distribuição, o self-hosted, em que o operador instala na própria infraestrutura e decodifica as próprias imagens. Ela **não** cobre dois casos, nomeados no [NOTICE](NOTICE): entregar binário pré-compilado a terceiros (imagem, bundle, appliance ou instalador), que é o ato que os pools licenciam; e contrato de cliente que proíba componente com exposição a pool de patentes, independentemente de como ele é implantado. Nos dois casos a capacidade é removível, e remover é a resposta suportada: o anexo HEIC deixa de ser lido e o resto continua funcionando.
+
 ## Links
 
 - 🌐 Site: [fazer.ai](https://fazer.ai)
 - 📚 Documentação: [`docs/`](docs/)
+- 🤝 Contribuições: [CONTRIBUTING.md](CONTRIBUTING.md)
 - 💬 Suporte: support@fazer.ai
 
 <div align="center">

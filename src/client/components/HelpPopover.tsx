@@ -1,0 +1,83 @@
+import { useTranslation } from "react-i18next";
+import { cn } from "@/client/lib/utils";
+import { Popover } from "./Popover";
+
+interface HelpPopoverProps {
+  // What the operator needs to DECIDE (why this exists, when it applies, what it costs) as
+  // opposed to what they need to act correctly, which stays on screen. The rule that sorts one
+  // from the other is in docs/ui.md.
+  content: React.ReactNode;
+  // What this help is ABOUT, for the accessible name. Every surface that renders a `?` already
+  // knows it (a field's label, a section's title, a KPI's caption), and without it every trigger on
+  // a page is announced identically: a screen-reader user tabbing a form of twelve fields hears the
+  // same three words twelve times and cannot tell which one they are on.
+  label?: string;
+  side?: "top" | "right" | "bottom" | "left";
+  align?: "start" | "center" | "end";
+  // The TRIGGER's classes.
+  className?: string;
+  // The BOX's classes. The default is sized for prose; content that is a reference table wants a
+  // denser size, which is the only reason this is exposed.
+  contentClassName?: string;
+}
+
+// The `?` that opens long-form help, wherever help lives (a field's label, a KPI's caption, a
+// section heading): one component, because the affordance is what an operator learns once and then
+// expects everywhere. A SPAN, NOT A BUTTON: a <label> is associated with the first LABELABLE element
+// in its subtree, and a button there becomes the labelled control, so clicking the field's title
+// opens the help and the input loses its name. `role="button"` plus `tabIndex` makes it interactive
+// without making it labelable, at the cost of wiring Enter and Space by hand. It stays a span
+// outside labels too, so there is one behaviour rather than two.
+export function HelpPopover({
+  content,
+  label,
+  side = "bottom",
+  align = "start",
+  className,
+  contentClassName,
+}: HelpPopoverProps) {
+  const { t } = useTranslation();
+  // "Show help: History ceiling", ONE name for both the trigger and the box (Radix names the box
+  // nothing), so hearing the same words in and out ties the two together. COMPOSED rather than
+  // interpolated: the subject arrives already translated, and interpolation would make every trigger's
+  // name depend on a `t` that interpolates, which the leaking `react-i18next` stub of the client suites
+  // does not (biome-plugins/no-package-module-mock.grit).
+  const name = label
+    ? `${t("common.showHelp", "Show help")}: ${label}`
+    : t("common.showHelp", "Show help");
+  return (
+    <Popover
+      content={content}
+      label={name}
+      side={side}
+      align={align}
+      contentClassName={contentClassName}
+    >
+      {/* biome-ignore lint/a11y/useSemanticElements: a real <button> is labelable and would steal the label of any field this sits in, see above. */}
+      <span
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            e.currentTarget.click();
+          }
+        }}
+        aria-label={name}
+        className={cn(
+          // The RING is 16px; the TARGET is not, and the two are separated on purpose. A bare
+          // `h-4 w-4` gives 256px² of which `rounded-full` then clips the four corners away, so
+          // roughly 200px² are live and the outer band of the visible circle is dead: the pointer
+          // has to be near the middle to open anything. The `after` box restores the missing area
+          // without touching the drawing or the layout: it is 6px of overhang on every side,
+          // which is exactly the `gap-1.5` between this and the label it sits beside, so it never
+          // reaches the label's own text.
+          "border-border text-text-muted hover:border-border-hover hover:text-text-secondary focus-visible:outline-border-focus relative inline-flex h-4 w-4 shrink-0 cursor-help items-center justify-center rounded-full border bg-transparent p-0 text-[10px] font-medium transition-colors after:absolute after:-inset-1.5 after:content-[''] focus-visible:outline-2 focus-visible:outline-offset-2",
+          className,
+        )}
+      >
+        ?
+      </span>
+    </Popover>
+  );
+}

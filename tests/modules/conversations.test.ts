@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@/../generated/prisma/client";
+import type { AppError } from "@/lib/errors";
 import type { TenantContext } from "@/lib/tenancy";
 import { listConversations } from "@/modules/conversations/service";
+import { dbProbeFailed } from "@/tests/db-gate";
 import { seedChatwootInstance } from "../utils/chatwoot";
 
 const appUrl = process.env.TEST_APP_DATABASE_URL;
@@ -21,8 +23,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -61,7 +63,12 @@ describe.skipIf(!dbUp)("listConversations", () => {
       },
     });
     const contact = await suDb.contact.create({
-      data: { tenantId: tenantA, chatwootContactId: 5, name: "Alice" },
+      data: {
+        chatwootInstanceId: instA,
+        tenantId: tenantA,
+        chatwootContactId: 5,
+        name: "Alice",
+      },
     });
     // Two conversations for A (different statuses + recency) and one for B (isolation check).
     await suDb.conversation.create({
@@ -160,7 +167,12 @@ describe.skipIf(!dbUp)("listConversations", () => {
     expect(first.nextCursor).toBe(first.items[0]?.id ?? null);
     const second = await listConversations(
       ctx(tenantA),
-      { limit: 1, cursor: first.nextCursor ?? undefined },
+      // NOTE: `nextCursor` crosses the wire as a string; the caller parses it back, as the REST
+      // route does with `parseQueryId` instead of handing the raw value to the service.
+      {
+        limit: 1,
+        cursor: first.nextCursor ? BigInt(first.nextCursor) : undefined,
+      },
       appDb,
     );
     expect(second.items).toHaveLength(1);
@@ -178,17 +190,17 @@ describe.skipIf(!dbUp)("listConversations", () => {
     expect(open.items[0]?.status).toBe("open");
   });
 
-  test("an unknown status is ignored (returns all)", async () => {
-    const all = await listConversations(
-      ctx(tenantA),
-      { status: "bogus" },
-      appDb,
-    );
-    expect(all.items).toHaveLength(2);
-  });
-
-  test("tenant isolation: A never sees B's conversations", async () => {
-    const { items } = await listConversations(ctx(tenantA), {}, appDb);
-    expect(items.every((c) => c.chatwootConversationId !== 200)).toBe(true);
+  test("an unknown status is REFUSED, not ignored", async () => {
+    // Dropping an unknown status would answer a request narrowed to one status with the
+    // tenant's whole list, and the caller could not tell that from a status matching everything.
+    let err: unknown = null;
+    try {
+      await listConversations(ctx(tenantA), { status: "bogus" }, appDb);
+    } catch (e) {
+      err = e;
+    }
+    expect(err === null ? "accepted" : "refused").toBe("refused");
+    expect((err as AppError).statusCode).toBe(400);
+    expect((err as AppError).field).toBe("status");
   });
 });

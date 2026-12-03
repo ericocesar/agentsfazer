@@ -1,33 +1,29 @@
 import { Prisma, type PrismaClient } from "@/../generated/prisma/client";
-import { decryptJson } from "@/api/lib/crypto";
 import logger from "@/api/lib/logger";
 import basePrisma from "@/api/lib/prisma";
 import config from "@/config";
-import { assertSafeOutboundUrl } from "@/lib/ssrf";
+import { runInPoolClass } from "@/lib/pool-class";
+import { isDraining } from "@/lib/shutdown";
 import { asSuperAdminOn, runScopedOn, type TenantContext } from "@/lib/tenancy";
-import { tryResolveVaultSecret } from "@/modules/vault/service";
+import { tickFailures } from "@/lib/tick-failure";
+import { runWithWorkLabel } from "@/lib/work-label";
 import { nextBackoffMs } from "@/modules/webhooks/outbound/service";
-import {
-  DELIVERY_HEADER,
-  SIGNATURE_HEADER,
-  signOutbound,
-  TIMESTAMP_HEADER,
-} from "@/modules/webhooks/outbound/signing";
+import { alertErrMsg, loadAlertContext, sendAlert } from "./alert-send";
+import { emitDeadLetter } from "./dead-letter";
 
-// Alert delivery worker (claim + deliver). Mirrors the outbound-webhook worker: a single-replica
+// Alert delivery worker (claim + deliver), mirroring the outbound-webhook worker: a single-replica
 // tick reaps stale SENDING rows, claims due PENDING deliveries cross-tenant (FOR UPDATE SKIP
-// LOCKED), decrypts the channel URL (SSRF-checked), POSTs OUTSIDE any transaction, and records the
-// outcome (DELIVERED / back to PENDING with full-jitter backoff / DEAD). A DEBOUNCE WINDOW gates
-// fresh rows: a just-created delivery (no next_attempt_at) is only claimed once it is older than
-// ALERT_COALESCE_WINDOW_MS, so concurrent burst events accumulate into its `count` before the
-// single POST. Retries (next_attempt_at set) are claimed when due, ignoring the window.
+// LOCKED), sends each through `sendAlert` (./alert-send.ts, shared with the console's Test button)
+// OUTSIDE any transaction, and records DELIVERED / PENDING with full-jitter backoff / DEAD.
+//
+// A fresh row (no next_attempt_at) is claimed only once it is older than ALERT_COALESCE_WINDOW_MS,
+// so a burst accumulates into its `count` before the single POST. Retries are claimed when due.
 
 const MAX_ATTEMPTS = 8;
 const CLAIM_LIMIT = 50;
 const DELIVERY_CONCURRENCY = 10;
 const STALE_SENDING_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
-const MAX_ERROR_LEN = 500;
 
 export interface AlertWorkerOptions {
   base?: PrismaClient;
@@ -61,6 +57,11 @@ interface ClaimedAlert {
   level: string;
   summary: string;
   count: number;
+  turnId: string | null;
+  conversationId: bigint | null;
+  agentId: bigint | null;
+  causeKey: string | null;
+  createdAt: Date;
   attempts: number;
   type: string;
   url: string;
@@ -73,12 +74,7 @@ function sysCtx(tenantId: bigint): TenantContext {
   return { tenantId, userId: null, role: "TENANT_ADMIN" };
 }
 
-function errMsg(err: unknown): string {
-  const m = err instanceof Error ? err.message : String(err);
-  return m.length > MAX_ERROR_LEN ? `${m.slice(0, MAX_ERROR_LEN)}…` : m;
-}
-
-async function mapWithConcurrency<T, R>(
+export async function mapWithConcurrency<T, R>(
   items: T[],
   limit: number,
   fn: (item: T) => Promise<R>,
@@ -126,6 +122,8 @@ async function claimDue(
   coalesceWindowMs: number,
   tenantId?: bigint,
 ): Promise<ClaimedAlert[]> {
+  // NOTE: a tick already past its timer when SIGTERM arrives claims nothing new (src/lib/shutdown.ts).
+  if (isDraining()) return [];
   const coalesceSeconds = Math.max(0, Math.floor(coalesceWindowMs / 1000));
   const tenantClause =
     tenantId != null
@@ -162,6 +160,11 @@ async function claimDue(
         a.level,
         a.summary,
         a.count,
+        a.turn_id         AS "turnId",
+        a.conversation_id AS "conversationId",
+        a.agent_id        AS "agentId",
+        a.cause_key       AS "causeKey",
+        a.created_at      AS "createdAt",
         a.attempts,
         picked.type,
         picked.url,
@@ -170,9 +173,13 @@ async function claimDue(
   );
 }
 
+// `unsignedReason` rides on EVERY terminal write, this one included, because it describes the
+// attempt and not its outcome. The delivered row needs it most: a 2xx from a receiver that does not
+// verify signatures looks exactly like one from a receiver that will reject the next alert.
 async function finalizeDelivered(
   base: PrismaClient,
   a: ClaimedAlert,
+  unsignedReason: string | null,
 ): Promise<void> {
   await runScopedOn(base, sysCtx(a.tenantId), (db) =>
     db.alertDelivery.update({
@@ -183,9 +190,51 @@ async function finalizeDelivered(
         attempts: a.attempts + 1,
         nextAttemptAt: null,
         lastError: null,
+        unsignedReason,
       },
     }),
   );
+}
+
+// Both roads to DEAD come through here. The alert bus cannot report its own failure, so the sink is
+// the flow-log line: it is not the failing path, and ./alerts.ts refuses to turn it back into an
+// alert.
+async function finalizeDead(
+  base: PrismaClient,
+  a: ClaimedAlert,
+  attempts: number,
+  error: string,
+  unsignedReason: string | null,
+): Promise<Outcome> {
+  await runScopedOn(base, sysCtx(a.tenantId), (db) =>
+    db.alertDelivery.update({
+      where: { id: a.id },
+      data: { status: "DEAD", attempts, lastError: error, unsignedReason },
+    }),
+  );
+  // NOTE: fire-and-forget, and AFTER the write — the row is the fact, the line is the notification,
+  // and a failed line must never leave a delivery claimed forever.
+  emitDeadLetter({
+    tenantId: a.tenantId,
+    unit: "alert_delivery",
+    // NOTE: the operator asked to be told about something and was not. Nothing recovers that.
+    level: "error",
+    error,
+    detail: {
+      deliveryId: String(a.id),
+      channelId: String(a.channelId),
+      // NOTE: the stage the UNDELIVERED alert was about, which is not this line's own stage.
+      // `summary` is the body that never arrived — already sanitized and PII-free by construction,
+      // since it is what would have been posted to Discord.
+      alertStage: a.stage,
+      alertLevel: a.level,
+      summary: a.summary,
+      count: a.count,
+      attempts,
+    },
+    base,
+  });
+  return "dead";
 }
 
 async function finalizeFailure(
@@ -193,16 +242,11 @@ async function finalizeFailure(
   a: ClaimedAlert,
   error: string,
   now: () => number,
+  unsignedReason: string | null,
 ): Promise<Outcome> {
   const attemptsAfter = a.attempts + 1;
   if (attemptsAfter >= MAX_ATTEMPTS) {
-    await runScopedOn(base, sysCtx(a.tenantId), (db) =>
-      db.alertDelivery.update({
-        where: { id: a.id },
-        data: { status: "DEAD", attempts: attemptsAfter, lastError: error },
-      }),
-    );
-    return "dead";
+    return finalizeDead(base, a, attemptsAfter, error, unsignedReason);
   }
   const nextAttemptAt = new Date(now() + nextBackoffMs(attemptsAfter));
   await runScopedOn(base, sysCtx(a.tenantId), (db) =>
@@ -213,35 +257,11 @@ async function finalizeFailure(
         attempts: attemptsAfter,
         nextAttemptAt,
         lastError: error,
+        unsignedReason,
       },
     }),
   );
   return "retried";
-}
-
-// Discord-native markdown (its webhook expects `{ content }`); the generic webhook gets a versioned
-// JSON envelope. Both carry the coalesced burst count, never message text/PII.
-function buildBody(a: ClaimedAlert): { rawBody: string; contentType: string } {
-  const times = a.count > 1 ? ` (×${a.count})` : "";
-  if (a.type === "discord") {
-    const icon = a.level === "error" ? "🔴" : "🟠";
-    const content = `${icon} **fazer.ai agents** \`${a.stage ?? "—"}\` ${a.level}${times}\n${a.summary}`;
-    return {
-      rawBody: JSON.stringify({ content: content.slice(0, 1900) }),
-      contentType: "application/json",
-    };
-  }
-  return {
-    rawBody: JSON.stringify({
-      version: 1,
-      type: "alert",
-      stage: a.stage,
-      level: a.level,
-      count: a.count,
-      summary: a.summary,
-    }),
-    contentType: "application/json",
-  };
 }
 
 async function deliverClaimed(
@@ -249,78 +269,40 @@ async function deliverClaimed(
   a: ClaimedAlert,
   opts: AlertWorkerOptions,
 ): Promise<Outcome> {
-  const assertSafe = opts.assertSafe ?? assertSafeOutboundUrl;
-  const fetchImpl = opts.fetchImpl ?? fetch;
   const now = opts.now ?? (() => Date.now());
-  const timeoutMs = opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
-
-  // Decrypt the channel URL (a blocked/unparseable URL can never succeed → permanent failure).
-  let url: string;
-  try {
-    url = decryptJson<string>(a.url);
-    await assertSafe(url);
-  } catch (err) {
-    await runScopedOn(base, sysCtx(a.tenantId), (db) =>
-      db.alertDelivery.update({
-        where: { id: a.id },
-        data: {
-          status: "DEAD",
-          attempts: a.attempts + 1,
-          lastError: errMsg(err),
-        },
-      }),
-    );
-    return "dead";
-  }
-
-  // Optional HMAC secret (generic webhook), resolved through a tenant-scoped read (RLS active).
-  let secret: string | null = null;
-  if (a.secretRef && a.type === "webhook") {
-    try {
-      const ref = a.secretRef;
-      secret = await runScopedOn(base, sysCtx(a.tenantId), (db) =>
-        tryResolveVaultSecret<string>(db, ref),
-      );
-    } catch (err) {
-      return finalizeFailure(
-        base,
-        a,
-        `secret resolution failed: ${errMsg(err)}`,
-        now,
-      );
-    }
-  }
-
-  const { rawBody, contentType } = buildBody(a);
-  const ts = Math.floor(now() / 1000);
-  const headers: Record<string, string> = {
-    "content-type": contentType,
-    [DELIVERY_HEADER]: String(a.id),
-  };
-  if (secret) {
-    headers[SIGNATURE_HEADER] = signOutbound(secret, ts, rawBody);
-    headers[TIMESTAMP_HEADER] = String(ts);
-  }
-
-  let status: number;
-  try {
-    const res = await fetchImpl(url, {
-      method: "POST",
-      headers,
-      body: rawBody,
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    status = res.status;
-  } catch (err) {
-    return finalizeFailure(base, a, `request failed: ${errMsg(err)}`, now);
-  }
-
-  if (status >= 200 && status < 300) {
-    await finalizeDelivered(base, a);
+  // The names an operator reads the alert by; an unreadable context sends the alert without them.
+  const context = await loadAlertContext(base, {
+    tenantId: a.tenantId,
+    conversationId: a.conversationId,
+    agentId: a.agentId,
+    firstAt: a.createdAt,
+  }).catch((err) => {
+    logger.warn({ err, alertId: String(a.id) }, "alert context unreadable");
+    return null;
+  });
+  const res = await sendAlert(
+    base,
+    sysCtx(a.tenantId),
+    { ...a, deliveryId: String(a.id), context },
+    {
+      fetchImpl: opts.fetchImpl,
+      assertSafe: opts.assertSafe,
+      now: opts.now,
+      requestTimeoutMs: opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
+    },
+  );
+  if (res.ok) {
+    await finalizeDelivered(base, a, res.unsignedReason);
     return "delivered";
   }
-  return finalizeFailure(base, a, `non-2xx response: ${status}`, now);
+  // A URL that cannot be decrypted or is not allowed to be reached is permanent: no amount of
+  // retrying turns it into a deliverable one, so the ladder is skipped and the row goes straight to
+  // DEAD (which is also what writes the flow-log line about the alert that never arrived).
+  const error = res.error ?? "delivery failed";
+  if (res.stoppedAt === "url") {
+    return finalizeDead(base, a, a.attempts + 1, error, res.unsignedReason);
+  }
+  return finalizeFailure(base, a, error, now, res.unsignedReason);
 }
 
 export async function processAlertBatch(
@@ -369,6 +351,8 @@ function workerState(): WorkerState {
   return g[WORKER_KEY] as WorkerState;
 }
 
+const alertTickFailures = tickFailures();
+
 async function tick(base: PrismaClient, state: WorkerState): Promise<void> {
   if (state.running) return; // single-replica reentrancy guard
   state.running = true;
@@ -384,21 +368,35 @@ async function tick(base: PrismaClient, state: WorkerState): Promise<void> {
         summary.dead,
       );
     }
+    alertTickFailures.succeeded();
   } catch (err) {
-    logger.error("Alert tick failed: %s", errMsg(err));
+    alertTickFailures.failed(
+      err,
+      {},
+      "Alert tick failed: %s",
+      alertErrMsg(err),
+    );
   } finally {
     state.running = false;
   }
 }
 
+// The execution alert deliveries run as `alerts:delivery`: the label is entered where the timer is created, so every pass
+// inherits it, and a statement that times out in one names this work (docs/logs.md, "Database").
 export function startAlertWorker(opts: AlertWorkerOptions = {}): void {
-  const state = workerState();
-  if (state.timer) return; // singleton (survives bun --hot via globalThis)
-  const base = opts.base ?? basePrisma;
-  const intervalMs = config.alertWorker.intervalMs;
-  state.timer = setInterval(() => void tick(base, state), intervalMs);
-  state.timer.unref?.();
-  logger.info("Alert worker started (interval %dms)", intervalMs);
+  runWithWorkLabel("alerts:delivery", () => {
+    const state = workerState();
+    if (state.timer) return; // singleton (survives bun --hot via globalThis)
+    const base = opts.base ?? basePrisma;
+    const intervalMs = config.alertWorker.intervalMs;
+    // NOTE: background pool: nobody is waiting on a delivery to a third party this second.
+    state.timer = setInterval(
+      () => void runInPoolClass("background", () => tick(base, state)),
+      intervalMs,
+    );
+    state.timer.unref?.();
+    logger.info("Alert worker started (interval %dms)", intervalMs);
+  });
 }
 
 export function stopAlertWorker(): void {

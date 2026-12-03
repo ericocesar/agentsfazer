@@ -7,8 +7,9 @@ import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import {
   isVaultIdRef,
   resolveVaultRefByName,
-  tryResolveVaultEntry,
+  tryResolveApiKeyEntry,
 } from "@/modules/vault/service";
+import { readProviderJson } from "./provider-listing";
 
 // Non-chat model ids to filter out from OpenAI listings.
 const OPENAI_FILTER_SEGMENTS = [
@@ -86,16 +87,18 @@ async function resolveApiKey(
   credentialRef: string,
 ): Promise<string | null> {
   // credentialRef can be a vault entry NAME (stored by older agent configs) or a vault:<id> ref.
-  // Names must be resolved to vault:<id> first — tryResolveVaultEntry expects the ref format.
+  // Names must be resolved to vault:<id> first — tryResolveApiKeyEntry expects the ref format.
   const ref = isVaultIdRef(credentialRef)
     ? credentialRef
     : await resolveNameToRef(base, ctx, credentialRef);
   if (!ref) return null;
   const entry = await runScopedOn(base, ctx, (db) =>
-    tryResolveVaultEntry<unknown>(db, ref),
+    tryResolveApiKeyEntry(db, ref),
   );
-  if (!entry) return null;
-  return typeof entry.secret === "string" ? entry.secret : null;
+  // NOTE: one null for three states, and that is right here: the picker lists what it can, and an
+  // unusable credential produces the same empty list as a missing one. The `state` split exists for
+  // the runtime paths, where the operator needs the reason in a log line.
+  return entry.state === "ok" ? entry.secret : null;
 }
 
 async function resolveNameToRef(
@@ -140,6 +143,7 @@ export async function listProviderModels(
       `unknown ${capability} provider: ${provider}`,
       400,
       "errors.unknownProvider",
+      { capability, provider },
     );
   }
 
@@ -148,7 +152,7 @@ export async function listProviderModels(
 
   if (!credentialRef) {
     throw new AppError(
-      "credentialRef is required to list provider models",
+      "A credential is required to list provider models.",
       400,
       "errors.credentialRequired",
     );
@@ -156,7 +160,7 @@ export async function listProviderModels(
 
   if (provider === "openai-compatible" && !baseURL) {
     throw new AppError(
-      "baseURL is required for openai-compatible provider",
+      "A base URL is required for this provider.",
       400,
       "errors.baseUrlRequired",
     );
@@ -191,19 +195,21 @@ export async function listProviderModels(
             `OpenAI models endpoint returned ${res.status}`,
             502,
             "errors.providerModelsFailed",
+            { provider, status: res.status },
           );
         }
-        const json = (await res.json()) as unknown;
+        const json = await readProviderJson(res, provider);
         const data = (json as { data?: unknown[] }).data;
         if (!Array.isArray(data)) {
           throw new AppError(
             "unexpected OpenAI models response",
             502,
-            "errors.providerModelsFailed",
+            "errors.providerListUnexpectedResponse",
+            { provider },
           );
         }
         return data
-          .map((m) => (m as { id?: unknown }).id)
+          .map((m) => (m as { id?: unknown } | null)?.id)
           .filter((id): id is string => typeof id === "string")
           .filter(openAiCapabilityFilter(capability))
           .sort((a, b) => b.localeCompare(a))
@@ -220,19 +226,21 @@ export async function listProviderModels(
             `DeepSeek models endpoint returned ${res.status}`,
             502,
             "errors.providerModelsFailed",
+            { provider, status: res.status },
           );
         }
-        const json = (await res.json()) as unknown;
+        const json = await readProviderJson(res, provider);
         const data = (json as { data?: unknown[] }).data;
         if (!Array.isArray(data)) {
           throw new AppError(
             "unexpected DeepSeek models response",
             502,
-            "errors.providerModelsFailed",
+            "errors.providerListUnexpectedResponse",
+            { provider },
           );
         }
         return data
-          .map((m) => (m as { id?: unknown }).id)
+          .map((m) => (m as { id?: unknown } | null)?.id)
           .filter((id): id is string => typeof id === "string")
           .sort((a, b) => b.localeCompare(a))
           .map((id) => ({ id }));
@@ -249,21 +257,23 @@ export async function listProviderModels(
             `OpenRouter models endpoint returned ${res.status}`,
             502,
             "errors.providerModelsFailed",
+            { provider, status: res.status },
           );
         }
-        const json = (await res.json()) as unknown;
+        const json = await readProviderJson(res, provider);
         const data = (json as { data?: unknown[] }).data;
         if (!Array.isArray(data)) {
           throw new AppError(
             "unexpected OpenRouter models response",
             502,
-            "errors.providerModelsFailed",
+            "errors.providerListUnexpectedResponse",
+            { provider },
           );
         }
         const result: ProviderModel[] = [];
         for (const m of data) {
-          const model = m as { id?: unknown; name?: unknown };
-          if (typeof model.id !== "string") continue;
+          const model = m as { id?: unknown; name?: unknown } | null;
+          if (typeof model?.id !== "string") continue;
           const entry: ProviderModel = { id: model.id };
           if (typeof model.name === "string") entry.label = model.name;
           result.push(entry);
@@ -284,21 +294,23 @@ export async function listProviderModels(
             `Anthropic models endpoint returned ${res.status}`,
             502,
             "errors.providerModelsFailed",
+            { provider, status: res.status },
           );
         }
-        const json = (await res.json()) as unknown;
+        const json = await readProviderJson(res, provider);
         const data = (json as { data?: unknown[] }).data;
         if (!Array.isArray(data)) {
           throw new AppError(
             "unexpected Anthropic models response",
             502,
-            "errors.providerModelsFailed",
+            "errors.providerListUnexpectedResponse",
+            { provider },
           );
         }
         const result: ProviderModel[] = [];
         for (const m of data) {
-          const model = m as { id?: unknown; display_name?: unknown };
-          if (typeof model.id !== "string") continue;
+          const model = m as { id?: unknown; display_name?: unknown } | null;
+          if (typeof model?.id !== "string") continue;
           const entry: ProviderModel = { id: model.id };
           if (typeof model.display_name === "string") {
             entry.label = model.display_name;
@@ -321,15 +333,17 @@ export async function listProviderModels(
             `Google models endpoint returned ${res.status}`,
             502,
             "errors.providerModelsFailed",
+            { provider, status: res.status },
           );
         }
-        const json = (await res.json()) as unknown;
+        const json = await readProviderJson(res, provider);
         const models = (json as { models?: unknown[] }).models;
         if (!Array.isArray(models)) {
           throw new AppError(
             "unexpected Google models response",
             502,
-            "errors.providerModelsFailed",
+            "errors.providerListUnexpectedResponse",
+            { provider },
           );
         }
         const result: ProviderModel[] = [];
@@ -338,8 +352,8 @@ export async function listProviderModels(
             name?: unknown;
             displayName?: unknown;
             supportedGenerationMethods?: unknown[];
-          };
-          if (typeof model.name !== "string") continue;
+          } | null;
+          if (typeof model?.name !== "string") continue;
           const methods = model.supportedGenerationMethods;
           if (!Array.isArray(methods) || !methods.includes("generateContent")) {
             continue;
@@ -371,19 +385,21 @@ export async function listProviderModels(
             `OpenAI-compatible models endpoint returned ${res.status}`,
             502,
             "errors.providerModelsFailed",
+            { provider, status: res.status },
           );
         }
-        const json = (await res.json()) as unknown;
+        const json = await readProviderJson(res, provider);
         const data = (json as { data?: unknown[] }).data;
         if (!Array.isArray(data)) {
           throw new AppError(
             "unexpected OpenAI-compatible models response",
             502,
-            "errors.providerModelsFailed",
+            "errors.providerListUnexpectedResponse",
+            { provider },
           );
         }
         return data
-          .map((m) => (m as { id?: unknown }).id)
+          .map((m) => (m as { id?: unknown } | null)?.id)
           .filter((id): id is string => typeof id === "string")
           .sort((a, b) => b.localeCompare(a))
           .map((id) => {
@@ -396,12 +412,19 @@ export async function listProviderModels(
         throw new AppError(`unsupported provider: ${provider}`, 400);
     }
   } catch (e) {
-    // Re-throw AppErrors as-is; wrap network/timeout errors.
+    // NOTE: re-throw AppErrors as-is; wrap network/timeout errors. What reaches here has to BE a
+    // network error, which is why every read of the parsed body above is null-safe: a `TypeError`
+    // off `null` would land here looking like a refused connection.
     if (e instanceof AppError) throw e;
+    // NOTE: the user-facing sentence carries the PROVIDER, not the error text: Bun's header validation
+    // puts the offending header VALUE (the vault secret) in its message, which would answer a
+    // write-only credential back to the caller. The text stays in `message`, the log line; the catalog
+    // entry has no placeholder for it.
     throw new AppError(
       `failed to list models: ${e instanceof Error ? e.message : String(e)}`,
       502,
-      "errors.providerModelsFailed",
+      "errors.providerListUnreachable",
+      { provider },
     );
   }
 }

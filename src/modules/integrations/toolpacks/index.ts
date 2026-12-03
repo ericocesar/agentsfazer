@@ -4,6 +4,8 @@
 import "./asaas";
 import "./google-calendar";
 import "./google-drive";
+import "./google-sheets";
+import "./resend";
 
 export {
   argsFromZod,
@@ -13,6 +15,7 @@ export {
   getToolpackToolViews,
   type IntegrationSelection,
   registerToolpack,
+  type SideEffectErrorReporter,
   type ToolArgSpec,
   type Toolpack,
   type ToolpackCtx,

@@ -3,8 +3,10 @@ import {
   createGoogleUser,
   getUserByEmail,
   getUserByGoogleId,
+  isAdminAnywhere,
   isEmailDomainAllowed,
   linkGoogleIdToUser,
+  requireSessionUser,
   resolveDefaultTenantId,
 } from "@/api/features/auth/auth.service";
 import { isSetupRequired } from "@/api/features/auth/setup.service";
@@ -95,7 +97,7 @@ export async function upsertGoogleUser(
 ): Promise<AuthUser> {
   const byGoogleId = await getUserByGoogleId(profile.sub);
   if (byGoogleId) {
-    return byGoogleId;
+    return requireSessionUser(byGoogleId);
   }
 
   // NOTE: Reject unverified Google emails before any account creation or
@@ -114,13 +116,11 @@ export async function upsertGoogleUser(
     if (byEmail.googleId && byEmail.googleId !== profile.sub) {
       throw new GoogleIdMismatchError();
     }
-    // NOTE: An elevated row (TENANT_ADMIN/SUPER_ADMIN) that has never logged in is
-    // almost always one an operator pre-created via `bun set-admin <email>`. Allowing
-    // first-time Google linking on such a row would let anyone holding
-    // email_verified=true for that address (e.g. a Workspace admin or insider) take over
-    // the account. Require at least one password login to prove inbox control before
-    // Google linking becomes available for elevated accounts.
-    if (byEmail.role !== "AGENT" && byEmail.lastLoginAt === null) {
+    // NOTE: an elevated account (SUPER_ADMIN, or admin of ANY tenant, since one account carries
+    // every membership) that never logged in was almost always pre-created by `bun set-admin`.
+    // First-time Google linking there would let anyone holding email_verified=true for that address
+    // (a Workspace admin, an insider) take it over, so one password login must come first.
+    if (isAdminAnywhere(byEmail) && byEmail.lastLoginAt === null) {
       throw new GoogleAdminLinkBlockedError();
     }
     const linked = await linkGoogleIdToUser(byEmail.id, profile.sub);
@@ -143,7 +143,7 @@ export async function upsertGoogleUser(
     throw new GoogleEmailDomainNotAllowedError();
   }
 
-  // NOTE: a self-signup user must join a tenant; with none provisioned there is nothing
+  // A self-signup user must join a tenant; with none provisioned there is nothing
   // to join, so treat it like closed registration rather than create a tenant-less row.
   const tenantId = await resolveDefaultTenantId();
   if (tenantId === null) {
@@ -162,7 +162,7 @@ export async function upsertGoogleUser(
     });
   } catch (error) {
     const existing = await getUserByGoogleId(profile.sub);
-    if (existing) return existing;
+    if (existing) return requireSessionUser(existing);
     throw error;
   }
 }

@@ -1,6 +1,15 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from "bun:test";
 import config from "@/config";
 import {
+  asPersonRow,
   mockCreate,
   mockFindFirst,
   mockFindUnique,
@@ -13,12 +22,30 @@ import {
 
 setupPrismaMock();
 
-const mockJwtVerify = mock(() => Promise.resolve({ payload: {} as unknown }));
+// `mock.module` is process-global and PERMANENT: this stub answers every JWT verification in every
+// file that runs after this one, session cookies included. Only the exports NAMED here are replaced
+// (`SignJWT` and the rest survive), and `jwtVerify` DELEGATES to the real implementation unless a
+// test overrides it, which is why `beforeEach` clears rather than resets. A bare `mockReset()` makes
+// it return `undefined`, a TypeError one `.payload` later that every caller reports as an invalid
+// token: every later session cookie becomes a 401 that names the cookie, not the mock.
+
+// A PLAIN SNAPSHOT, taken before the mock is installed. `await import()` returns the LIVE namespace,
+// which Bun rewrites in place when `mock.module` runs, so handing it back in `afterAll` would
+// re-register the stub rather than undo it, and the spread would copy the stub.
+const realJose = { ...(await import("jose")) };
+
+const mockJwtVerify = mock(
+  realJose.jwtVerify as unknown as (...args: unknown[]) => Promise<unknown>,
+);
 
 mock.module("jose", () => ({
   createRemoteJWKSet: () => null,
   jwtVerify: mockJwtVerify,
 }));
+
+afterAll(() => {
+  mock.module("jose", () => realJose);
+});
 
 const {
   verifyGoogleIdToken,
@@ -30,7 +57,7 @@ const {
   GoogleRegistrationDisabledError,
 } = await import("@/api/features/auth/google.service");
 
-// NOTE: Use the real setup state machine (mock.module is process-global and
+// Use the real setup state machine (mock.module is process-global and
 // would leak into setup.service.test.ts).
 const { completeSetup, initSetupState } = await import(
   "@/api/features/auth/setup.service"
@@ -38,14 +65,46 @@ const { completeSetup, initSetupState } = await import(
 
 const originalSignupEnabled = config.signupEnabled;
 
+// The snapshot `afterAll` hands back must still hold the REAL exports after the mock is installed.
+// Asserted because a live namespace differs from the spread by three characters and behaves the same
+// until some file imports `jose` after this one has run.
+describe("the jose snapshot survives its own mock", () => {
+  test("the snapshot's jwtVerify is not the stub", () => {
+    expect(realJose.jwtVerify).not.toBe(
+      mockJwtVerify as unknown as typeof realJose.jwtVerify,
+    );
+  });
+
+  test("the snapshot still carries the exports the stub does not replace", () => {
+    expect(typeof realJose.SignJWT).toBe("function");
+  });
+});
+
 describe("google.service", () => {
   beforeEach(() => {
     resetPrismaMocks();
-    mockJwtVerify.mockReset();
+    // NOTE: `mockReset` would strip the delegation above and leave this returning `undefined` for
+    // the rest of the process. Clear the call log, keep the real implementation.
+    mockJwtVerify.mockClear();
     // NOTE: Default to "setup done, signup open" so the existing creation tests
     // pass the registration gate; specific tests override these.
     completeSetup();
     config.signupEnabled = true;
+  });
+
+  // Asserted here because this is the only place the leak can be caught before it lands elsewhere:
+  // THIS function answers every JWT verification in the process from now on, so it must still verify
+  // a real token after `beforeEach`, which a `mockReset()` or a non-delegating stub would take away.
+  test("a caller that is not this file still gets a working jwtVerify", async () => {
+    const { SignJWT, jwtVerify } = await import("jose");
+    const key = new TextEncoder().encode("a-throwaway-key-32-chars-long!!!");
+    const token = await new SignJWT({ marker: "round-trip" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setExpirationTime("5m")
+      .sign(key);
+
+    const { payload } = await jwtVerify(token, key);
+    expect(payload.marker).toBe("round-trip");
   });
 
   afterEach(() => {
@@ -118,7 +177,11 @@ describe("google.service", () => {
 
       const result = await upsertGoogleUser(baseProfile);
 
-      expect(result).toEqual(existing);
+      // NOTE: the session user: the person, running under their membership.
+      expect(result).toEqual({
+        ...existing,
+        memberships: asPersonRow(existing).memberships,
+      });
       expect(mockFindFirst).not.toHaveBeenCalled();
       expect(mockCreate).not.toHaveBeenCalled();
       expect(mockUpdate).not.toHaveBeenCalled();
@@ -255,8 +318,8 @@ describe("google.service", () => {
             email: "user@example.com",
             googleId: "google-sub-123",
             name: "Jane Doe",
-            tenantId: BigInt(1),
-            role: "AGENT",
+            // NOTE: the person and their first membership, in one statement.
+            memberships: { create: { tenantId: BigInt(1), role: "AGENT" } },
           },
         }),
       );
@@ -305,7 +368,11 @@ describe("google.service", () => {
 
         expect(mockCreate).toHaveBeenCalledWith(
           expect.objectContaining({
-            data: expect.objectContaining({ role: "TENANT_ADMIN" }),
+            data: expect.objectContaining({
+              memberships: {
+                create: expect.objectContaining({ role: "TENANT_ADMIN" }),
+              },
+            }),
           }),
         );
       } finally {
@@ -346,7 +413,10 @@ describe("google.service", () => {
 
       const result = await upsertGoogleUser(baseProfile);
 
-      expect(result).toEqual(created);
+      expect(result).toEqual({
+        ...created,
+        memberships: asPersonRow(created).memberships,
+      });
       expect(mockFindUnique).toHaveBeenCalledTimes(2);
     });
 

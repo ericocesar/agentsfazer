@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@/../generated/prisma/client";
+import { AppError } from "@/lib/errors";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import {
   chooseVariant,
@@ -13,6 +14,15 @@ import {
   updateExperiment,
   type Variant,
 } from "@/modules/experiments/service";
+import { dbProbeFailed } from "@/tests/db-gate";
+
+// The context these calls take: the tenant id came from a row this test created, so it carries
+// TENANT_ADMIN, the role that tells `runScopedOn` the id never came from outside.
+const ctxOf = (tenantId: bigint): TenantContext => ({
+  tenantId,
+  userId: null,
+  role: "TENANT_ADMIN",
+});
 
 describe("chooseVariant (deterministic)", () => {
   const variants: Variant[] = [
@@ -51,8 +61,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -80,7 +90,7 @@ describe.skipIf(!dbUp)("resolveVariantOverride", () => {
     });
     agentId = agent.id;
     await createExperiment({
-      tenantId,
+      ctx: ctxOf(tenantId),
       name: "prompts",
       agentId,
       variants: [
@@ -141,12 +151,24 @@ describe.skipIf(!dbUp)("resolveVariantOverride", () => {
 
 describe.skipIf(!dbUp)("experiments CRUD + results", () => {
   let tnt = 0n;
+  // An experiment names the agent it applies to, so every row this describe writes needs one.
+  let target = 0n;
 
   beforeAll(async () => {
     const t = await suDb.tenant.create({
       data: { name: "ABC", slug: `abc-${process.pid}` },
     });
     tnt = t.id;
+    const a = await suDb.agent.create({
+      data: {
+        tenantId: tnt,
+        name: "target",
+        systemPrompt: "BASE",
+        modelConfig: { provider: "openai", model: "gpt-4o-mini" },
+      },
+      select: { id: true },
+    });
+    target = a.id;
   });
 
   afterAll(async () => {
@@ -165,20 +187,21 @@ describe.skipIf(!dbUp)("experiments CRUD + results", () => {
 
   test("CRUD + results reflect conversions per variant", async () => {
     const { id } = await createExperiment({
-      tenantId: tnt,
+      ctx: ctxOf(tnt),
       name: "x",
+      agentId: target,
       variants: [
         { key: "a", weight: 1 },
         { key: "b", weight: 1 },
       ],
       base: appDb,
     });
-    expect((await getExperiment(tnt, id, appDb)).name).toBe("x");
-    expect((await listExperiments(tnt, appDb)).length).toBeGreaterThanOrEqual(
-      1,
-    );
+    expect((await getExperiment(ctxOf(tnt), id, appDb)).name).toBe("x");
+    expect(
+      (await listExperiments(ctxOf(tnt), appDb)).length,
+    ).toBeGreaterThanOrEqual(1);
     const upd = await updateExperiment({
-      tenantId: tnt,
+      ctx: ctxOf(tnt),
       id,
       enabled: false,
       base: appDb,
@@ -205,13 +228,118 @@ describe.skipIf(!dbUp)("experiments CRUD + results", () => {
     await suDb.conversionEvent.create({
       data: { tenantId: tnt, threadId: "th-1", source: "test" },
     });
-    const res = await experimentResults(tnt, id, appDb);
+    const res = await experimentResults(ctxOf(tnt), id, appDb);
     const a = res.variants.find((v) => v.key === "a");
     expect(a?.assigned).toBe(2);
     expect(a?.converted).toBe(1);
     expect(a?.conversionRate).toBe(0.5);
 
-    await deleteExperiment(tnt, id, appDb);
-    expect(getExperiment(tnt, id, appDb)).rejects.toThrow();
+    await deleteExperiment(ctxOf(tnt), id, appDb);
+    expect(getExperiment(ctxOf(tnt), id, appDb)).rejects.toThrow();
+  });
+
+  test("an experiment names the agent it applies to, on the create and on the update", async () => {
+    const variants: Variant[] = [{ key: "a", weight: 1 }];
+
+    // Absent is what a caller reading "or null for any agent" sends, and the row it would write is
+    // one `resolveVariantOverride` can never match: that lookup is by exact id, so the experiment
+    // reads `enabled: true` everywhere and overrides no turn, ever.
+    const loose = await createExperiment({
+      ctx: ctxOf(tnt),
+      name: "loose",
+      variants,
+      base: appDb,
+    }).catch((e: unknown) => e);
+    expect(loose).toBeInstanceOf(AppError);
+    const l = loose as AppError;
+    expect({
+      status: l.statusCode,
+      key: l.translationKey,
+      field: l.field,
+    }).toEqual({
+      status: 400,
+      key: "errors.experimentAgentRequired",
+      field: "agentId",
+    });
+    expect(
+      await suDb.experiment.count({ where: { tenantId: tnt, name: "loose" } }),
+    ).toBe(0);
+
+    // And the PATCH, which is the half that costs: clearing the agent of an experiment that works
+    // reads as "widen it to every agent" and silences it instead.
+    const { id } = await createExperiment({
+      ctx: ctxOf(tnt),
+      name: "bound",
+      agentId: target,
+      variants,
+      base: appDb,
+    });
+    const cleared = await updateExperiment({
+      ctx: ctxOf(tnt),
+      id,
+      agentId: null,
+      base: appDb,
+    }).catch((e: unknown) => e);
+    expect(cleared).toBeInstanceOf(AppError);
+    expect((cleared as AppError).translationKey).toBe(
+      "errors.experimentAgentRequired",
+    );
+    expect(
+      (
+        await suDb.experiment.findUniqueOrThrow({
+          where: { id },
+          select: { agentId: true },
+        })
+      ).agentId,
+    ).toBe(target);
+
+    // NOTE: The positive control the two refusals are FOR: an agent-less row stored before the rule is exactly
+    // what they prevent, and it still overrides nobody. `bound` goes first, so the agent-less row is the
+    // only enabled experiment left and a null answer can only be about it.
+    await deleteExperiment(ctxOf(tnt), id, appDb);
+    expect(
+      await suDb.experiment.count({
+        where: { tenantId: tnt, agentId: target, enabled: true },
+      }),
+    ).toBe(0);
+    const legacy = await suDb.experiment.create({
+      data: {
+        tenantId: tnt,
+        name: "legacy",
+        agentId: null,
+        variants: [{ key: "a", weight: 1, systemPrompt: "LEGACY" }],
+        enabled: true,
+      },
+      select: { id: true },
+    });
+    expect(
+      await runScopedOn(appDb, ctxOf(tnt), (db) =>
+        resolveVariantOverride(db, {
+          tenantId: tnt,
+          agentId: target,
+          threadId: `${tnt}:1:547`,
+        }),
+      ),
+    ).toBeNull();
+
+    // NOTE: Such a row stays inert, and naming an agent is what repairs it. The patch names only the agent,
+    // which is the whole repair an operator has, and the same resolver then answers with the variant on
+    // a thread that has no assignment yet.
+    await updateExperiment({
+      ctx: ctxOf(tnt),
+      id: legacy.id,
+      agentId: target,
+      base: appDb,
+    });
+    expect(
+      await runScopedOn(appDb, ctxOf(tnt), (db) =>
+        resolveVariantOverride(db, {
+          tenantId: tnt,
+          agentId: target,
+          threadId: `${tnt}:1:547-repaired`,
+        }),
+      ),
+    ).toBe("LEGACY");
+    await suDb.experiment.delete({ where: { id: legacy.id } });
   });
 });

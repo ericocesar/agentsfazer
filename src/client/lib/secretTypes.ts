@@ -1,4 +1,4 @@
-// Client-side mirror of the predefined secret-type ids (item 8). The source of truth for behavior
+// Client-side mirror of the predefined secret-type ids. The source of truth for behavior
 // (how each type injects the credential + its connectivity test) is the server catalog in
 // `src/modules/vault/secret-types.ts`; the client mirrors only what the UI needs: the id list (type
 // picker), the logical service (logo + the per-context "compatible types" filter), and whether the
@@ -6,6 +6,7 @@
 // Keep this list in sync when adding a type on the server.
 export const SECRET_TYPE_IDS = [
   "generic",
+  "multi_field",
   "bearer_token",
   "header",
   "basic_auth",
@@ -16,8 +17,10 @@ export const SECRET_TYPE_IDS = [
   "deepseek",
   "openrouter",
   "openai_compatible",
+  "typesafe",
   "elevenlabs",
   "asaas",
+  "resend",
   "chatwoot_api_token",
   "langfuse",
   "google_oauth",
@@ -47,10 +50,15 @@ export interface SecretTypeMeta {
   // like OAuth). The form renders no value/field inputs and submits `value: {}` (mirrors
   // server-side managedBlob).
   managedBlob?: boolean;
+  // The VALUE is an object whose field NAMES the operator chooses (mirrors server-side
+  // operatorFields): the form renders one name + masked value row per field, and an HTTP tool reads
+  // each as `{{secret.<field>}}`.
+  operatorFields?: boolean;
 }
 
 export const SECRET_TYPE_META: Record<SecretTypeId, SecretTypeMeta> = {
   generic: { supportsBaseUrl: true },
+  multi_field: { supportsBaseUrl: true, operatorFields: true },
   bearer_token: { supportsBaseUrl: true },
   header: { needsParamName: true, supportsBaseUrl: true },
   basic_auth: { supportsBaseUrl: true },
@@ -67,8 +75,10 @@ export const SECRET_TYPE_META: Record<SecretTypeId, SecretTypeMeta> = {
     supportsBaseUrl: true,
     requiresBaseUrl: true,
   },
+  typesafe: { service: "typesafe", testable: true, supportsBaseUrl: true },
   elevenlabs: { service: "elevenlabs", testable: true },
   asaas: { service: "asaas", testable: true },
+  resend: { service: "resend", testable: true },
   chatwoot_api_token: {
     service: "chatwoot",
     testable: true,
@@ -122,6 +132,30 @@ export function secretTypeSupportsBaseUrl(
   return !!(id && SECRET_TYPE_META[id as SecretTypeId]?.supportsBaseUrl);
 }
 
+// The client half of the server's gate. A base URL stored on a kind that has no use for one is not
+// prepended to anything, so the console must not decide with it either: the tool editor accepts a
+// RELATIVE url_template only when a credential supplies a base, and reading the stray value there
+// would let an operator save a tool the runtime refuses to build. The carve-out is the server's, to
+// the letter: a kind this build does not KNOW refuses nothing, so a row written by a newer build
+// keeps whatever it has. `Object.hasOwn` and not `in`, because `in` walks the prototype and would
+// call `toString` a known credential type.
+export function secretTypeRefusesBaseUrl(
+  id: string | null | undefined,
+): boolean {
+  return (
+    !!id &&
+    Object.hasOwn(SECRET_TYPE_META, id) &&
+    !SECRET_TYPE_META[id as SecretTypeId].supportsBaseUrl
+  );
+}
+
+export function dialableBaseUrl(
+  kind: string | null | undefined,
+  baseUrl: string | null | undefined,
+): string | null {
+  return secretTypeRefusesBaseUrl(kind) ? null : (baseUrl ?? null);
+}
+
 export function secretTypeRequiresBaseUrl(
   id: string | null | undefined,
 ): boolean {
@@ -138,4 +172,10 @@ export function secretTypeService(
   id: string | null | undefined,
 ): string | undefined {
   return id ? SECRET_TYPE_META[id as SecretTypeId]?.service : undefined;
+}
+
+export function secretTypeHasOperatorFields(
+  id: string | null | undefined,
+): boolean {
+  return !!(id && SECRET_TYPE_META[id as SecretTypeId]?.operatorFields);
 }

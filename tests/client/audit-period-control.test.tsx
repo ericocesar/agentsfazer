@@ -1,0 +1,256 @@
+/// <reference lib="dom" />
+
+// The period control, rendered. `auditPeriod` (pure, in `audit-period.test.ts`) answers which row
+// the bounds mean; the rules here are about the WIRING: what the page puts in the URL, which clock
+// a handler reads, and when the draft may disagree with the committed window.
+
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router";
+import { ToastProvider } from "@/client/components";
+import * as AuthModule from "@/client/contexts/AuthContext";
+import { stubExports } from "@/tests/utils/module-stub";
+
+// The page reads the principal's role to decide whether to offer the scope selector. These files
+// are not about that, so the stub hands it an ordinary TENANT_ADMIN.
+stubExports(AuthModule, {
+  useAuth: () => ({ user: { role: "TENANT_ADMIN" } }),
+});
+
+const { AuditPage } = await import("@/client/pages/AuditPage");
+
+const realFetch = globalThis.fetch;
+
+beforeEach(() => {
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({ entries: [], nextCursor: null, latestAt: null }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )) as unknown as typeof fetch;
+});
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = realFetch;
+  setSystemTime();
+});
+
+// The search string as the page last wrote it, so a test can assert what a shared link would carry.
+let search = "";
+function Probe() {
+  search = useLocation().search;
+  return null;
+}
+
+// The controls are found positionally: no i18n backend is configured under test, so pinning label
+// strings would fail on a copy edit. The page renders exactly two `<select>`s: the door, then the
+// period.
+function mount(url: string) {
+  const view = render(
+    <ToastProvider>
+      <MemoryRouter initialEntries={[url]}>
+        <AuditPage />
+        <Probe />
+      </MemoryRouter>
+    </ToastProvider>,
+  );
+  const selects = view.container.querySelectorAll("select");
+  expect(selects).toHaveLength(2);
+  return {
+    ...view,
+    period: selects[1] as HTMLSelectElement,
+    dates: () =>
+      Array.from(
+        view.container.querySelectorAll<HTMLInputElement>('input[type="date"]'),
+      ),
+  };
+}
+
+function pick(select: HTMLSelectElement, value: string) {
+  fireEvent.change(select, { target: { value } });
+}
+
+// 2026-08-31 is a Monday, so `this-week` and `today` are the same two dates and the derivation
+// cannot tell them apart; the preset later in the list must still be the one selected.
+test("a preset whose window another preset also names stays picked", async () => {
+  setSystemTime(new Date("2026-08-31T12:00:00Z"));
+  const view = mount("/audit");
+  await waitFor(() => expect(view.period.value).toBe(""));
+
+  pick(view.period, "this-week");
+
+  await waitFor(() => expect(view.period.value).toBe("this-week"));
+  // And the link carries it, which is the only way the choice survives a paste.
+  expect(new URLSearchParams(search).get("period")).toBe("this-week");
+  expect(new URLSearchParams(search).get("from")).toBe("2026-08-31");
+});
+
+// The handler runs long after the render that created it. A page left open overnight renders once,
+// before midnight, and a preset resolved from that render's `today` is a day behind.
+//
+// The two instants are built from LOCAL components, not a `Z` literal: `todayKey` reads the local
+// calendar, so west of UTC `2026-08-31T23:59Z` and `2026-09-01T00:01Z` are the same local day.
+// `bun test` pins UTC, which would make a `Z` literal pass while testing nothing.
+const BEFORE_MIDNIGHT = new Date(2026, 7, 31, 23, 59);
+const AFTER_MIDNIGHT = new Date(2026, 8, 1, 0, 1);
+
+test("a preset picked after midnight resolves against the new day", async () => {
+  setSystemTime(BEFORE_MIDNIGHT);
+  const view = mount("/audit");
+  await waitFor(() => expect(view.period.value).toBe(""));
+
+  setSystemTime(AFTER_MIDNIGHT);
+  pick(view.period, "today");
+
+  await waitFor(() => expect(view.period.value).toBe("today"));
+  const params = new URLSearchParams(search);
+  expect([params.get("from"), params.get("to")]).toEqual([
+    "2026-09-01",
+    "2026-09-01",
+  ]);
+});
+
+// Showing two inputs is not a query: seeding them with today would commit that window, narrowing
+// the trail before the operator typed a range.
+test("opening custom on an unfiltered trail commits no window", async () => {
+  setSystemTime(BEFORE_MIDNIGHT);
+  const view = mount("/audit");
+  await waitFor(() => expect(view.period.value).toBe(""));
+
+  pick(view.period, "custom");
+
+  await waitFor(() => expect(view.dates()).toHaveLength(2));
+  expect(view.dates().map((d) => d.value)).toEqual(["", ""]);
+  const params = new URLSearchParams(search);
+  expect([params.get("from"), params.get("to")]).toEqual([null, null]);
+  expect(params.get("period")).toBe("custom");
+});
+
+// The other half of the same rule: a window already applied is carried into the row untouched.
+test("opening custom over an applied window keeps it", async () => {
+  setSystemTime(new Date(2026, 8, 3, 12, 0));
+  const view = mount("/audit?from=2026-08-01&to=2026-08-31");
+  await waitFor(() => expect(view.period.value).toBe("last-month"));
+
+  pick(view.period, "custom");
+
+  await waitFor(() => expect(view.dates()).toHaveLength(2));
+  expect(view.dates().map((d) => d.value)).toEqual([
+    "2026-08-01",
+    "2026-08-31",
+  ]);
+});
+
+// A preset can leave the bounds exactly where they are and change only the mode. The draft is
+// resynced from the URL, so a resync keyed on the bounds alone would never fire and the
+// half-cleared draft would outlive the mode it belonged to.
+test("a half-cleared custom draft does not survive a trip through a preset", async () => {
+  setSystemTime(new Date("2026-09-03T12:00:00Z"));
+  const view = mount("/audit?from=2026-09-03&to=2026-09-03&period=custom");
+  await waitFor(() => expect(view.dates()).toHaveLength(2));
+
+  // Unusable as a pair, so nothing is committed and the URL still filters by the day.
+  fireEvent.change(view.dates()[0] as HTMLInputElement, {
+    target: { value: "" },
+  });
+  expect(view.dates()[0]?.value).toBe("");
+  expect(new URLSearchParams(search).get("from")).toBe("2026-09-03");
+
+  // `today` is that same window, so only `period` moves.
+  pick(view.period, "today");
+  await waitFor(() => expect(view.period.value).toBe("today"));
+
+  pick(view.period, "custom");
+  await waitFor(() => expect(view.dates()).toHaveLength(2));
+  expect(view.dates().map((d) => d.value)).toEqual([
+    "2026-09-03",
+    "2026-09-03",
+  ]);
+});
+
+// Nothing re-renders this page on its own: filtered to Today and left open overnight, it would say
+// "Today" while its fixed bounds query yesterday. `selectedPreset` corrects the label only when
+// something renders, and the timer is that occasion: the clock moves past midnight, nothing clicked.
+test("a trail left open across midnight stops calling yesterday Today", async () => {
+  setSystemTime(new Date(2026, 7, 31, 23, 59, 59, 900));
+  const view = mount("/audit?from=2026-08-31&to=2026-08-31&period=today");
+  await waitFor(() => expect(view.period.value).toBe("today"));
+
+  setSystemTime(new Date(2026, 8, 1, 0, 0, 1));
+
+  await waitFor(() => expect(view.period.value).toBe("yesterday"), {
+    timeout: 5000,
+  });
+  // The window itself is untouched: relabelling is honesty about what the bounds mean, not a silent
+  // re-filter of a page the operator left pointing at a specific day.
+  const params = new URLSearchParams(search);
+  expect([params.get("from"), params.get("to")]).toEqual([
+    "2026-08-31",
+    "2026-08-31",
+  ]);
+});
+
+// A URL can carry one bound (bookmarked, hand-edited, or written by this page). `selectedPreset`
+// opens the custom row on it, and an edit to the other input must reach the request, not just the
+// input.
+test("a one-sided window can be edited", async () => {
+  setSystemTime(new Date(2026, 8, 3, 12, 0));
+  const view = mount("/audit?from=2026-08-01");
+  await waitFor(() => expect(view.period.value).toBe("custom"));
+  expect(view.dates().map((d) => d.value)).toEqual(["2026-08-01", ""]);
+
+  fireEvent.change(view.dates()[0] as HTMLInputElement, {
+    target: { value: "2026-08-20" },
+  });
+
+  await waitFor(() =>
+    expect(new URLSearchParams(search).get("from")).toBe("2026-08-20"),
+  );
+  expect(new URLSearchParams(search).get("to")).toBeNull();
+});
+
+test("and emptying its last bound removes the filter", async () => {
+  setSystemTime(new Date(2026, 8, 3, 12, 0));
+  const view = mount("/audit?from=2026-08-01");
+  await waitFor(() => expect(view.period.value).toBe("custom"));
+
+  fireEvent.change(view.dates()[0] as HTMLInputElement, {
+    target: { value: "" },
+  });
+
+  await waitFor(() =>
+    expect(new URLSearchParams(search).get("from")).toBeNull(),
+  );
+});
+
+// An empty page has two reasons and only one of them is "nothing happened". These actions write rows
+// keyed to no tenant, which this read cannot reach at all, so the ordinary "no entries match these
+// filters" would be the page asserting something it never checked.
+test("a fleet-level action says why the page is empty", async () => {
+  setSystemTime(new Date(2026, 8, 3, 12, 0));
+  const view = mount("/audit?action=mcp_client.create");
+
+  // The rendered strings, not the keys: no i18n backend is configured under test, so `t` falls back
+  // to the default each call site declares.
+  await waitFor(() =>
+    expect(view.container.textContent).toContain(
+      "not recorded on a tenant's trail",
+    ),
+  );
+  expect(view.container.textContent).toContain("mcp_client.create");
+  expect(view.container.textContent).not.toContain("No entries match");
+});
+
+// The other side: an ordinary action with no rows is an ordinary empty result, and saying otherwise
+// would teach the operator to distrust every empty page.
+test("a tenant-level action gets the ordinary empty result", async () => {
+  setSystemTime(new Date(2026, 8, 3, 12, 0));
+  const view = mount("/audit?action=agent.create");
+
+  await waitFor(() =>
+    expect(view.container.textContent).toContain("No entries match"),
+  );
+  expect(view.container.textContent).not.toContain(
+    "not recorded on a tenant's trail",
+  );
+});

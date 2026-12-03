@@ -1,4 +1,5 @@
 import { AppError } from "@/lib/errors";
+import { holdsSecretShape } from "@/lib/redact";
 
 // n8n workflow export (pure). The security-critical invariant (hardened spec): a generated
 // workflow must NEVER carry a secret. We enforce this with BOTH halves of belt-and-suspenders:
@@ -15,16 +16,9 @@ export class SecretLeakError extends AppError {
   }
 }
 
-// High-confidence secret shapes. Deliberately NOT matching our own `{{secret}}` vault placeholder
-// (that is a reference, not a secret) — only concrete token material.
-const SECRET_VALUE_PATTERNS: RegExp[] = [
-  /\b(?:bearer|basic)\s+[A-Za-z0-9\-._~+/]{8,}=*/i, // Authorization header material
-  /\bsk-[A-Za-z0-9]{16,}\b/, // OpenAI-style keys
-  /\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{16,}\b/, // GitHub tokens
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/, // Slack tokens
-  /\bAKIA[0-9A-Z]{16}\b/, // AWS access key id
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b/, // JWT
-];
+// The secret VALUE shapes are the redaction's (`holdsSecretShape`, src/lib/redact.ts), so a key
+// the logs scrub is a key the export refuses, glued to the word before it included. None of them
+// matches our own `{{secret}}` vault placeholder: that is a reference, not token material.
 
 // A key=value / "key": "value" pair where the KEY names a credential AND the VALUE is concrete
 // (not our {{...}} placeholder, not empty).
@@ -38,10 +32,49 @@ function isPlaceholder(value: string): boolean {
 
 function scanString(value: string, where: string): void {
   if (isPlaceholder(value)) return;
-  for (const re of SECRET_VALUE_PATTERNS) {
-    if (re.test(value)) throw new SecretLeakError(where);
-  }
+  if (holdsSecretShape(value)) throw new SecretLeakError(where);
   if (SECRET_KV_PATTERN.test(value)) throw new SecretLeakError(where);
+}
+
+// The same question asked of SOURCE CODE. In a program `password: <x>` is usually a variable
+// (`const password = input.password` forwards a credential), and refusing those would make agents
+// with such tools unexportable, the scanner blocking the backup it protects. So in code "concrete"
+// means a STRING LITERAL; the shaped patterns (`sk-`, `AKIA`, a JWT) apply unchanged, quoted or not.
+// All three JavaScript delimiters count: a backtick literal is as concrete as the other two.
+const SECRET_KV_IN_CODE_PATTERN =
+  /(?:access[_-]?token|api[_-]?key|client[_-]?secret|password|authorization|secret)["'`]?\s*[:=]\s*(["'])(?!\s*\{\{)[^"'\s&]{6,}\1/i;
+
+// The backtick is asked separately: it is the only literal that can stop being one halfway through.
+// Exempting the whole template on any `${` would also exempt `\`hunter2secret-${input.id}\``, so the
+// interpolations are REMOVED and the rest is asked the quoted arm's own question: one unbroken run of
+// 6+ characters. `Bearer ${input.token}` leaves "Bearer " and breaks, `${input.chave}` leaves nothing,
+// and `hunter2secret-${input.id}` leaves fourteen unbroken characters.
+const SECRET_KV_TEMPLATE_PATTERN =
+  /(?:access[_-]?token|api[_-]?key|client[_-]?secret|password|authorization|secret)["'`]?\s*[:=]\s*`([^`]*)`/gi;
+// One level of nesting inside the interpolation, which is what a body writes (`${a.b ?? "x"}`);
+// deeper than that the leftover carries a brace, which is not in the value class below, so the
+// literal reads as un-secret-like rather than as a secret. Conservative in the direction a scanner
+// should be conservative in: it can only fail to flag something the shaped patterns still see.
+const INTERPOLATION = /\$\{(?:[^{}]|\{[^{}]*\})*\}/g;
+const CONCRETE_RUN = /^[^"'`\s&]{6,}$/;
+
+function templateHoldsSecret(code: string): boolean {
+  SECRET_KV_TEMPLATE_PATTERN.lastIndex = 0;
+  for (const m of code.matchAll(SECRET_KV_TEMPLATE_PATTERN)) {
+    const inner = m[1];
+    if (inner === undefined) continue;
+    const stat = inner.replace(INTERPOLATION, "");
+    if (stat.startsWith("{{")) continue;
+    if (CONCRETE_RUN.test(stat)) return true;
+  }
+  return false;
+}
+
+export function assertNoSecretsInCode(code: string, where: string): void {
+  if (isPlaceholder(code)) return;
+  if (holdsSecretShape(code)) throw new SecretLeakError(where);
+  if (SECRET_KV_IN_CODE_PATTERN.test(code)) throw new SecretLeakError(where);
+  if (templateHoldsSecret(code)) throw new SecretLeakError(where);
 }
 
 // Recursively asserts that no string VALUE anywhere in the object looks like a secret.

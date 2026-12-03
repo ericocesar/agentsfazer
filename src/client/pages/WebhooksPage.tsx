@@ -22,18 +22,115 @@ import {
   WebhookSubscriptionModal,
 } from "@/client/components/webhooks/WebhookSubscriptionModal";
 import { api } from "@/client/lib/api";
+import { apiErrorMessage } from "@/client/lib/apiError";
 import { formatDate } from "@/client/lib/utils";
-import { webhookEventLabel } from "@/client/lib/webhookEvents";
+import {
+  summarizeSubscription,
+  type WebhookEventGroup,
+} from "@/client/lib/webhookEventGroups";
+import {
+  webhookEventLabel,
+  webhookFamilyLabel,
+} from "@/client/lib/webhookEvents";
 
 // Outbound webhook subscriptions console (TENANT_ADMIN). Lists targets, creates/edits via a modal,
 // toggles enabled inline, and deletes with a confirm. The secret value never appears here — only
 // the vault reference name. The event catalog is fetched once for the modal.
 
+// WHAT THIS SUBSCRIPTION DOES, never what its column holds: a ref whose vault entry is gone must not
+// read "Signed with" like a live credential. Three of the four states need the vault, so the server
+// answers in `signingState` and this reads it. The ref is named only when it resolves, the one case
+// with a credential to go look at.
+function signingLabel(
+  sub: { signingState: string; secretRef: string | null },
+  t: {
+    (k: string, d: string): string;
+    (k: string, d: string, o: Record<string, unknown>): string;
+  },
+): string {
+  switch (sub.signingState) {
+    case "signed":
+      return t("webhooks.signedWith", "Signed with: {{ref}}", {
+        ref: sub.secretRef,
+      });
+    case "unreadable":
+      return t(
+        "webhooks.signedUnavailable",
+        "Signing secret set, but its credential is not in the vault: deliveries go unsigned",
+      );
+    case "missing":
+      return t(
+        "webhooks.signedDeleted",
+        "Signing credential was deleted: deliveries go unsigned",
+      );
+    case "pending":
+      return t(
+        "webhooks.signedPending",
+        "Signing credential has no value yet: deliveries go unsigned",
+      );
+    default:
+      return t("webhooks.unsigned", "Unsigned");
+  }
+}
+
+// What a subscription receives, one badge per family it touches ("Documents 2 of 3", "Conversations,
+// all"), with the event names in the badge's tooltip. A stored name the catalog no longer lists keeps
+// its own badge, so nothing the subscription holds goes unseen.
+function SubscriptionEvents({
+  events,
+  groups,
+}: {
+  events: readonly string[];
+  groups: readonly WebhookEventGroup[];
+}) {
+  const { t } = useTranslation();
+  const summary = summarizeSubscription(events, groups);
+  return (
+    <div className="flex flex-wrap gap-1">
+      {summary.groups.map(({ group, selection }) => {
+        const family = webhookFamilyLabel(group.family, t);
+        const names = selection.wildcard
+          ? (group.wildcard ?? "")
+          : group.events.filter((e) => events.includes(e)).join(", ");
+        return (
+          <Badge key={group.family ?? "system"} variant="secondary">
+            <Tooltip content={names}>
+              <span>
+                {selection.wildcard
+                  ? t("webhooks.summaryAll", "{{family}} (all)", { family })
+                  : selection.covered === selection.total &&
+                      group.wildcard === null
+                    ? family
+                    : t(
+                        "webhooks.summaryCount",
+                        "{{family}} {{covered}} of {{total}}",
+                        {
+                          family,
+                          covered: selection.covered,
+                          total: selection.total,
+                        },
+                      )}
+              </span>
+            </Tooltip>
+          </Badge>
+        );
+      })}
+      {summary.unknown.map((ev) => (
+        <Badge key={ev} variant="secondary">
+          <Tooltip content={ev}>
+            <span>{webhookEventLabel(ev, t)}</span>
+          </Tooltip>
+        </Badge>
+      ))}
+    </div>
+  );
+}
+
 export function WebhooksPage() {
   const { t } = useTranslation();
   const { showToast } = useToast();
   const [subscriptions, setSubscriptions] = useState<WebhookSubscription[]>([]);
-  const [events, setEvents] = useState<readonly string[]>([]);
+  const [groups, setGroups] = useState<readonly WebhookEventGroup[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -53,7 +150,7 @@ export function WebhooksPage() {
         return;
       }
       setSubscriptions(subs.data?.subscriptions ?? []);
-      setEvents(evs.data?.events ?? []);
+      setGroups(evs.data?.families ?? []);
     } catch {
       setError(true);
     } finally {
@@ -79,7 +176,8 @@ export function WebhooksPage() {
         prev.map((s) => (s.id === sub.id ? { ...s, enabled: sub.enabled } : s)),
       );
       showToast(
-        t("webhooks.saveFailed", "Could not save the subscription"),
+        apiErrorMessage(err) ||
+          t("webhooks.saveFailed", "Could not save the subscription"),
         "error",
       );
     }
@@ -93,10 +191,27 @@ export function WebhooksPage() {
         .test.post();
       const result = data?.result;
       if (err || !result) {
-        showToast(t("webhooks.testFailed", "Test delivery failed"), "error");
+        showToast(
+          apiErrorMessage(err) ||
+            t("webhooks.testFailed", "Test delivery failed"),
+          "error",
+        );
         return;
       }
       if (result.ok) {
+        // NOTE: Delivered, but possibly unsigned: the probe delivers without a signature, as the worker
+        // does, so the warning is the only thing telling the operator a green result was not signed.
+        if (result.warning) {
+          showToast(
+            t(
+              "webhooks.testDeliveredUnsigned",
+              "Delivered ({{status}}), but UNSIGNED: the configured signing secret did not resolve",
+              { status: result.status ?? 200 },
+            ),
+            "warning",
+          );
+          return;
+        }
         showToast(
           t("webhooks.testDelivered", "Test delivered ({{status}})", {
             status: result.status ?? 200,
@@ -104,6 +219,9 @@ export function WebhooksPage() {
           "success",
         );
       } else {
+        // A 200 carrying the TARGET's rejection, not a refusal of ours: `err` is null by the guard
+        // above, and `result.error` is the reason the endpoint gave. Reading `err` here would be the
+        // sweep's own idiom applied where it can only ever answer null.
         showToast(
           t("webhooks.testFailedReason", "Test failed: {{reason}}", {
             reason: result.error ?? String(result.status ?? "unknown"),
@@ -133,7 +251,8 @@ export function WebhooksPage() {
           .delete();
         if (err) {
           showToast(
-            t("webhooks.deleteFailed", "Could not delete the subscription"),
+            apiErrorMessage(err) ||
+              t("webhooks.deleteFailed", "Could not delete the subscription"),
             "error",
           );
           throw new Error("delete failed");
@@ -148,10 +267,10 @@ export function WebhooksPage() {
     <PageContainer className="space-y-6">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="font-bold text-2xl text-text-primary">
+          <h1 className="text-text-primary text-2xl font-bold">
             {t("webhooks.title", "Webhooks")}
           </h1>
-          <p className="mt-1 text-sm text-text-secondary">
+          <p className="text-text-secondary mt-1 text-sm">
             {t(
               "webhooks.subtitle",
               "Send signed events to your own endpoints when things happen in this workspace.",
@@ -166,7 +285,7 @@ export function WebhooksPage() {
 
       <WebhookSubscriptionModal
         modal={modal}
-        events={events}
+        groups={groups}
         onSaved={() => {
           showToast(t("webhooks.saved", "Subscription saved"), "success");
           void fetchAll();
@@ -198,7 +317,7 @@ export function WebhooksPage() {
             >
               <div className="flex min-w-0 flex-col gap-2">
                 <div className="flex items-center gap-2">
-                  <span className="truncate font-medium text-sm text-text-primary">
+                  <span className="text-text-primary truncate text-sm font-medium">
                     {sub.url}
                   </span>
                   {!sub.enabled && (
@@ -207,21 +326,9 @@ export function WebhooksPage() {
                     </Badge>
                   )}
                 </div>
-                <div className="flex flex-wrap gap-1">
-                  {sub.events.map((ev) => (
-                    <Badge key={ev} variant="secondary">
-                      <Tooltip content={ev}>
-                        <span>{webhookEventLabel(ev, t)}</span>
-                      </Tooltip>
-                    </Badge>
-                  ))}
-                </div>
+                <SubscriptionEvents events={sub.events} groups={groups} />
                 <span className="text-text-muted text-xs">
-                  {sub.secretRef
-                    ? t("webhooks.signedWith", "Signed with: {{ref}}", {
-                        ref: sub.secretRef,
-                      })
-                    : t("webhooks.unsigned", "Unsigned")}
+                  {signingLabel(sub, t)}
                   {" · "}
                   {t("webhooks.createdAt", "Created {{date}}", {
                     date: formatDate(sub.createdAt),

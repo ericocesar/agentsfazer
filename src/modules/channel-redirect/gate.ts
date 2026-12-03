@@ -1,6 +1,10 @@
+import { randomBytes } from "node:crypto";
 import type { PrismaClient } from "@/../generated/prisma/client";
 import logger from "@/api/lib/logger";
+import { withKeyedQueue } from "@/lib/locks";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
+import { clipText } from "@/lib/text";
+import { ChatwootApiError } from "@/modules/chatwoot/client";
 import { loadChatwootClient } from "@/modules/chatwoot/instance";
 import { buildWidgetUrl, normalizeWebsiteUrl } from "./link";
 import {
@@ -19,7 +23,13 @@ function sysCtx(tenantId: bigint): TenantContext {
   return { tenantId, userId: null, role: "TENANT_ADMIN" };
 }
 
-export type RedirectGateOutcome = "sent" | "silent" | "misconfigured";
+export type RedirectGateOutcome =
+  | "sent"
+  | "silent"
+  | "misconfigured"
+  // The link was composed but the sender declined to deliver it (the conversation stopped being the
+  // bot's). Distinct from "silent", which means it was not time to send: this one still owes a link.
+  | "withheld";
 
 // Cap the cloned WhatsApp message stored in the redirect token so it stays a sane single message.
 const MAX_CLONE_CHARS = 1000;
@@ -32,9 +42,66 @@ export interface ResolveRedirectLinkParams {
   // Stored in the token, injected into the widget on land (the cloned WhatsApp message). Omitted by the
   // proactive WhatsApp follow-up (nothing new to clone — the lead already saw their first message).
   clonedMessage?: string;
+  // The WhatsApp entry conversation the link is being sent on (its chatwootConversationId). Rides in
+  // the token so the fork can stamp it on the widget conversation, which makes the episode's pairing
+  // a fact rather than an inference.
+  originDisplayId: number;
   openWidget: boolean;
   ttlSeconds: number;
   base: PrismaClient;
+}
+
+// Whether an identifier a contact is already carrying is one this gate gave it: the base value, or the
+// base with a suffix. Anything else (no identifier, a WhatsApp LID, another lead's value) is not ours,
+// and the caller takes one instead.
+export function isOurIdentifier(current: string, base: string): boolean {
+  return current === base || current.startsWith(`${base}:`);
+}
+
+// Settle which redirect identifier this contact carries, and return it, because the token has to be
+// minted for whatever the answer is. Read first and keep what is there; write only when the contact
+// has none, moving to `fzwa:<X>:<random>` when the base is held (docs/channel-redirect.md says why).
+// Serialized per contact, keyed by INSTANCE and contact: a Chatwoot contact id is unique only inside
+// one account, so a bare id would queue two tenants' redirects behind each other.
+export function identifierQueueKey(
+  instanceId: bigint,
+  chatwootContactId: number,
+): string {
+  return `redirect-identifier:${instanceId}:${chatwootContactId}`;
+}
+
+async function settleIdentifier(
+  admin: Awaited<ReturnType<typeof loadChatwootClient>>,
+  instanceId: bigint,
+  chatwootContactId: number,
+  base: string,
+): Promise<string> {
+  return withKeyedQueue(
+    identifierQueueKey(instanceId, chatwootContactId),
+    async () => {
+      const current = await admin.getContactIdentifier(chatwootContactId);
+      if (current !== null && isOurIdentifier(current, base)) return current;
+      try {
+        await admin.updateContact(chatwootContactId, { identifier: base });
+        return base;
+      } catch (err) {
+        if (!(err instanceof ChatwootApiError) || err.status !== 422) throw err;
+        // Random rather than a counter: a counter would have to be stored somewhere, and its next value
+        // is as claimable in advance as the first one was.
+        const moved = `${base}:${randomBytes(4).toString("hex")}`;
+        logger.info(
+          "channel-redirect: identifier %s is held by another contact; contact %d takes %s instead",
+          base,
+          chatwootContactId,
+          moved,
+        );
+        // A second refusal is not a collision worth chasing: it means a 1-in-4-billion clash, or a 422
+        // that was never about the identifier. Either belongs to the caller's catch.
+        await admin.updateContact(chatwootContactId, { identifier: moved });
+        return moved;
+      }
+    },
+  );
 }
 
 // Stamp the `fzwa:` identifier on the WhatsApp contact (so the widget-side resolve merges the widget
@@ -45,17 +112,28 @@ export interface ResolveRedirectLinkParams {
 export async function resolveRedirectLink(
   p: ResolveRedirectLinkParams,
 ): Promise<string | null> {
-  const identifier = `fzwa:${p.chatwootContactId}`;
   try {
     const admin = await loadChatwootClient(p.tenantId, p.instanceId, {
       base: p.base,
     });
-    await admin.updateContact(p.chatwootContactId, { identifier });
+    // Minted for whatever this contact actually carries, which is not always the value it would be
+    // asked for: one another contact holds is answered by taking a different one, and one already in
+    // place is kept because a live token was minted for it.
+    const identifier = await settleIdentifier(
+      admin,
+      p.instanceId,
+      p.chatwootContactId,
+      `fzwa:${p.chatwootContactId}`,
+    );
     const { token, websiteUrl } = await admin.mintRedirectToken({
       inboxId: p.widgetInboxId,
       identifier,
+      // NOTE: The contact, alongside the value it carries: the identifier says WHAT to identify as and
+      // this says WHO, which is the half a moved identifier loses.
+      contactId: p.chatwootContactId,
       message: p.clonedMessage,
       ttlSeconds: p.ttlSeconds,
+      originDisplayId: p.originDisplayId,
     });
     if (!websiteUrl) {
       logger.warn(
@@ -109,7 +187,9 @@ export function interpolateLink(template: string, url: string): string {
 export interface RunRedirectGateParams {
   tenantId: bigint;
   instanceId: bigint;
-  conversationId: number; // Chatwoot display id, for logging
+  // Chatwoot display id of the conversation the gate is running on (the WhatsApp ENTRY half of the
+  // episode): it is what the token carries as the redirect's origin.
+  conversationId: number;
   conv: {
     id: bigint;
     contactId: bigint | null;
@@ -122,8 +202,10 @@ export interface RunRedirectGateParams {
   clonedMessage: string | null;
   now: Date;
   base: PrismaClient;
-  // Sends a message as the persona bot (the webhook's postAck). Reused so the reply is attributed to the bot.
-  send: (text: string) => Promise<void>;
+  // Sends a message as the persona bot (the webhook's public post). Reused so the reply is attributed
+  // to the bot. Returns whether it actually left: the caller's send can decline (a conversation taken
+  // over mid-flight) or fail, and the watermark below is what makes that difference permanent.
+  send: (text: string) => Promise<boolean>;
 }
 
 export async function runRedirectGate(
@@ -160,9 +242,10 @@ export async function runRedirectGate(
     instanceId,
     chatwootContactId: contact.chatwootContactId,
     widgetInboxId,
+    originDisplayId: p.conversationId,
     clonedMessage:
       cfg.cloneWaMessage && p.clonedMessage
-        ? p.clonedMessage.slice(0, MAX_CLONE_CHARS)
+        ? clipText(p.clonedMessage, MAX_CLONE_CHARS)
         : undefined,
     openWidget: cfg.openWidget,
     ttlSeconds: REDIRECT_LINK_TTL_SECONDS,
@@ -170,7 +253,16 @@ export async function runRedirectGate(
   });
   if (url === null) return "misconfigured";
 
-  await p.send(interpolateLink(cfg.redirectMessage, url));
+  // The stamp belongs to the DELIVERY, not to the attempt. `redirectSentAt` closes the one-shot and
+  // `redirectCount` spends one of `maxResends`, so stamping a link nobody received costs the lead the
+  // link outright — permanently at the default maxResends of 0.
+  if (!(await p.send(interpolateLink(cfg.redirectMessage, url)))) {
+    logger.info(
+      "channel-redirect: link withheld, watermark untouched (conv=%s)",
+      String(p.conversationId),
+    );
+    return "withheld";
+  }
 
   await runScopedOn(base, sysCtx(tenantId), (db) =>
     db.conversation.update({

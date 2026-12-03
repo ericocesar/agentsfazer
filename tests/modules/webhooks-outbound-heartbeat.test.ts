@@ -11,6 +11,8 @@ import {
   createWebhookSubscription,
   deleteWebhookSubscription,
 } from "@/modules/webhooks/outbound/subscriptions";
+import { dbProbeFailed } from "@/tests/db-gate";
+import { outboundUrl } from "../utils/outbound";
 
 // Heartbeat emitter: the per-tenant HEARTBEAT SchedulerJob is armed lazily by subscription mutations
 // (syncTenantHeartbeat) and self-terminates when no enabled `heartbeat` subscription remains. The
@@ -32,8 +34,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -56,7 +58,14 @@ function heartbeatJobRows(): Promise<number> {
   return suDb.schedulerJob.count({ where: { tenantId, kind: "HEARTBEAT" } });
 }
 function claimedJob(): ClaimedJob {
-  return { id: 0n, tenantId, kind: "HEARTBEAT", payload: {}, attempts: 0 };
+  return {
+    id: 0n,
+    tenantId,
+    kind: "HEARTBEAT",
+    payload: {},
+    attempts: 0,
+    claimSeq: 0,
+  };
 }
 async function clearTenantWebhookState(): Promise<void> {
   await suDb.$executeRawUnsafe(
@@ -102,14 +111,14 @@ describe.skipIf(!dbUp)("heartbeat emitter", () => {
 
     await createWebhookSubscription(
       ctx(),
-      { url: "https://example.com/hb1", events: ["heartbeat"] },
+      { url: outboundUrl("/hb1"), events: ["heartbeat"] },
       appDb,
     );
     expect(await pendingHeartbeatJobs()).toBe(1);
 
     await createWebhookSubscription(
       ctx(),
-      { url: "https://example.com/hb2", events: ["heartbeat"] },
+      { url: outboundUrl("/hb2"), events: ["heartbeat"] },
       appDb,
     );
     // Still exactly one job row (and it is active) despite two subscriptions.
@@ -121,7 +130,7 @@ describe.skipIf(!dbUp)("heartbeat emitter", () => {
     await clearTenantWebhookState();
     await createWebhookSubscription(
       ctx(),
-      { url: "https://example.com/other", events: ["conversation.created"] },
+      { url: outboundUrl("/other"), events: ["conversation.created"] },
       appDb,
     );
     expect(await pendingHeartbeatJobs()).toBe(0);
@@ -131,12 +140,12 @@ describe.skipIf(!dbUp)("heartbeat emitter", () => {
     await clearTenantWebhookState();
     await createWebhookSubscription(
       ctx(),
-      { url: "https://example.com/hb1", events: ["heartbeat"] },
+      { url: outboundUrl("/hb1"), events: ["heartbeat"] },
       appDb,
     );
     await createWebhookSubscription(
       ctx(),
-      { url: "https://example.com/hb2", events: ["heartbeat", "llm.usage"] },
+      { url: outboundUrl("/hb2"), events: ["heartbeat", "llm.usage"] },
       appDb,
     );
 
@@ -158,7 +167,7 @@ describe.skipIf(!dbUp)("heartbeat emitter", () => {
     await clearTenantWebhookState();
     const sub = await createWebhookSubscription(
       ctx(),
-      { url: "https://example.com/hb1", events: ["heartbeat"] },
+      { url: outboundUrl("/hb1"), events: ["heartbeat"] },
       appDb,
     );
     expect(await pendingHeartbeatJobs()).toBe(1);
@@ -176,7 +185,7 @@ describe.skipIf(!dbUp)("heartbeat emitter", () => {
     await clearTenantWebhookState();
     await createWebhookSubscription(
       ctx(),
-      { url: "https://example.com/hb1", events: ["heartbeat"] },
+      { url: outboundUrl("/hb1"), events: ["heartbeat"] },
       appDb,
     );
     expect(await pendingHeartbeatJobs()).toBe(1);

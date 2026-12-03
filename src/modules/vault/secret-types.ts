@@ -1,5 +1,5 @@
 // Predefined secret types (item 8). A vault entry can carry a `kind` from this catalog; the kind
-// declares HOW the secret is injected into an outbound request so the operator no longer hand-writes
+// declares HOW the secret is injected into an outbound request so the operator does not hand-write
 // the header (e.g. the Chatwoot `api-access-token` header, or `Authorization: Bearer …`). The catalog
 // is CODE-FIRST (no DB enum): adding a type is one entry here. `generic` (or a null/unknown kind) is
 // the legacy escape hatch — no auto-injection, the operator wires it manually via the `{{secret}}`
@@ -7,6 +7,10 @@
 // stays language-neutral.
 
 import { CHATWOOT_AUTH_HEADER } from "@/modules/chatwoot/constants";
+import {
+  ASAAS_ORIGINS,
+  asaasEnvFromKey,
+} from "@/modules/integrations/toolpacks/asaas-env";
 
 export type SecretInjection = "none" | "header" | "bearer" | "basic" | "query";
 
@@ -18,9 +22,16 @@ export interface SecretTestSpec {
   // Fixed bases to try in order. The first 2xx wins; on an auth/transport failure the runner falls
   // through to the next (used by asaas: production then sandbox). Mutually exclusive with needsBase.
   bases?: string[];
+  // Narrows `bases` from the secret itself, for a kind whose value names the one host it is valid
+  // on (an Asaas key's prefix). Returning null keeps `bases`.
+  basesForValue?: (value: string) => string[] | null;
   // When true the operator-supplied baseURL is the (only) base — for self-hosted/configurable APIs
   // (chatwoot, openai-compatible). The runner SSRF-guards it. No baseURL → result `missing_base_url`.
   needsBase?: boolean;
+  // When true the entry's own base URL, if it has one, replaces `bases`: for a kind whose base URL is
+  // optional and is where the real requests go (typesafe), probing the public host would test a
+  // server the credential is not used against. No base URL on the entry falls back to `bases`.
+  entryBaseFirst?: boolean;
   path: string;
   // Extra static headers the probe endpoint requires beyond the injected credential (e.g. the
   // anthropic-version header). Never carries the secret.
@@ -48,13 +59,31 @@ export interface SecretType {
   // The generic credential form renders each field as a separate input; masked=true → password input.
   // When absent, the value is expected to be a plain non-empty string.
   fields?: { key: string; masked?: boolean }[];
+  // When true, the VALUE is an object whose field NAMES the operator chooses (`multi_field`): one
+  // credential holding several secrets that a gateway-fronted API wants on the same request. Each
+  // field is read by an HTTP tool as `{{secret.<field>}}`; there is no single value, so the kind
+  // never auto-injects and never serves a field that reads a plain key. See validateVaultValue.
+  operatorFields?: boolean;
+  // The VALUE must NEVER travel in an outbound HTTP request: it is consumed somewhere else entirely
+  // (mcp_env by the stdio loader, langfuse by observability). `injection: "none"` alone does NOT
+  // mean this — `generic` carries it too, and there it means the opposite: no rule, so a caller may
+  // apply its own default.
+  neverOutbound?: boolean;
   // Logical service identity (drives the credential logo + the per-context "compatible types"
   // filter on the client). Absent for generic mechanisms.
   service?: string;
   // Optional connectivity test (test-on-save). Absent ⇒ the type is not testable.
   test?: SecretTestSpec;
-  // When true, a non-empty baseUrl is required to create or update this credential kind.
-  requiresBaseUrl?: boolean;
+  // How the operator fills a PENDING entry of this kind in the console, for an agent to relay next
+  // to the fill link (`credential_create`). Only for kinds whose fill form differs from "paste the
+  // value": without it the agent describes the fields one by one.
+  fillHint?: string;
+  // Whether this kind carries a persistent base URL (VaultEntry.baseUrl), and whether it can be
+  // created without one. One declaration, not a supports/requires pair, so "required but not
+  // supported" cannot be written. Absent means a non-empty baseUrl is REFUSED at the write: model,
+  // vision, STT, TTS and MCP read it straight off the entry, so a value on a kind whose form never
+  // shows it silently redirects where the credential is sent.
+  baseUrl?: "required" | "optional";
   // When true, the VALUE is a server-managed JSON blob (created empty, populated by a connect flow
   // like OAuth DCR + consent). Exempt from validateVaultValue's field/string shape check — only
   // "must be an object" is enforced. The operator never types the secret value directly.
@@ -64,13 +93,33 @@ export interface SecretType {
 // Order is the UI display order. Keep `generic` first (the default); generic mechanisms, then the
 // service-specific types (which carry a logo + a connectivity test).
 export const SECRET_TYPES: SecretType[] = [
-  { id: "generic", injection: "none" },
-  { id: "bearer_token", injection: "bearer" },
+  { id: "generic", injection: "none", baseUrl: "optional" },
+  // Several named secrets in one entry, each read by an HTTP tool as `{{secret.<field>}}` (an API
+  // behind Cloudflare Access wants the edge's service token AND the API's own bearer on every call).
+  {
+    id: "multi_field",
+    injection: "none",
+    baseUrl: "optional",
+    operatorFields: true,
+    fillHint:
+      'In the fill form, add one row per secret: the field name is how a tool reads it (`{{secret.<field name>}}`, letters, digits and "_" only) and the value is the secret itself. Every field needs a value.',
+  },
+  { id: "bearer_token", injection: "bearer", baseUrl: "optional" },
   // Generic header injection — the operator names the header in VaultEntry.paramName.
-  { id: "header", injection: "header", needsParamName: true },
-  { id: "basic_auth", injection: "basic" },
+  {
+    id: "header",
+    injection: "header",
+    needsParamName: true,
+    baseUrl: "optional",
+  },
+  { id: "basic_auth", injection: "basic", baseUrl: "optional" },
   // Generic query injection — the operator names the query parameter in VaultEntry.paramName.
-  { id: "query", injection: "query", needsParamName: true },
+  {
+    id: "query",
+    injection: "query",
+    needsParamName: true,
+    baseUrl: "optional",
+  },
   {
     id: "openai",
     injection: "bearer",
@@ -114,9 +163,24 @@ export const SECRET_TYPES: SecretType[] = [
     id: "openai_compatible",
     injection: "bearer",
     service: "openai_compatible",
-    requiresBaseUrl: true,
+    baseUrl: "required",
     // Base is the operator's API root (typically ending in /v1); the probe hits {base}/models.
     test: { needsBase: true, path: "/models" },
+  },
+  {
+    // TypeSafe, the Jev classifier of the decisions engine (src/modules/decisions/providers.ts sends
+    // the key as a bearer token). The base URL is optional because the engine takes a credential's
+    // base URL in place of the public one. The probe lists the account's models, which is
+    // authenticated and runs no classification (docs.typesafe.ai, `client.models.list()`).
+    id: "typesafe",
+    injection: "bearer",
+    service: "typesafe",
+    baseUrl: "optional",
+    test: {
+      bases: ["https://api.typesafe.ai/v1"],
+      entryBaseFirst: true,
+      path: "/models",
+    },
   },
   {
     id: "elevenlabs",
@@ -139,11 +203,29 @@ export const SECRET_TYPES: SecretType[] = [
     injection: "header",
     name: "access_token",
     service: "asaas",
-    // The vault credential is environment-agnostic; try production then sandbox (the key is valid
-    // for exactly one, so whichever 2xx-es identifies it).
+    // A key is valid in exactly one environment. One whose prefix names it is probed there only;
+    // an older key without the marker tries production then sandbox, and whichever 2xx-es wins.
     test: {
-      bases: ["https://api.asaas.com/v3", "https://api-sandbox.asaas.com/v3"],
+      bases: [ASAAS_ORIGINS.production, ASAAS_ORIGINS.sandbox],
+      basesForValue: (value) => {
+        const env = asaasEnvFromKey(value);
+        return env ? [ASAAS_ORIGINS[env]] : null;
+      },
       path: "/myAccount",
+    },
+  },
+  {
+    id: "resend",
+    injection: "bearer",
+    service: "resend",
+    // /domains needs a full-access key; a sending-only key answers 401 with
+    // `restricted_api_key` — valid key, restricted scope. That body is a pass (the key still
+    // sends email); only a genuine auth error (invalid_api_key) fails the probe.
+    test: {
+      bases: ["https://api.resend.com"],
+      path: "/domains",
+      authConfirmedOn4xx: (status, body) =>
+        status === 401 && body.includes("restricted_api_key"),
     },
   },
   {
@@ -153,7 +235,7 @@ export const SECRET_TYPES: SecretType[] = [
     // with the SAME header; hyphenated to survive proxies that drop underscores (chatwoot/constants.ts).
     name: CHATWOOT_AUTH_HEADER,
     service: "chatwoot",
-    requiresBaseUrl: true,
+    baseUrl: "required",
     // Self-hosted: the operator's Chatwoot base. Probes the user-scoped profile endpoint.
     test: { needsBase: true, path: "/api/v1/profile" },
   },
@@ -178,7 +260,7 @@ export const SECRET_TYPES: SecretType[] = [
     id: "mcp_oauth",
     injection: "bearer",
     service: "mcp",
-    requiresBaseUrl: true,
+    baseUrl: "required",
     managedBlob: true,
   },
   // Environment variable for a stdio MCP server (many stdio servers read their token from an env var,
@@ -186,16 +268,25 @@ export const SECRET_TYPES: SecretType[] = [
   // NAME is operator-supplied in VaultEntry.paramName (needsParamName). injection "none": NEVER injected
   // into an outbound HTTP request — the stdio loader (buildConnConfig) reads paramName+secret and
   // spawns the process with `env: { [paramName]: secret }`. No baseUrl, no connectivity test.
-  { id: "mcp_env", injection: "none", service: "mcp", needsParamName: true },
+  {
+    id: "mcp_env",
+    injection: "none",
+    neverOutbound: true,
+    service: "mcp",
+    needsParamName: true,
+  },
   // Langfuse tracing keys. The VALUE is a JSON pair { publicKey, secretKey } (not a single string),
   // consumed directly by observability — never injected into an outbound request, hence "none".
   // Created/updated via the generic credential form (baseUrl holds the Langfuse host URL).
   {
     id: "langfuse",
     injection: "none",
+    neverOutbound: true,
     service: "langfuse",
-    requiresBaseUrl: true,
+    baseUrl: "required",
     fields: [{ key: "publicKey" }, { key: "secretKey", masked: true }],
+    fillHint:
+      'In Langfuse, open the project and go to Settings → API Keys → Create new API keys. Langfuse shows a .env block with LANGFUSE_SECRET_KEY, LANGFUSE_PUBLIC_KEY and LANGFUSE_BASE_URL: copy the whole block and paste it into the "Langfuse .env" field of the fill form, which reads both keys and the base URL from it. There is no need to copy the keys one by one.',
   },
 ];
 
@@ -224,10 +315,71 @@ export function secretTypeNeedsParamName(
   return !!getSecretType(id)?.needsParamName;
 }
 
+// The kinds that read `paramName`, in catalog order. Both halves of the applicability rule are
+// derived from the same declaration, so a kind added to `SECRET_TYPES` lands on whichever side its
+// own entry puts it, and the refusal below can NAME the alternatives instead of only saying no.
+export const PARAM_NAME_KIND_IDS: string[] = SECRET_TYPES.filter(
+  (s) => s.needsParamName,
+).map((s) => s.id);
+
+// Whether a non-empty `paramName` on this kind must be REFUSED at the write boundary. Not the
+// negation of `secretTypeNeedsParamName`: that answers false for a kind the catalog does not know,
+// and refusing those would strand rows an older build wrote (the carve-out `secretTypeFits` makes).
+// Only `resolveSecretInjection` reads the field, and only for a `needsParamName` kind; on any other
+// it is discarded and the request goes out with no credential.
+export function secretTypeRefusesParamName(
+  id: string | null | undefined,
+): boolean {
+  const type = getSecretType(id);
+  return type != null && !type.needsParamName;
+}
+
+// Whether the kind puts the credential on the outbound request BY ITSELF. False for `generic` — the
+// escape hatch whose whole contract is that the operator writes `{{secret}}` where the API wants it —
+// and for a kind this build does not know, which is treated as `generic` everywhere else.
+export function secretTypeAutoInjects(id: string | null | undefined): boolean {
+  const type = getSecretType(id);
+  return type != null && type.injection !== "none";
+}
+
+// The kinds that inject a credential without naming a service: bearer/header/basic/query. Derived
+// rather than listed, and the two conditions are both load-bearing — a kind that injects but names a
+// service (`openai`, `asaas`, …) is not an alternative for an arbitrary HTTP tool, it is a different
+// API. This is what the unused-credential warning offers instead of only saying the credential is dead.
+export const INJECTING_MECHANISM_KIND_IDS: string[] = SECRET_TYPES.filter(
+  (s) => s.injection !== "none" && !s.service,
+).map((s) => s.id);
+
 export function secretTypeRequiresBaseUrl(
   id: string | null | undefined,
 ): boolean {
-  return !!getSecretType(id)?.requiresBaseUrl;
+  return getSecretType(id)?.baseUrl === "required";
+}
+
+// Whether the kind has any use for a base URL at all. Required implies supported by construction —
+// that is the whole reason the catalog declares one field and not two.
+export function secretTypeSupportsBaseUrl(
+  id: string | null | undefined,
+): boolean {
+  return getSecretType(id)?.baseUrl != null;
+}
+
+// The kinds that carry a base URL, in catalog order — the same shape `PARAM_NAME_KIND_IDS` has, and
+// for the same reason: the refusal below can NAME the alternatives instead of only saying no.
+export const BASE_URL_KIND_IDS: string[] = SECRET_TYPES.filter(
+  (s) => s.baseUrl != null,
+).map((s) => s.id);
+
+// Whether a non-empty `baseUrl` on this kind must be REFUSED at the write boundary. Not the negation
+// of `secretTypeSupportsBaseUrl`: an unknown kind answers false, like `secretTypeRefusesParamName`.
+// The model path (`credentialBaseUrl ?? mc.baseURL`), vision, STT, TTS, HTTP tools and MCP read it
+// without asking the kind, so a base URL a form never renders sends the provider key to that host.
+// Only the embedding path asks (rag/documents.ts, `openai_compatible` only).
+export function secretTypeRefusesBaseUrl(
+  id: string | null | undefined,
+): boolean {
+  const type = getSecretType(id);
+  return type != null && type.baseUrl == null;
 }
 
 // True for kinds whose VALUE is a server-managed JSON blob (created empty; see SecretType.managedBlob).
@@ -248,6 +400,107 @@ export function isManagedOAuthKind(kind: string | null | undefined): boolean {
   return kind != null && MANAGED_OAUTH_KINDS.has(kind);
 }
 
+// What a field that names a credential DOES with it, and so what the entry must be able to give:
+//   apiKey        the plain string the request carries (model and its overrides, STT, TTS, vision).
+//   injectable    via `resolveInjectableCredentialEntry`, which mints a FRESH token for managed
+//                 OAuth kinds (HTTP tools, MCP connections, the contact authorization gate).
+//   embeddingKey  `resolveEmbeddingStatus` also accepts an undeclared `{ apiKey, baseURL }` form, so
+//                 it follows the `apiKey` KIND rule but is exempt from the VALUE rule.
+// `neverOutbound` fails for all: an mcp_env in an API-key field would send a stdio token out.
+// TODO: declare that form in the catalog, which removes `embeddingKey` (it changes key storage).
+export type CredentialUse = "apiKey" | "injectable" | "embeddingKey";
+
+// Whether an entry of this KIND can supply what a field of this USE reads: the one question the
+// write boundary, config-health and the runtime all ask, so they cannot answer it differently.
+// An unknown or null kind is the legacy `generic` escape hatch (a plain string, no injection rule):
+// refusing those would break working installs over a catalog entry we removed.
+export function secretTypeFits(
+  kind: string | null | undefined,
+  use: CredentialUse,
+): boolean {
+  const type = getSecretType(kind);
+  if (!type) return true;
+  if (type.neverOutbound) return false;
+  if (use === "injectable") {
+    // Mirrors resolveInjectableCredentialEntry: managed OAuth resolves to a token, everything else
+    // has to already be the string.
+    return isManagedOAuthKind(type.id) || yieldsPlainString(type);
+  }
+  // `apiKey` and `embeddingKey` are the same question about the KIND; they differ only in whether
+  // the stored VALUE is also held to it (see `valueRuleApplies`). A Basic pair is a plain string
+  // and still never a key: a provider SDK would send `user:password` as a bearer token.
+  return yieldsPlainString(type) && type.injection !== "basic";
+}
+
+// Whether this use reads a PLAIN KEY out of the entry, as opposed to resolving it through the
+// injectable path. Two of the three do, and the difference matters twice: it is the kind rule below,
+// and it is which of the two refusal sentences the write boundary throws. Those two were derived
+// separately once — `use === "apiKey"` — and the day a third use appeared it silently told an
+// operator that their `google_oauth` embedding key "is never sent outbound", which is false about
+// that kind and about that field.
+export function readsPlainKey(use: CredentialUse): boolean {
+  return use !== "injectable";
+}
+
+// Whether a field of this use holds its credential's stored VALUE to the kind's declared shape, as
+// opposed to only holding its KIND to the field's needs. Exactly one use says no, and the comment on
+// `CredentialUse` says why.
+export function valueRuleApplies(use: CredentialUse): boolean {
+  return use !== "embeddingKey";
+}
+
+// Can this entry serve this field: the whole question in one place, asked by the write boundary, the
+// import warning and config-health, which must not drift apart. `facts` is what the vault answers
+// about one entry beyond its existence (`readVaultRefFacts`, or `listVaultInfos` for the console),
+// never the secret itself.
+export function credentialServes(
+  facts: { kind: string | null; valueFitsKind: boolean },
+  use: CredentialUse,
+): boolean {
+  return (
+    secretTypeFits(facts.kind, use) &&
+    (!valueRuleApplies(use) || facts.valueFitsKind)
+  );
+}
+
+// Whether the stored VALUE is the shape its own KIND declares; the row can disagree with the catalog
+// (an entry older than its kind, a write outside `validateVaultValue`). Deliberately asymmetric: a
+// string-valued kind is checked strictly; a multi-field or managed-blob kind only for being an object,
+// since the OAuth consent flows MERGE tokens into `google_oauth` and `mcp_oauth` values, and an exact
+// field list would report every connected account as malformed.
+export function secretValueFitsKind(
+  kind: string | null | undefined,
+  value: unknown,
+): boolean {
+  const type = getSecretType(kind);
+  if (type && !yieldsPlainString(type)) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+  return typeof value === "string" && value.length > 0;
+}
+
+// The two declarations that say the stored VALUE is not a string: a declared field list (the value
+// is a multi-field object) and a server-managed blob. Kept as one predicate so a third declaration
+// of the same idea has one place to be added.
+function yieldsPlainString(type: SecretType): boolean {
+  return !type.fields && !type.managedBlob && !type.operatorFields;
+}
+
+// Whether the kind's VALUE is an object with operator-chosen field names (`multi_field`), read by an
+// HTTP tool one field at a time as `{{secret.<field>}}`.
+export function secretTypeHasOperatorFields(
+  id: string | null | undefined,
+): boolean {
+  return getSecretType(id)?.operatorFields === true;
+}
+
+// The most fields one `multi_field` credential holds. A bound, not a design: a gateway plus an API
+// needs three, and the form renders one row per field.
+export const MAX_OPERATOR_FIELDS = 20;
+// The shortest value a `multi_field` field holds: responses are scrubbed of each value by its
+// literal spelling, which is only safe for a value no ordinary text spells by accident.
+export const MIN_OPERATOR_FIELD_CHARS = 8;
+
 export function getSecretTypeFields(
   id: string | null | undefined,
 ): { key: string; masked?: boolean }[] | null {
@@ -265,6 +518,19 @@ export function getSecretTypeFields(
 export type ResolvedInjection =
   | { target: "header"; name: string; value: string }
   | { target: "query"; name: string; value: string };
+
+// A kind that must NEVER travel in an outbound HTTP request. `resolveSecretInjection` returns null
+// for these AND for a kind with no injection rule at all, and a caller that falls back to a Bearer
+// on null would send exactly these secrets to somebody else's endpoint. The two nulls mean opposite
+// things: no rule is "use your default", never-outbound is "there is a rule and it says no". The
+// catalogue says which, because deriving it from `injection: "none"` swept in `generic`, whose whole
+// purpose IS that default — and reading the two as one silenced every contact of an operator using
+// a generic credential.
+export function isNonInjectableSecret(
+  kind: string | null | undefined,
+): boolean {
+  return getSecretType(kind)?.neverOutbound === true;
+}
 
 export function resolveSecretInjection(
   kind: string | null | undefined,

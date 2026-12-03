@@ -2,17 +2,28 @@ import { createHash, randomBytes } from "node:crypto";
 import type { PrismaClient, UserRole } from "@/../generated/prisma/client";
 import logger from "@/api/lib/logger";
 import basePrisma from "@/api/lib/prisma";
-import { asSuperAdminOn } from "@/lib/tenancy";
+import { asSuperAdminOn, type ScopedDb, type TxBudget } from "@/lib/tenancy";
 
-// Bearer API key for the REST v1 API and the MCP transport. The plaintext is `secv4_<base64url>`
-// (256-bit); only its SHA-256 hash is stored (ApiKey.keyHash, unique), so a DB dump never yields a
-// usable key and lookup is a constant-time B-tree probe on the hash. Verified BEFORE the tenant is
-// known, so the hash lookup runs as super admin (the key row carries its own tenantId; RLS still
-// fences every downstream tenant query). `role` is fixed on the key (NOT re-derived from the
-// creator's current role); revocation is the soft `revokedAt`. Never log the plaintext.
+// Bearer API key for the REST v1 API and the MCP transport. The plaintext is `fazerai_<base64url>`
+// (256-bit); only its SHA-256 hash is stored, so a DB dump never yields a usable key. Verified BEFORE
+// the tenant is known, so the lookup runs as super admin (RLS still fences every downstream query).
+// `role` is fixed on the key, not re-derived from the creator. Never log the plaintext. A FLEET key
+// has no tenant and SUPER_ADMIN (a DB CHECK holds that shape), so the request boundary selects a
+// tenant per request as it does for a SUPER_ADMIN session.
 
-export const API_KEY_PREFIX = "secv4_";
+export const API_KEY_PREFIX = "fazerai_";
+// Compatibility window for the brand rename: keys minted before it carry `secv4_`. The stored hash
+// covers the WHOLE token, so an already-issued key keeps verifying byte for byte — only this
+// startsWith guard has to know the old marker. Dropped at 2.0.
+export const LEGACY_API_KEY_PREFIX = "secv4_";
 const LAST_USED_THROTTLE_MS = 60_000;
+
+// A token that carries neither marker cannot be one of ours: reject before touching the DB.
+export function hasApiKeyPrefix(token: string): boolean {
+  return (
+    token.startsWith(API_KEY_PREFIX) || token.startsWith(LEGACY_API_KEY_PREFIX)
+  );
+}
 
 export interface GeneratedApiKey {
   token: string;
@@ -39,8 +50,12 @@ export interface ApiKeyPrincipal {
   apiKeyId: bigint;
   // The creator's user id, used as the principal's userId for audit attribution.
   userId: bigint;
-  tenantId: bigint;
+  // null for a fleet key (role SUPER_ADMIN), the way a SUPER_ADMIN user has no tenant.
+  tenantId: bigint | null;
   role: UserRole;
+  // When the minter answered the password step-up; null for a key that predates the rule, which
+  // answers the step-up with its creator's password instead.
+  stepUpAt: Date | null;
 }
 
 // Resolves a Bearer API key to its principal, or null (caller maps null → 401). Never throws on a
@@ -48,10 +63,15 @@ export interface ApiKeyPrincipal {
 export async function verifyApiKey(
   token: string,
   base: PrismaClient = basePrisma,
+  // The pool's own budget when it is not the main one (the metrics pool, for its routes).
+  budget?: TxBudget,
+  // Runs the key's lookup at fleet scope: on `base` under `budget` unless the caller times it.
+  lookup: <T>(fn: (db: ScopedDb) => Promise<T>) => Promise<T> = (fn) =>
+    asSuperAdminOn(base, fn, budget),
 ): Promise<ApiKeyPrincipal | null> {
-  if (!token.startsWith(API_KEY_PREFIX)) return null;
+  if (!hasApiKeyPrefix(token)) return null;
   const keyHash = hashApiKey(token);
-  const resolved = await asSuperAdminOn(base, async (db) => {
+  const resolved = await lookup(async (db) => {
     const k = await db.apiKey.findUnique({
       where: { keyHash },
       select: {
@@ -59,6 +79,7 @@ export async function verifyApiKey(
         tenantId: true,
         role: true,
         createdByUserId: true,
+        stepUpAt: true,
         revokedAt: true,
         lastUsedAt: true,
       },
@@ -67,16 +88,20 @@ export async function verifyApiKey(
     // one is malformed). createdByUserId becomes the principal's userId for audit attribution.
     if (!k || k.revokedAt || k.createdByUserId === null) return null;
     // Reject keys whose tenant no longer exists (deleted tenant → 401, not a silent empty result).
-    const tenant = await db.tenant.findUnique({
-      where: { id: k.tenantId },
-      select: { id: true },
-    });
-    if (!tenant) return null;
+    // A fleet key has no tenant to outlive.
+    if (k.tenantId !== null) {
+      const tenant = await db.tenant.findUnique({
+        where: { id: k.tenantId },
+        select: { id: true },
+      });
+      if (!tenant) return null;
+    }
     return {
       id: k.id,
       tenantId: k.tenantId,
       role: k.role,
       createdByUserId: k.createdByUserId,
+      stepUpAt: k.stepUpAt,
       lastUsedAt: k.lastUsedAt,
     };
   });
@@ -87,11 +112,14 @@ export async function verifyApiKey(
     !resolved.lastUsedAt ||
     now - resolved.lastUsedAt.getTime() > LAST_USED_THROTTLE_MS
   ) {
-    void asSuperAdminOn(base, (db) =>
-      db.apiKey.updateMany({
-        where: { id: resolved.id, revokedAt: null },
-        data: { lastUsedAt: new Date(now) },
-      }),
+    void asSuperAdminOn(
+      base,
+      (db) =>
+        db.apiKey.updateMany({
+          where: { id: resolved.id, revokedAt: null },
+          data: { lastUsedAt: new Date(now) },
+        }),
+      budget,
     ).catch((error) =>
       logger.debug({ error }, "apiKey lastUsedAt update failed"),
     );
@@ -102,5 +130,6 @@ export async function verifyApiKey(
     userId: resolved.createdByUserId,
     tenantId: resolved.tenantId,
     role: resolved.role,
+    stepUpAt: resolved.stepUpAt,
   };
 }

@@ -1,7 +1,16 @@
-import type { InboundAuthStrategy } from "@/../generated/prisma/client";
+import type {
+  InboundAuthStrategy,
+  PrismaClient,
+} from "@/../generated/prisma/client";
 import basePrisma from "@/api/lib/prisma";
 import { AppError } from "@/lib/errors";
+import { runScopedOn, type TenantContext } from "@/lib/tenancy";
+import { redactEndpoint } from "@/modules/audit/projection";
+import { sendAlertChannelTest } from "@/modules/flowlog/channel-test";
 import {
+  assertAlertChannelWritable,
+  assertAlertEvents,
+  assertExcludedAgents,
   createAlertChannel,
   deleteAlertChannel,
   listAlertChannels,
@@ -9,30 +18,38 @@ import {
 } from "@/modules/flowlog/channels";
 import { isKnownCatalogType } from "@/modules/integrations/catalog";
 import {
+  assertFetchBackTool,
+  assertIntegrationCreatable,
+  assertIntegrationWritable,
   createIntegrationInstance,
   deleteIntegrationInstance,
   getIntegrationInstance,
   updateIntegrationInstance,
 } from "@/modules/integrations/service";
-import { isOutboundEvent } from "@/modules/webhooks/outbound/events";
 import {
+  getWebhookDelivery,
+  requeueWebhookDelivery,
+} from "@/modules/webhooks/outbound/deliveries";
+import { isSubscribableEvent } from "@/modules/webhooks/outbound/events";
+import {
+  assertWebhookSubscriptionCreatable,
+  assertWebhookSubscriptionUpdatable,
   createWebhookSubscription,
   deleteWebhookSubscription,
   listWebhookSubscriptions,
   updateWebhookSubscription,
 } from "@/modules/webhooks/outbound/subscriptions";
 import { sendWebhookTest } from "@/modules/webhooks/outbound/test";
+import { integrationsUrl } from "./console-links";
 import type { VerifiedToken } from "./oauth/tokens";
 import {
-  consoleUrl,
   diffFields,
   err,
   gate,
   ok,
-  recordMcpAudit,
+  parseMcpId,
   resolveSecretRef,
   resolveSecretValue,
-  truncForAudit,
   type WriteDeps,
   type WriteResult,
 } from "./write";
@@ -46,14 +63,6 @@ import {
 function failOf(e: unknown): WriteResult {
   if (e instanceof AppError) return err(e.message);
   throw e;
-}
-
-function parseId(raw: string, label: string): bigint | WriteResult {
-  try {
-    return BigInt(raw);
-  } catch {
-    return err(`invalid ${label}`);
-  }
 }
 
 // ── outbound webhooks ──
@@ -74,7 +83,7 @@ export async function webhookCreate(
   const base = deps.base ?? basePrisma;
   const ctx = gate(principal);
   if ("ok" in ctx) return ctx;
-  const bad = args.events.filter((e) => !isOutboundEvent(e));
+  const bad = args.events.filter((e) => !isSubscribableEvent(e));
   if (bad.length) return err(`unknown event(s): ${bad.join(", ")}`);
   let secretRef: string | null | undefined;
   if (args.secret_ref) {
@@ -84,6 +93,14 @@ export async function webhookCreate(
   }
   try {
     if (args.dry_run !== false) {
+      // NOTE: the core's own question, asked INSIDE the branch because the apply reaches the core,
+      // which asks it again; above the branch it would be a second lookup that can disagree.
+      await assertWebhookSubscriptionCreatable({
+        url: args.url,
+        events: args.events,
+        secretRef,
+        enabled: args.enabled,
+      });
       return ok({
         dryRun: true,
         action: "create",
@@ -106,18 +123,6 @@ export async function webhookCreate(
       },
       base,
     );
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.webhook_create",
-      target: `webhook:${created.id}`,
-      before: null,
-      after: truncForAudit({
-        id: created.id,
-        url: created.url,
-        events: created.events,
-      }),
-    });
     return ok({ dryRun: false, applied: true, webhook: created });
   } catch (e) {
     return failOf(e);
@@ -141,10 +146,10 @@ export async function webhookUpdate(
   const base = deps.base ?? basePrisma;
   const ctx = gate(principal);
   if ("ok" in ctx) return ctx;
-  const id = parseId(args.webhook_id, "webhook_id");
+  const id = parseMcpId(args.webhook_id, "webhook_id");
   if (typeof id !== "bigint") return id;
   if (args.events) {
-    const bad = args.events.filter((e) => !isOutboundEvent(e));
+    const bad = args.events.filter((e) => !isSubscribableEvent(e));
     if (bad.length) return err(`unknown event(s): ${bad.join(", ")}`);
   }
   const patch: {
@@ -182,6 +187,9 @@ export async function webhookUpdate(
       afterProj[k] = patch[k];
     }
     if (args.dry_run !== false) {
+      // NOTE: the core's own question, asked INSIDE the branch because the apply reaches the core,
+      // which asks it again; above the branch it would be a second lookup that can disagree.
+      await assertWebhookSubscriptionUpdatable(patch);
       return ok({
         dryRun: true,
         target,
@@ -189,18 +197,6 @@ export async function webhookUpdate(
       });
     }
     const updated = await updateWebhookSubscription(ctx, id, patch, base);
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.webhook_update",
-      target,
-      before: truncForAudit(beforeProj),
-      after: truncForAudit({
-        url: updated.url,
-        events: updated.events,
-        enabled: updated.enabled,
-      }),
-    });
     return ok({ dryRun: false, applied: true, target, webhook: updated });
   } catch (e) {
     return failOf(e);
@@ -215,7 +211,7 @@ export async function webhookDelete(
   const base = deps.base ?? basePrisma;
   const ctx = gate(principal);
   if ("ok" in ctx) return ctx;
-  const id = parseId(args.webhook_id, "webhook_id");
+  const id = parseMcpId(args.webhook_id, "webhook_id");
   if (typeof id !== "bigint") return id;
   try {
     const all = await listWebhookSubscriptions(ctx, base);
@@ -236,15 +232,65 @@ export async function webhookDelete(
       });
     }
     await deleteWebhookSubscription(ctx, id, base);
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.webhook_delete",
-      target,
-      before: truncForAudit(beforeProj),
-      after: null,
-    });
     return ok({ dryRun: false, applied: true, target });
+  } catch (e) {
+    return failOf(e);
+  }
+}
+
+// Put a DEAD outbound delivery back in the worker's queue. The dry run READS THE ROW: the only way
+// the call fails is the row not being DEAD, so a preview from the id alone would approve exactly
+// what the apply refuses.
+export async function webhookDeliveryRequeue(
+  principal: VerifiedToken,
+  args: { delivery_id: string; dry_run?: boolean },
+  deps: WriteDeps = {},
+): Promise<WriteResult> {
+  const base = deps.base ?? basePrisma;
+  const ctx = gate(principal);
+  if ("ok" in ctx) return ctx;
+  const id = parseMcpId(args.delivery_id, "delivery_id");
+  if (typeof id !== "bigint") return id;
+  const target = `webhook_delivery:${id}`;
+  try {
+    // The preview reads the row; the APPLY does not. They are different questions: a preview says
+    // what would happen if the write ran now, and an unlocked read is the only thing it can say it
+    // from — while an apply that repeated that read would refuse cases the service accepts. The
+    // worker turning SENDING into DEAD is the case: uncommitted, it still reads SENDING here, and
+    // the service is built to wait on that transition and requeue the row that comes out of it.
+    // So the apply defers to the locked check, and its refusal is the service's own.
+    if (args.dry_run !== false) {
+      const current = await getWebhookDelivery(ctx, id, base);
+      if (current.status !== "DEAD")
+        return err(
+          `only a dead delivery can be requeued (this one is ${current.status})`,
+        );
+      return ok({
+        dryRun: true,
+        action: "requeue",
+        target,
+        current: {
+          id: current.id,
+          status: current.status,
+          attempts: current.attempts,
+          event: current.event,
+          subscriptionId: current.subscriptionId,
+          subscriptionEnabled: current.subscriptionEnabled,
+        },
+        // Named rather than implied: `attempts` going back to 0 is what buys a full retry ladder
+        // instead of a single post, and a disabled subscription means the queue holds the row.
+        preview: {
+          status: "PENDING",
+          attempts: 0,
+          willBeClaimed: current.subscriptionEnabled,
+        },
+      });
+    }
+    // `before` is the service's own LOCKED read, which is what makes the audit describe the write
+    // that happened: any read this tool took first would be one the row can move away from, and
+    // for a URL the SSRF guard refuses that takes a single tick.
+    const after = await requeueWebhookDelivery(ctx, id, base);
+    return ok({ dryRun: false, applied: true, target, delivery: after });
   } catch (e) {
     return failOf(e);
   }
@@ -260,7 +306,7 @@ export async function webhookTest(
   const base = deps.base ?? basePrisma;
   const ctx = gate(principal);
   if ("ok" in ctx) return ctx;
-  const id = parseId(args.webhook_id, "webhook_id");
+  const id = parseMcpId(args.webhook_id, "webhook_id");
   if (typeof id !== "bigint") return id;
   try {
     return ok({ result: await sendWebhookTest(ctx, id, base) });
@@ -271,12 +317,42 @@ export async function webhookTest(
 
 // ── alert channels ──
 
+// Where a channel's destination comes from: the raw URL (write-only, like `deployment_connect`'s
+// admin token, docs/mcp.md) or the NAME of a vault entry holding it. Exactly one on create; at most
+// one on update.
+type UrlSource = { raw?: string; ref?: string };
+
+function urlSourceOf(
+  args: { url?: string; url_ref?: string },
+  required = true,
+): UrlSource | WriteResult {
+  if (args.url !== undefined && args.url_ref !== undefined) {
+    return err("pass either url or url_ref, not both");
+  }
+  if (required && args.url === undefined && args.url_ref === undefined) {
+    return err("url or url_ref is required");
+  }
+  return { raw: args.url, ref: args.url_ref };
+}
+
+async function urlValueOf(
+  ctx: TenantContext,
+  source: UrlSource,
+  base: PrismaClient,
+): Promise<{ value: string } | { fail: WriteResult }> {
+  if (source.raw !== undefined) return { value: source.raw };
+  return resolveSecretValue(ctx, source.ref as string, base);
+}
+
 export interface AlertChannelCreateArgs {
   name: string;
   type: "discord" | "webhook";
-  url_ref: string;
+  url?: string;
+  url_ref?: string;
   min_level?: "info" | "warn" | "error";
   stages?: string[];
+  exclude_events?: string[];
+  exclude_agent_ids?: string[];
   secret_ref?: string | null;
   enabled?: boolean;
   dry_run?: boolean;
@@ -290,9 +366,13 @@ export async function alertChannelCreate(
   const base = deps.base ?? basePrisma;
   const ctx = gate(principal);
   if ("ok" in ctx) return ctx;
-  // Validate the URL credential exists (the token-bearing URL is stored as a vault secret).
-  const urlRefCheck = await resolveSecretRef(ctx, args.url_ref, base);
-  if ("fail" in urlRefCheck) return urlRefCheck.fail;
+  const source = urlSourceOf(args);
+  if ("ok" in source) return source;
+  if (source.ref !== undefined) {
+    // The URL credential exists (a token-bearing URL kept as a vault secret).
+    const urlRefCheck = await resolveSecretRef(ctx, source.ref, base);
+    if ("fail" in urlRefCheck) return urlRefCheck.fail;
+  }
   let secretRef: string | null | undefined;
   if (args.secret_ref) {
     const resolved = await resolveSecretRef(ctx, args.secret_ref, base);
@@ -300,6 +380,22 @@ export async function alertChannelCreate(
     secretRef = resolved.ref;
   }
   if (args.dry_run !== false) {
+    // The core's own two questions. The URL is RESOLVED here, as the apply does, because the
+    // destination is the value behind `url_ref`, and vetting the ref instead would approve
+    // `not-a-url` or a loopback address. Only the verdict is returned, never the value.
+    const urlValue = await urlValueOf(ctx, source, base);
+    if ("fail" in urlValue) return urlValue.fail;
+    try {
+      await assertAlertChannelWritable({
+        url: urlValue.value,
+        stages: args.stages ?? [],
+      });
+      assertAlertEvents(args.exclude_events ?? []);
+      // the agent ids are answered the same way the apply answers them, so a typo fails here
+      await assertExcludedAgents(ctx, args.exclude_agent_ids ?? [], base);
+    } catch (e) {
+      return failOf(e);
+    }
     return ok({
       dryRun: true,
       action: "create",
@@ -307,15 +403,19 @@ export async function alertChannelCreate(
       preview: {
         name: args.name,
         type: args.type,
-        urlRef: args.url_ref,
+        ...(source.ref !== undefined
+          ? { urlRef: source.ref }
+          : { urlMasked: redactEndpoint(urlValue.value) }),
         minLevel: args.min_level ?? "error",
         stages: args.stages ?? [],
+        excludeEvents: args.exclude_events ?? [],
+        excludeAgentIds: args.exclude_agent_ids ?? [],
         secretRef: args.secret_ref ?? null,
         enabled: args.enabled ?? true,
       },
     });
   }
-  const url = await resolveSecretValue(ctx, args.url_ref, base);
+  const url = await urlValueOf(ctx, source, base);
   if ("fail" in url) return url.fail;
   try {
     const created = await createAlertChannel(
@@ -326,24 +426,13 @@ export async function alertChannelCreate(
         url: url.value,
         minLevel: args.min_level,
         stages: args.stages,
+        excludeEvents: args.exclude_events,
+        excludeAgentIds: args.exclude_agent_ids,
         secretRef,
         enabled: args.enabled,
       },
       base,
     );
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.alert_channel_create",
-      target: `alert_channel:${created.id}`,
-      before: null,
-      after: truncForAudit({
-        id: created.id,
-        name: created.name,
-        type: created.type,
-        urlMasked: created.urlMasked,
-      }),
-    });
     return ok({ dryRun: false, applied: true, channel: created });
   } catch (e) {
     return failOf(e);
@@ -354,9 +443,12 @@ export interface AlertChannelUpdateArgs {
   channel_id: string;
   name?: string;
   type?: "discord" | "webhook";
+  url?: string;
   url_ref?: string;
   min_level?: "info" | "warn" | "error";
   stages?: string[];
+  exclude_events?: string[];
+  exclude_agent_ids?: string[];
   secret_ref?: string | null;
   enabled?: boolean;
   dry_run?: boolean;
@@ -368,6 +460,8 @@ interface AlertChannelPatch {
   url?: string;
   minLevel?: "info" | "warn" | "error";
   stages?: string[];
+  excludeEvents?: string[];
+  excludeAgentIds?: string[];
   secretRef?: string | null;
   enabled?: boolean;
 }
@@ -380,10 +474,12 @@ export async function alertChannelUpdate(
   const base = deps.base ?? basePrisma;
   const ctx = gate(principal);
   if ("ok" in ctx) return ctx;
-  const id = parseId(args.channel_id, "channel_id");
+  const id = parseMcpId(args.channel_id, "channel_id");
   if (typeof id !== "bigint") return id;
-  if (args.url_ref !== undefined) {
-    const refCheck = await resolveSecretRef(ctx, args.url_ref, base);
+  const source = urlSourceOf(args, false);
+  if ("ok" in source) return source;
+  if (source.ref !== undefined) {
+    const refCheck = await resolveSecretRef(ctx, source.ref, base);
     if ("fail" in refCheck) return refCheck.fail;
   }
   let secretRef: string | null | undefined;
@@ -402,8 +498,12 @@ export async function alertChannelUpdate(
   if (args.type !== undefined) nonSecret.type = args.type;
   if (args.min_level !== undefined) nonSecret.minLevel = args.min_level;
   if (args.stages !== undefined) nonSecret.stages = args.stages;
+  if (args.exclude_events !== undefined)
+    nonSecret.excludeEvents = args.exclude_events;
+  if (args.exclude_agent_ids !== undefined)
+    nonSecret.excludeAgentIds = args.exclude_agent_ids;
   if (args.enabled !== undefined) nonSecret.enabled = args.enabled;
-  const urlRotated = args.url_ref !== undefined;
+  const urlRotated = source.raw !== undefined || source.ref !== undefined;
   const secretRotated = args.secret_ref !== undefined;
   if (Object.keys(nonSecret).length === 0 && !urlRotated && !secretRotated) {
     return err("no updatable fields provided");
@@ -420,34 +520,48 @@ export async function alertChannelUpdate(
       afterProj[k] = nonSecret[k];
     }
     if (args.dry_run !== false) {
+      // Same pair as on create, on the patch: the stage list, and the VALUE behind a rotated
+      // `url_ref`. Resolved only when the patch rotates it, so a rename reads no secret.
+      let urlValue: string | undefined;
+      if (urlRotated) {
+        const resolved = await urlValueOf(ctx, source, base);
+        if ("fail" in resolved) return resolved.fail;
+        urlValue = resolved.value;
+      }
+      await assertAlertChannelWritable({
+        url: urlValue,
+        stages: nonSecret.stages,
+      });
+      // Against the channel as listed, as the apply asks it against the row it locks.
+      if (nonSecret.excludeEvents !== undefined)
+        assertAlertEvents(nonSecret.excludeEvents, current.excludeEvents);
+      if (nonSecret.excludeAgentIds !== undefined) {
+        await assertExcludedAgents(
+          ctx,
+          nonSecret.excludeAgentIds,
+          base,
+          current.excludeAgentIds,
+        );
+      }
       return ok({
         dryRun: true,
         target,
         diff: diffFields(beforeProj, afterProj),
         urlRotated,
+        ...(urlValue !== undefined && {
+          urlMasked: redactEndpoint(urlValue),
+        }),
         secretRotated,
       });
     }
     const patch: AlertChannelPatch = { ...nonSecret };
-    if (urlRotated && args.url_ref !== undefined) {
-      const url = await resolveSecretValue(ctx, args.url_ref, base);
+    if (urlRotated) {
+      const url = await urlValueOf(ctx, source, base);
       if ("fail" in url) return url.fail;
       patch.url = url.value;
     }
     if (secretRotated) patch.secretRef = secretRef;
     const updated = await updateAlertChannel(ctx, id, patch, base);
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.alert_channel_update",
-      target,
-      before: truncForAudit(beforeProj),
-      after: truncForAudit({
-        urlMasked: updated.urlMasked,
-        urlRotated,
-        secretRotated,
-      }),
-    });
     return ok({ dryRun: false, applied: true, target, channel: updated });
   } catch (e) {
     return failOf(e);
@@ -462,7 +576,7 @@ export async function alertChannelDelete(
   const base = deps.base ?? basePrisma;
   const ctx = gate(principal);
   if ("ok" in ctx) return ctx;
-  const id = parseId(args.channel_id, "channel_id");
+  const id = parseMcpId(args.channel_id, "channel_id");
   if (typeof id !== "bigint") return id;
   try {
     const all = await listAlertChannels(ctx, base);
@@ -483,15 +597,27 @@ export async function alertChannelDelete(
       });
     }
     await deleteAlertChannel(ctx, id, base);
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.alert_channel_delete",
-      target,
-      before: truncForAudit(beforeProj),
-      after: null,
-    });
     return ok({ dryRun: false, applied: true, target });
+  } catch (e) {
+    return failOf(e);
+  }
+}
+
+// Post a sample alert to a channel's destination. External request; runs immediately (the per-call
+// approval of the MCP client is the gate), exactly like `webhook_test` next door. Returns the
+// delivery outcome, never a state change: no delivery row, no flow-log line, no audit row.
+export async function alertChannelTest(
+  principal: VerifiedToken,
+  args: { channel_id: string },
+  deps: WriteDeps = {},
+): Promise<WriteResult> {
+  const base = deps.base ?? basePrisma;
+  const ctx = gate(principal);
+  if ("ok" in ctx) return ctx;
+  const id = parseMcpId(args.channel_id, "channel_id");
+  if (typeof id !== "bigint") return id;
+  try {
+    return ok({ result: await sendAlertChannelTest(ctx, id, base) });
   } catch (e) {
     return failOf(e);
   }
@@ -533,8 +659,19 @@ export async function integrationCreate(
     if ("fail" in resolved) return resolved.fail;
     inboundSecretRef = resolved.ref;
   }
-  const tenantId = ctx.tenantId as bigint;
   try {
+    // NOTE: before the preview, not only before the write: `dry_run` defaults to true, so the
+    // preview is the operator's FIRST answer and must refuse what the apply refuses.
+    assertIntegrationCreatable(args.catalog_type, {
+      config: args.config,
+      inboundAuthStrategy: args.inbound_auth_strategy as
+        | InboundAuthStrategy
+        | undefined,
+    });
+    if (args.config) {
+      const config = args.config;
+      await runScopedOn(base, ctx, (db) => assertFetchBackTool(db, config));
+    }
     if (args.dry_run !== false) {
       return ok({
         dryRun: true,
@@ -552,7 +689,7 @@ export async function integrationCreate(
       });
     }
     const created = await createIntegrationInstance(
-      tenantId,
+      ctx,
       {
         catalogType: args.catalog_type,
         name: args.name,
@@ -566,18 +703,6 @@ export async function integrationCreate(
       },
       base,
     );
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.integration_create",
-      target: `integration:${created.id}`,
-      before: null,
-      after: truncForAudit({
-        id: String(created.id),
-        catalogType: args.catalog_type,
-        name: args.name,
-      }),
-    });
     // The route token is a generated secret: surface it via the console, never raw to the model.
     return ok({
       dryRun: false,
@@ -585,7 +710,7 @@ export async function integrationCreate(
       id: String(created.id),
       message:
         "Integration created. The inbound route token is shown once in the console; it is not returned here.",
-      configureAt: consoleUrl("/integrations"),
+      configureAt: integrationsUrl(ctx.tenantId),
     });
   } catch (e) {
     return failOf(e);
@@ -611,7 +736,7 @@ export async function integrationUpdate(
   const base = deps.base ?? basePrisma;
   const ctx = gate(principal);
   if ("ok" in ctx) return ctx;
-  const id = parseId(args.integration_id, "integration_id");
+  const id = parseMcpId(args.integration_id, "integration_id");
   if (typeof id !== "bigint") return id;
   const patch: {
     name?: string;
@@ -662,6 +787,16 @@ export async function integrationUpdate(
       afterProj[k] = patch[k];
     }
     const target = `integration:${id}`;
+    assertIntegrationWritable(
+      current.catalogType,
+      patch,
+      current.config,
+      current.inboundAuthStrategy as InboundAuthStrategy,
+    );
+    if (patch.config) {
+      const config = patch.config;
+      await runScopedOn(base, ctx, (db) => assertFetchBackTool(db, config));
+    }
     if (args.dry_run !== false) {
       return ok({
         dryRun: true,
@@ -673,14 +808,6 @@ export async function integrationUpdate(
     const appliedProj: Record<string, unknown> = {};
     for (const k of keys)
       appliedProj[k] = (updated as unknown as Record<string, unknown>)[k];
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.integration_update",
-      target,
-      before: truncForAudit(beforeProj),
-      after: truncForAudit(appliedProj),
-    });
     return ok({
       dryRun: false,
       applied: true,
@@ -700,7 +827,7 @@ export async function integrationDelete(
   const base = deps.base ?? basePrisma;
   const ctx = gate(principal);
   if ("ok" in ctx) return ctx;
-  const id = parseId(args.integration_id, "integration_id");
+  const id = parseMcpId(args.integration_id, "integration_id");
   if (typeof id !== "bigint") return id;
   try {
     const current = await getIntegrationInstance(ctx, id, base);
@@ -719,14 +846,6 @@ export async function integrationDelete(
       });
     }
     await deleteIntegrationInstance(ctx, id, base);
-    await recordMcpAudit(ctx, base, {
-      actorId: principal.userId,
-      actorType: "mcp",
-      action: "mcp.integration_delete",
-      target,
-      before: truncForAudit(beforeProj),
-      after: null,
-    });
     return ok({ dryRun: false, applied: true, target });
   } catch (e) {
     return failOf(e);

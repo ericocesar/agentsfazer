@@ -1,7 +1,9 @@
 import { z } from "zod";
 import type { PrismaClient } from "@/../generated/prisma/client";
 import basePrisma from "@/api/lib/prisma";
-import { NotFoundError } from "@/lib/errors";
+import { parseDbId } from "@/lib/db-id";
+import { AppError, ConflictError, NotFoundError } from "@/lib/errors";
+import { parseInput } from "@/lib/parse-input";
 import { asSuperAdminOn, runScopedOn, type TenantContext } from "@/lib/tenancy";
 
 // Read-side tenant service + the mutation type surface. BigInt ids are stringified (JSON-safe). A
@@ -10,9 +12,9 @@ import { asSuperAdminOn, runScopedOn, type TenantContext } from "@/lib/tenancy";
 // (create/update/delete) lives in tenants.admin.service; the schemas/types stay here so callers keep
 // a stable surface.
 
-// NOTE: these AppError translationKeys are localized centrally in `onError` (not via a literal
-// translate() call), so they are declared here for the i18n extractor (keepRemoved: false).
-// t/translate magic comments — keep defaults in sync with src/api/locales/*.json:
+// NOTE: these AppError translationKeys are localized centrally in `onError`, not via a literal
+// `translate()` call, so they are declared here for the i18n extractor (keepRemoved: false).
+// t/translate magic comments: keep defaults in sync with src/api/locales/*.json:
 // translate('errors.tenantSlugInUse', 'This slug is already in use')
 // translate('errors.tenantNotFound', 'Tenant not found')
 // translate('errors.noUpdatableFields', 'No updatable fields provided')
@@ -78,9 +80,13 @@ export async function resolveTenantSelector(
   const sel = selector.trim();
   if (sel) {
     const row = await asSuperAdminOn(base, async (db) => {
-      if (/^\d+$/.test(sel)) {
+      // `parseDbId`, not a digits test. A run of digits past 2^63-1 passes `/^\d+$/`,
+      // converts, and is refused by POSTGRES when the query binds it — a 500 on a lookup whose
+      // other outcome is a 404. A selector that is not an id is simply tried as a slug.
+      const asId = parseDbId(sel);
+      if (asId !== null) {
         const byId = await db.tenant.findUnique({
-          where: { id: BigInt(sel) },
+          where: { id: asId },
           select: TENANT_SELECT,
         });
         if (byId) return byId;
@@ -137,3 +143,45 @@ export const tenantCreateSchema = z
   .strict();
 
 export type TenantCreate = z.infer<typeof tenantCreateSchema>;
+
+// What `createTenant`/`updateTenant` decide about their INPUT, before any database is involved.
+// They live HERE rather than beside the mutations because the Free derivation swaps
+// tenants.admin.service for a stub, and the MCP preview has to ask the same question the apply asks
+// in both editions.
+export function assertTenantCreatable(input: TenantCreate): TenantCreate {
+  return parseInput(tenantCreateSchema, input);
+}
+
+// The other half of what `createTenant` refuses, and it is ADVISORY: it reads the fleet outside the
+// write's transaction, so a slug taken in the gap makes the preview say "will create" and the apply
+// answer 409. Still worth asking, since the common case is a slug the operator already used. The
+// GUARANTEE is the unique index the create runs into; nothing below means "the slug is reserved".
+// asSuperAdminOn like `resolveTenantSelector`: slugs are unique fleet-wide, and a scoped read would
+// hide the very row that will cause the 409.
+export async function assertTenantSlugAvailable(
+  slug: string,
+  base: PrismaClient = basePrisma,
+): Promise<void> {
+  const taken = await asSuperAdminOn(base, (db) =>
+    db.tenant.findUnique({ where: { slug }, select: { id: true } }),
+  );
+  if (taken) {
+    throw new ConflictError(
+      "tenant slug already in use",
+      "errors.tenantSlugInUse",
+      "slug",
+    );
+  }
+}
+
+export function assertTenantUpdatable(patch: TenantUpdate): TenantUpdate {
+  const parsed = parseInput(tenantUpdateSchema, patch);
+  if (parsed.name === undefined) {
+    throw new AppError(
+      "no updatable fields provided",
+      400,
+      "errors.noUpdatableFields",
+    );
+  }
+  return parsed;
+}

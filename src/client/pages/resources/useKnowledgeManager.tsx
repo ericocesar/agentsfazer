@@ -13,7 +13,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Button,
@@ -23,7 +23,9 @@ import {
   Input,
   Modal,
   ModalCancelButton,
+  NumberInput,
   Skeleton,
+  SwitchField,
   type TabItem,
   Tabs,
   Textarea,
@@ -32,9 +34,17 @@ import {
   useToast,
 } from "@/client/components";
 import { Tooltip } from "@/client/components/Tooltip";
+import { useFieldRefusal } from "@/client/hooks/useFieldRefusal";
 import { useTenantEvents } from "@/client/hooks/useTenantEvents";
 import { api } from "@/client/lib/api";
+import { apiErrorMessage } from "@/client/lib/apiError";
+import { docErrorEntry, mergeDocumentEvent } from "@/client/lib/knowledgeDocs";
 import { cn } from "@/client/lib/utils";
+import { CHUNK_SIZE_RANGE, chunkOverlapRange } from "@/modules/rag/ranges";
+import {
+  KnowledgeSourceSection,
+  SyncedDocNote,
+} from "./KnowledgeSourceSection";
 
 type BasesData = Awaited<
   ReturnType<typeof api.api.v1.knowledge.bases.get>
@@ -44,6 +54,8 @@ type DocumentsData = Awaited<
   ReturnType<ReturnType<typeof api.api.v1.knowledge.bases>["documents"]["get"]>
 >["data"];
 type KnowledgeDoc = NonNullable<DocumentsData>["documents"][number];
+type EmbeddingBlock = NonNullable<DocumentsData>["embeddingBlock"];
+type BlockReason = NonNullable<EmbeddingBlock>["reason"];
 type DocDetailData = Awaited<
   ReturnType<ReturnType<typeof api.api.v1.knowledge.documents>["get"]>
 >["data"];
@@ -54,6 +66,16 @@ type BaseRef = { id: string; name: string };
 
 type UploadStatus = "idle" | "uploading" | "done" | "error";
 
+// How long a burst of blocked documents is allowed to keep pushing the block re-read back. Short
+// enough that the banner corrects itself while the operator is still looking at it, long enough to
+// swallow a batch the scheduler is working through one job at a time.
+const BLOCK_RECHECK_MS = 500;
+
+// How often an open documents modal re-asks on its own, for the configuration changes no document
+// event announces (a credential filled, deleted or replaced in another tab). Slow on purpose: this
+// is a safety net for a screen someone left open, not the path that keeps the banner current.
+const BLOCK_POLL_MS = 30_000;
+
 // A file staged in the add-content modal. Carries its own upload status so a batch shows per-file
 // progress and a partial failure stays visible (the failed ones can be retried without re-picking).
 interface PickedFile {
@@ -62,6 +84,7 @@ interface PickedFile {
   status: UploadStatus;
   // HTTP status of the failed upload (set when status === "error"); 0 for a thrown/network error.
   errorStatus?: number;
+  errorMessage?: string;
 }
 
 // Run `worker` over `items` with at most `limit` in flight (bounded concurrency for batch uploads,
@@ -96,11 +119,20 @@ export interface KnowledgeManager {
   modals: ReactNode;
 }
 
+// The keys of the bodies these forms write, spelled the way the routes refuse them.
+const BASE_FIELDS = [
+  "name",
+  "description",
+  "chunkSize",
+  "chunkOverlap",
+] as const;
+const DOC_FIELDS = ["title", "text"] as const;
+
 // Owns every knowledge-base management modal (create/edit base, add content, documents, doc preview)
 // plus its state, handlers and the live ingestion-status WebSocket. Shared by the Components →
 // Knowledge panel and the agent editor's Knowledge tab so a base can be created/edited/fed documents
 // without leaving the agent. `onChanged` is called after any mutation so the consumer refetches its
-// own list (the bases list itself is NOT owned here — each consumer renders its own).
+// own list (the bases list itself is NOT owned here: each consumer renders its own).
 export function useKnowledgeManager(opts: {
   onChanged: () => void | Promise<void>;
   // Optional: called with the freshly-created base so a caller (the agent editor) can auto-select it.
@@ -114,13 +146,23 @@ export function useKnowledgeManager(opts: {
   const onChanged = opts.onChanged;
 
   const ADD_TABS: TabItem[] = [
-    { key: "texto", label: t("knowledge.tabTexto", "Texto") },
-    { key: "arquivo", label: t("knowledge.tabArquivo", "Arquivo") },
+    { key: "texto", label: t("knowledge.tabTexto", "Text") },
+    { key: "arquivo", label: t("knowledge.tabArquivo", "File") },
   ];
 
   const createModal = useModalController();
   const editModal = useModalController<Base>();
   const docsModal = useModalController<BaseRef>();
+  // Whether the open base mirrors a help center: its synced documents are then the
+  // source's to change, and the API refuses an edit or a delete with a 409.
+  const [docsHaveSource, setDocsHaveSource] = useState(false);
+  // The last answer about it for the open base, and when its last run landed; null until the section
+  // has read one. Only a CHANGE (a source set or removed from here, a run that landed) makes the
+  // documents list worth reading again: a run adds and removes documents, which the per-document
+  // events cannot do to a list.
+  const docsSourceKnown = useRef<{ has: boolean; ran: number | null } | null>(
+    null,
+  );
   // Add-content is opened from the documents modal's "+Adicionar" button and STACKS on top of it
   // (both live together, but the add form opens over the list instead of replacing it).
   const addContentModal = useModalController<BaseRef>();
@@ -128,17 +170,36 @@ export function useKnowledgeManager(opts: {
   const docEditModal = useModalController<{ id: string; title: string }>();
   const confirm = useModalController<ConfirmPayload>();
 
+  // Above the holders because one of them reads it: the add dialog's tab decides whether the text
+  // box is on screen at all.
+  const [addTab, setAddTab] = useState("texto");
+
   // Create/edit KB fields
+  // Three forms here, three holders: the base (create and edit share their inputs and are never open
+  // together), the "add text" document, and the document editor.
+  const baseRefusal = useFieldRefusal(
+    createModal.isOpen || editModal.isOpen ? BASE_FIELDS : [],
+  );
+  // The add dialog has two tabs and the text box belongs to one of them: on the file tab there is no
+  // control for `title` or `text`, so a refusal naming either has to go to the toast.
+  const addDocRefusal = useFieldRefusal(
+    addContentModal.isOpen && addTab === "texto" ? DOC_FIELDS : [],
+  );
+  const editDocRefusal = useFieldRefusal(docEditModal.isOpen ? DOC_FIELDS : []);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [chunkSize, setChunkSize] = useState(1000);
   const [chunkOverlap, setChunkOverlap] = useState(200);
+  const [stripContactFooters, setStripContactFooters] = useState(false);
   const [chunkSizeError, setChunkSizeError] = useState("");
   const [chunkOverlapError, setChunkOverlapError] = useState("");
 
   // Add content fields (the add form is a modal stacked over the documents list).
-  const [addTab, setAddTab] = useState("texto");
   const [docTitle, setDocTitle] = useState("");
+  // What each form's inputs hold right now, readable from inside a request that started before them.
+  const baseRef = useRef<Record<string, unknown>>({});
+  const editDocRef = useRef<Record<string, unknown>>({});
+  const addDocRef = useRef<Record<string, unknown>>({});
   const [text, setText] = useState("");
   const [picked, setPicked] = useState<PickedFile[]>([]);
   const [dragOver, setDragOver] = useState(false);
@@ -179,6 +240,10 @@ export function useKnowledgeManager(opts: {
 
   // Docs list
   const [docs, setDocs] = useState<KnowledgeDoc[] | null>(null);
+  // The tenant's embedding block as of the last read, or null when indexing would work. Comes from
+  // the list response rather than from any document row: the block belongs to the configuration, so
+  // a value remembered per document would keep naming a credential the operator has since filled.
+  const [embeddingBlock, setEmbeddingBlock] = useState<EmbeddingBlock>(null);
 
   // Doc preview
   const [docPreview, setDocPreview] = useState<string | null>(null);
@@ -187,6 +252,17 @@ export function useKnowledgeManager(opts: {
   // Doc edit (title + text); the text loads from the GET-by-id, then a PATCH re-ingests on change.
   const [editDocTitle, setEditDocTitle] = useState("");
   const [editDocText, setEditDocText] = useState("");
+  baseRef.current = {
+    name: name.trim(),
+    description: description.trim(),
+    chunkSize,
+    chunkOverlap,
+  };
+  editDocRef.current = { title: editDocTitle.trim(), text: editDocText };
+  addDocRef.current = {
+    title: docTitle.trim() || t("knowledge.docTitle", "Title"),
+    text: text.trim(),
+  };
   const [editDocLoading, setEditDocLoading] = useState(false);
   const [editDocOriginal, setEditDocOriginal] = useState({
     title: "",
@@ -195,12 +271,14 @@ export function useKnowledgeManager(opts: {
 
   const [busy, setBusy] = useState(false);
 
-  const createDirty = name.trim() !== "" || description.trim() !== "";
+  const createDirty =
+    name.trim() !== "" || description.trim() !== "" || stripContactFooters;
   const editDirty =
     name.trim() !== (editModal.payload?.name ?? "") ||
     description.trim() !== (editModal.payload?.description ?? "") ||
     chunkSize !== (editModal.payload?.chunkSize ?? 1000) ||
-    chunkOverlap !== (editModal.payload?.chunkOverlap ?? 200);
+    chunkOverlap !== (editModal.payload?.chunkOverlap ?? 200) ||
+    stripContactFooters !== (editModal.payload?.stripContactFooters ?? false);
   const addContentDirty =
     addTab === "texto"
       ? docTitle.trim() !== "" || text.trim() !== ""
@@ -210,45 +288,134 @@ export function useKnowledgeManager(opts: {
   useTenantEvents({
     enabled: docsModal.isOpen,
     onKnowledgeDocument: (event) => {
-      if (event.knowledgeBaseId !== docsModal.payload?.id) return;
+      const baseId = docsModal.payload?.id;
+      if (event.knowledgeBaseId !== baseId) return;
       setDocs((prev) =>
         prev
           ? prev.map((d) =>
-              d.id === event.documentId
-                ? {
-                    ...d,
-                    status: event.status,
-                    chunkCount: event.chunkCount ?? d.chunkCount,
-                    error: event.error ?? d.error,
-                  }
-                : d,
+              d.id === event.documentId ? mergeDocumentEvent(d, event) : d,
             )
           : null,
       );
+      // Any of these events may mean the workspace's embedding configuration changed — another tab
+      // or another administrator can fill, delete or replace the credential while this modal stays
+      // open — and none of them says WHAT it changed to. UNINDEXED means the worker refused;
+      // PROCESSING means it did not; but each describes the configuration as that job found it, and
+      // the job runs on to READY without emitting anything else. So an event is a reason to ask,
+      // never an answer: the server is the only thing that knows the configuration as it is now.
+      scheduleBlockRecheck();
     },
   });
 
+  const blockRecheckTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Tickets order the answers about the block: two reads can be open at once (a burst re-arms the
+  // window while an earlier one is still travelling), and the older one landing last would undo the
+  // newer answer with nothing afterwards to correct it.
+  const blockAnswerSeq = useRef(0);
+  // The newest ticket that actually ARRIVED. Compared against this rather than against the newest
+  // ticket ISSUED, because a read that fails answers nothing: it must not disqualify a good response
+  // that was already travelling when it started.
+  const blockCommitted = useRef(0);
+
+  // Take the ticket BEFORE starting the request, never on arrival: a response that claims its number
+  // when it lands is by definition the newest one, so the ticket would certify exactly the write it
+  // exists to prevent — an answer something faster has already overtaken.
+  function claimBlockAnswer(): number {
+    blockAnswerSeq.current += 1;
+    return blockAnswerSeq.current;
+  }
+
+  // Writes the block only if no NEWER answer has already arrived.
+  function commitBlock(ticket: number, next: EmbeddingBlock) {
+    if (ticket <= blockCommitted.current) return;
+    blockCommitted.current = ticket;
+    setEmbeddingBlock(next);
+  }
+
+  // Which documents modal a list response belongs to. Separate from the block's clock on purpose:
+  // the two arrive in one response but answer different questions. The rows are this base's, and
+  // only a newer OPENING makes them wrong; the block is the workspace's, and a dedicated read that
+  // is faster than the list makes it wrong. Judged by the block's clock, a list response could be
+  // refused outright, leaving the modal on its skeleton with nothing to retry it.
+  const docsSession = useRef(0);
+
+  // Trailing window rather than a suppress-while-in-flight guard: the scheduler awaits its claimed
+  // jobs one after another, so a batch produces events that need not overlap a short request at
+  // all, and a guard would let each one through — one request per document, from every open tab.
+  function scheduleBlockRecheck() {
+    if (blockRecheckTimer.current) clearTimeout(blockRecheckTimer.current);
+    blockRecheckTimer.current = setTimeout(() => {
+      blockRecheckTimer.current = null;
+      void recheckBlock();
+    }, BLOCK_RECHECK_MS);
+  }
+
+  // A pending window outlives the component otherwise, and fires a request for a screen that is
+  // gone.
+  useEffect(
+    () => () => {
+      if (blockRecheckTimer.current) clearTimeout(blockRecheckTimer.current);
+    },
+    [],
+  );
+
+  // NOTE: the events above only fire when a job runs, and a credential change has no job, so a slow
+  // poll keeps an open modal's banner current without a new realtime channel.
+  // `recheckBlock` reads only refs and the api client, so the closure captured here behaves the same
+  // on every render; listing it would tear the interval down and rebuild it on each one, which never
+  // reaches 30s and so never polls at all.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: explained directly above
+  useEffect(() => {
+    if (!docsModal.isOpen) return;
+    const id = setInterval(() => void recheckBlock(), BLOCK_POLL_MS);
+    return () => clearInterval(id);
+  }, [docsModal.isOpen]);
+
+  // Asks the workspace-scoped endpoint, not a base's document list: the question has nothing
+  // to do with which base is open.
+  async function recheckBlock() {
+    const ticket = claimBlockAnswer();
+    try {
+      const { data } = await api.api.v1.knowledge["embedding-block"].get();
+      if (data) commitBlock(ticket, data.block ?? null);
+    } catch {
+      // A failed read is not news about the configuration, so the last answer stands. Swallowed
+      // rather than surfaced: this runs on a timer, so an offline browser would otherwise raise the
+      // same rejection every 30s for as long as the modal is open, and the operator already has the
+      // console's own signals for being offline.
+    }
+  }
+
   useOnModalOpen(createModal, () => {
+    // The component outlives the dialog, so a mark from the last session is still held here.
+    baseRefusal.clear();
     setName("");
     setDescription("");
     setChunkSize(1000);
     setChunkOverlap(200);
+    setStripContactFooters(false);
     setChunkSizeError("");
     setChunkOverlapError("");
   });
 
   useOnModalOpen(editModal, () => {
+    // The component outlives the dialog, so a mark from the last session is still held here.
+    baseRefusal.clear();
     const b = editModal.payload;
     if (!b) return;
     setName(b.name);
     setDescription(b.description ?? "");
     setChunkSize(b.chunkSize ?? 1000);
     setChunkOverlap(b.chunkOverlap ?? 200);
+    setStripContactFooters(b.stripContactFooters ?? false);
     setChunkSizeError("");
     setChunkOverlapError("");
   });
 
   useOnModalOpen(addContentModal, () => {
+    // The component outlives the dialog, so a mark from the last session is still held here.
+    addDocRefusal.clear();
     setAddTab("texto");
     setDocTitle("");
     setText("");
@@ -277,6 +444,8 @@ export function useKnowledgeManager(opts: {
   });
 
   useOnModalOpen(docEditModal, () => {
+    // The component outlives the dialog, so a mark from the last session is still held here.
+    editDocRefusal.clear();
     const payload = docEditModal.payload;
     if (!payload) return;
     setEditDocTitle(payload.title);
@@ -336,8 +505,10 @@ export function useKnowledgeManager(opts: {
       const { data, error: err } = await api.api.v1.knowledge.bases.post({
         name: name.trim(),
         description: description.trim() || undefined,
+        ...(stripContactFooters ? { stripContactFooters } : {}),
       });
       if (err || !data) throw err;
+      baseRefusal.clear();
       if (chunkSize !== 1000 || chunkOverlap !== 200) {
         await api.api.v1.knowledge
           .bases({ id: data.base.id })
@@ -347,8 +518,14 @@ export function useKnowledgeManager(opts: {
       createModal.close();
       void onChanged();
       opts.onCreated?.({ id: data.base.id, name: name.trim() });
-    } catch {
-      showToast(t("knowledge.createError", "Could not create."), "error");
+    } catch (e) {
+      const toast = baseRefusal.capture(
+        e,
+        t("knowledge.createError", "Could not create."),
+        { name: name.trim(), description: description.trim() || undefined },
+        baseRef.current,
+      );
+      if (toast) showToast(toast, "error");
     } finally {
       setBusy(false);
     }
@@ -367,13 +544,26 @@ export function useKnowledgeManager(opts: {
           description: description.trim() || null,
           chunkSize,
           chunkOverlap,
+          stripContactFooters,
         });
       if (err) throw err;
+      baseRefusal.clear();
       showToast(t("knowledge.updated", "Knowledge base updated."), "success");
       editModal.close();
       void onChanged();
-    } catch {
-      showToast(t("knowledge.updateError", "Could not update."), "error");
+    } catch (e) {
+      const toast = baseRefusal.capture(
+        e,
+        t("knowledge.updateError", "Could not update."),
+        {
+          name: name.trim(),
+          description: description.trim() || null,
+          chunkSize,
+          chunkOverlap,
+        },
+        baseRef.current,
+      );
+      if (toast) showToast(toast, "error");
     } finally {
       setBusy(false);
     }
@@ -384,13 +574,15 @@ export function useKnowledgeManager(opts: {
     if (!payload || !text.trim()) return;
     setBusy(true);
     try {
+      const sent = {
+        title: docTitle.trim() || t("knowledge.docTitle", "Title"),
+        text: text.trim(),
+      };
       const { error: err } = await api.api.v1.knowledge
         .bases({ id: payload.id })
-        .documents.post({
-          title: docTitle.trim() || t("knowledge.docTitle", "Title"),
-          text: text.trim(),
-        });
+        .documents.post(sent);
       if (err) throw err;
+      addDocRefusal.clear();
       showToast(
         t("knowledge.addedQueued", "Document queued for processing."),
         "success",
@@ -400,15 +592,32 @@ export function useKnowledgeManager(opts: {
       addContentModal.close();
       if (docsModal.payload) await reloadDocs(docsModal.payload.id);
       void onChanged();
-    } catch {
-      showToast(t("knowledge.addError", "Could not add document."), "error");
+    } catch (e) {
+      // The server's own message when it sent one: a refusal naming the field and the
+      // character is the part the operator can act on, shown at the input it named when this form
+      // draws one.
+      const toast = addDocRefusal.capture(
+        e,
+        t("knowledge.addError", "Could not add document."),
+        {
+          title: docTitle.trim() || t("knowledge.docTitle", "Title"),
+          text: text.trim(),
+        },
+        addDocRef.current,
+      );
+      if (toast) showToast(toast, "error");
     } finally {
       setBusy(false);
     }
   }
 
-  // Localized failure reason for a per-file upload error (static keys: extractor-friendly).
-  function uploadErrorMessage(status: number | undefined): string {
+  // Localized failure reason for a per-file upload error (static keys: extractor-friendly). The
+  // server's own message wins when it sent one: the statuses below are the ones we can phrase better
+  // than the API can, and everything else the API already phrased for this operator's language.
+  function uploadErrorMessage(
+    status: number | undefined,
+    message: string | undefined,
+  ): string {
     if (status === 422) {
       return t(
         "knowledge.fileNotExtractable",
@@ -421,7 +630,7 @@ export function useKnowledgeManager(opts: {
     if (status === 413) {
       return t("knowledge.fileTooLarge", "The file exceeds the size limit.");
     }
-    return t("knowledge.addError", "Could not add document.");
+    return message ?? t("knowledge.addError", "Could not add document.");
   }
 
   // Upload one staged file, returning the failing HTTP status (undefined on success, 0 on a thrown
@@ -431,9 +640,9 @@ export function useKnowledgeManager(opts: {
     baseId: string,
     pf: PickedFile,
     useTitle: boolean,
-  ): Promise<number | undefined> {
+  ): Promise<{ status: number; message?: string } | undefined> {
     try {
-      // NOTE: the treaty serializes a File body as multipart AND injects the
+      // The treaty serializes a File body as multipart AND injects the
       // X-Tenant-Id header (SUPER_ADMIN target tenant); a raw fetch here 500s
       // for super admins because the tenant gate never resolves a target.
       const { error: err } = await api.api.v1.knowledge
@@ -442,9 +651,11 @@ export function useKnowledgeManager(opts: {
           file: pf.file,
           ...(useTitle && docTitle.trim() ? { title: docTitle.trim() } : {}),
         });
-      return err ? err.status : undefined;
+      return err
+        ? { status: err.status, message: apiErrorMessage(err) ?? undefined }
+        : undefined;
     } catch {
-      return 0;
+      return { status: 0 };
     }
   }
 
@@ -464,17 +675,21 @@ export function useKnowledgeManager(opts: {
           : { ...p, status: "uploading", errorKey: undefined },
       ),
     );
-    const results = new Map<string, number | undefined>();
+    const results = new Map<
+      string,
+      { status: number; message?: string } | undefined
+    >();
     await runPool(toUpload, 3, async (pf) => {
-      const errorStatus = await uploadOne(payload.id, pf, useTitle);
-      results.set(pf.id, errorStatus);
+      const failure = await uploadOne(payload.id, pf, useTitle);
+      results.set(pf.id, failure);
       setPicked((prev) =>
         prev.map((p) =>
           p.id === pf.id
             ? {
                 ...p,
-                status: errorStatus === undefined ? "done" : "error",
-                errorStatus,
+                status: failure === undefined ? "done" : "error",
+                errorStatus: failure?.status,
+                errorMessage: failure?.message,
               }
             : p,
         ),
@@ -485,8 +700,8 @@ export function useKnowledgeManager(opts: {
     const queued = results.size - failed;
     if (failed === 0) {
       showToast(
-        t("knowledge.batchQueued", "{{n}} document(s) queued.", {
-          n: queued,
+        t("knowledge.batchQueued", "{{count}} documents queued.", {
+          count: queued,
         }),
         "success",
       );
@@ -512,20 +727,34 @@ export function useKnowledgeManager(opts: {
   }
 
   async function openDocs(b: BaseRef) {
+    docsSourceKnown.current = null;
+    setDocsHaveSource(false);
     setDocs(null);
     docsModal.open({ id: b.id, name: b.name });
+    // Everything issued for the previous session is void, answered or not: this is a different
+    // modal now, possibly on a different base, and an old response landing into it would show the
+    // documents and the block of a screen the operator already closed (docs/modals.md).
+    blockCommitted.current = blockAnswerSeq.current;
+    const session = ++docsSession.current;
+    const ticket = claimBlockAnswer();
     const { data } = await api.api.v1.knowledge
       .bases({ id: b.id })
       .documents.get();
-    if (data) setDocs(data.documents);
+    if (!data || session !== docsSession.current) return;
+    setDocs(data.documents);
+    commitBlock(ticket, data.embeddingBlock ?? null);
   }
 
   // Refetch the open documents modal's list in place (after an edit, so the new title/status shows).
   async function reloadDocs(baseId: string) {
+    const session = docsSession.current;
+    const ticket = claimBlockAnswer();
     const { data } = await api.api.v1.knowledge
       .bases({ id: baseId })
       .documents.get();
-    if (data) setDocs(data.documents);
+    if (!data || session !== docsSession.current) return;
+    setDocs(data.documents);
+    commitBlock(ticket, data.embeddingBlock ?? null);
   }
 
   async function saveDocEdit() {
@@ -537,15 +766,19 @@ export function useKnowledgeManager(opts: {
         .documents({ id: payload.id })
         .patch({ title: editDocTitle.trim(), text: editDocText });
       if (err) throw err;
+      editDocRefusal.clear();
       showToast(t("knowledge.docUpdated", "Document updated."), "success");
       docEditModal.close();
       if (docsModal.payload) await reloadDocs(docsModal.payload.id);
       void onChanged();
-    } catch {
-      showToast(
+    } catch (e) {
+      const toast = editDocRefusal.capture(
+        e,
         t("knowledge.docUpdateError", "Could not update the document."),
-        "error",
+        { title: editDocTitle.trim(), text: editDocText },
+        editDocRef.current,
       );
+      if (toast) showToast(toast, "error");
     } finally {
       setBusy(false);
     }
@@ -560,8 +793,12 @@ export function useKnowledgeManager(opts: {
       const base = data.bases.find((b) => b.id === id);
       if (!base) throw new Error("not found");
       editModal.open(base);
-    } catch {
-      showToast(t("knowledge.loadError", "Could not load this base."), "error");
+    } catch (e) {
+      showToast(
+        apiErrorMessage(e) ||
+          t("knowledge.loadError", "Could not load this base."),
+        "error",
+      );
     }
   }
 
@@ -585,13 +822,16 @@ export function useKnowledgeManager(opts: {
       // (e.g. the editor's "documents need indexing" banner) clear immediately.
       void onChanged();
       showToast(t("knowledge.retried", "Retrying..."), "success");
-    } catch {
+    } catch (e) {
       setDocs((prev) =>
         prev
           ? prev.map((d) => (d.id === doc.id ? { ...d, status: original } : d))
           : null,
       );
-      showToast(t("knowledge.retryError", "Could not retry."), "error");
+      showToast(
+        apiErrorMessage(e) || t("knowledge.retryError", "Could not retry."),
+        "error",
+      );
     }
   }
 
@@ -618,6 +858,7 @@ export function useKnowledgeManager(opts: {
           )
         : null,
     );
+    const ticket = claimBlockAnswer();
     try {
       const { data, error: err } = await api.api.v1.knowledge
         .bases({ id: baseId })
@@ -625,30 +866,30 @@ export function useKnowledgeManager(opts: {
       if (err) throw err;
       // A missing prerequisite (embedding not configured, or its credential not filled yet) queues
       // nothing and leaves the docs UNINDEXED. Surface the reason + the fix instead of faking progress.
+      // The reindex answer IS a fresh read of the block, and it may be newer than the one the modal
+      // opened with (a credential deleted, or filled, meanwhile). Adopt it in BOTH directions: with
+      // a block, or the toast fades and the badges go back to a neutral "Not indexed" the server
+      // just contradicted; without one, or the snapshot goes on explaining a block that the queued
+      // jobs just disproved.
+      commitBlock(
+        ticket,
+        data?.blocked ? { reason: data.blocked.reason } : null,
+      );
       if (data?.blocked) {
         revert();
-        showToast(
-          data.blocked.reason === "embedding_not_configured"
-            ? t(
-                "knowledge.indexBlockedNotConfigured",
-                "Embedding is not configured. Set the tenant's embedding (provider/model/credential) before indexing.",
-              )
-            : t(
-                "knowledge.indexBlockedCredentialPending",
-                "The embedding credential isn't filled yet. Fill its secret in the vault, then try again.",
-              ),
-          "warning",
-        );
+        // NOTE: same text as the banner, from the same function, so one reason has one wording.
+        showToast(blockTextFor(data.blocked.reason), "warning");
         return;
       }
       // Refetch the consumer's catalog so surfaces derived from unindexed counts
       // (e.g. the editor's "documents need indexing" banner) clear immediately.
       void onChanged();
       showToast(t("knowledge.indexing", "Indexing…"), "success");
-    } catch {
+    } catch (e) {
       revert();
       showToast(
-        t("knowledge.indexAllError", "Could not start indexing."),
+        apiErrorMessage(e) ||
+          t("knowledge.indexAllError", "Could not start indexing."),
         "error",
       );
     }
@@ -668,7 +909,8 @@ export function useKnowledgeManager(opts: {
           .delete();
         if (err) {
           showToast(
-            t("knowledge.docDeleteError", "Could not delete document."),
+            apiErrorMessage(err) ||
+              t("knowledge.docDeleteError", "Could not delete document."),
             "error",
           );
           throw err;
@@ -695,7 +937,11 @@ export function useKnowledgeManager(opts: {
           .bases({ id: b.id })
           .delete();
         if (err) {
-          showToast(t("knowledge.deleteError", "Could not delete."), "error");
+          showToast(
+            apiErrorMessage(err) ||
+              t("knowledge.deleteError", "Could not delete."),
+            "error",
+          );
           throw err;
         }
         showToast(t("knowledge.deleted", "Deleted."), "success");
@@ -706,28 +952,57 @@ export function useKnowledgeManager(opts: {
 
   // Localizes a document's failure reason. The ingest job stores a stable i18n token for known
   // failures (e.g. a missing embedding credential); anything else is a raw diagnostic message.
+  // The branch table is src/client/lib/knowledgeDocs.ts, keyed on the SAME map the server throws
+  // from; only the `t` call is here, since `t` is a hook binding this component owns.
+  //
+  // t('knowledge.docError.embeddingEmpty', 'The embedding credential is empty. Fill it in, then index again.')
+  // t('knowledge.docError.embeddingNotConfigured', 'The embedding credential is not configured for this workspace. Set it under Components, then index again.')
+  // t('knowledge.docError.embeddingPending', 'The embedding credential has not been filled in yet. Fill it in, then index again.')
   function docErrorText(error: string): string {
-    if (error === "errors.embeddingNotConfigured") {
-      return t(
-        "knowledge.docError.embeddingNotConfigured",
-        "The embedding credential is not configured for this workspace. Set it under Components, then index again.",
-      );
+    const entry = docErrorEntry(error);
+    if (!entry) return error;
+    // biome-ignore lint/plugin/no-dynamic-i18n-key: extracted via the magic comments just above
+    return t(entry.key, entry.fallback);
+  }
+
+  // Operator-facing text for one block reason. The three need different instructions: create a
+  // credential, fill the one that exists, or replace one whose secret is blank — sending someone to
+  // the wrong one is the whole complaint. Exhaustive on purpose, with no `default`: the return type
+  // makes a fourth reason a compile error here rather than a branch that quietly falls into one of
+  // the other two.
+  function blockTextFor(reason: BlockReason): string {
+    switch (reason) {
+      case "embedding_not_configured":
+        return t(
+          "knowledge.embeddingBlock.notConfigured",
+          "The embedding credential is not configured for this workspace. Set it under Components, then index again.",
+        );
+      case "credential_pending":
+        return t(
+          "knowledge.embeddingBlock.pending",
+          "The embedding credential was never filled in. Fill it under Components, then index again.",
+        );
+      case "credential_empty":
+        return t(
+          "knowledge.embeddingBlock.empty",
+          "The embedding credential is empty. Fill it in, then index again.",
+        );
     }
-    if (error === "errors.embeddingEmpty") {
-      return t(
-        "knowledge.docError.embeddingEmpty",
-        "The embedding credential is empty. Fill it in, then index again.",
-      );
-    }
-    return error;
+  }
+
+  // The tenant's CURRENT block as text, or null when there is none.
+  function embeddingBlockText(): string | null {
+    return embeddingBlock ? blockTextFor(embeddingBlock.reason) : null;
   }
 
   function docStatusBadge(doc: KnowledgeDoc) {
     if (doc.status === "READY") {
       return (
-        <span className="rounded-full bg-success/10 px-2 py-0.5 text-success text-xs">
-          {t("knowledge.docStatus.READY", "{{n}} trechos", {
-            n: doc.chunkCount,
+        <span className="bg-success/10 text-success rounded-full px-2 py-0.5 text-xs">
+          {t("knowledge.docStatus.READY", "{{count}} chunks", {
+            // NOTE: `?? 0` because the column is nullable and i18next resolves the plural from a NUMBER:
+            // a null lands in the `other` form for every value.
+            count: doc.chunkCount ?? 0,
           })}
         </span>
       );
@@ -736,7 +1011,7 @@ export function useKnowledgeManager(opts: {
       const badge = (
         <span
           className={cn(
-            "rounded-full bg-error/10 px-2 py-0.5 text-error text-xs",
+            "bg-error/10 text-error rounded-full px-2 py-0.5 text-xs",
             {
               "cursor-help underline decoration-dotted underline-offset-2":
                 !!doc.error,
@@ -758,7 +1033,7 @@ export function useKnowledgeManager(opts: {
       return (
         <span
           className={cn(
-            "rounded-full bg-bg-tertiary px-2 py-0.5 text-text-muted text-xs",
+            "bg-bg-tertiary text-text-muted rounded-full px-2 py-0.5 text-xs",
             { "animate-pulse": true },
           )}
         >
@@ -768,38 +1043,85 @@ export function useKnowledgeManager(opts: {
     }
     if (doc.status === "UNINDEXED") {
       // Imported-but-never-indexed: a deliberate waiting state (warning tint), not an error (no red).
-      return (
-        <span className="rounded-full bg-warning-soft px-2 py-0.5 text-warning text-xs">
-          {t("knowledge.docStatus.UNINDEXED", "Not indexed")}
+      // While the workspace is blocked it is NOT merely waiting — nothing the operator does on this
+      // screen will index it until a credential is sorted out — so the badge says which of the two
+      // this is instead of reading identically in both cases. Keyed off the CURRENT
+      // block, so it stops saying "blocked" the moment the block is gone.
+      const blockText = embeddingBlockText();
+      const badge = (
+        <span
+          className={cn(
+            "bg-warning-soft text-warning rounded-full px-2 py-0.5 text-xs",
+            {
+              "cursor-help underline decoration-dotted underline-offset-2":
+                !!blockText,
+            },
+          )}
+        >
+          {blockText
+            ? t("knowledge.docStatus.UNINDEXED_BLOCKED", "Not indexed: blocked")
+            : t("knowledge.docStatus.UNINDEXED", "Not indexed")}
         </span>
+      );
+      return blockText ? (
+        <Tooltip content={blockText} side="top">
+          {badge}
+        </Tooltip>
+      ) : (
+        badge
       );
     }
     return (
-      <span className="rounded-full bg-bg-tertiary px-2 py-0.5 text-text-muted text-xs">
+      <span className="bg-bg-tertiary text-text-muted rounded-full px-2 py-0.5 text-xs">
         {t("knowledge.docStatus.PENDING", "Pending")}
       </span>
     );
   }
 
+  // The same refusal the API gives an edit or a delete of a synced document (`errors.syncedDocumentRefused`
+  // in src/api/locales), said before the click instead of after it.
+  const syncedRefusal = t(
+    "knowledge.source.syncedRefusal",
+    "This document is synced from the help center portal and would be overwritten on the next sync. Fix the article in the portal instead.",
+  );
+
   function sourceIcon(doc: KnowledgeDoc) {
     if (doc.sourceType === "file")
       return (
-        <FileText className="h-3.5 w-3.5 text-text-muted" aria-hidden="true" />
+        <FileText className="text-text-muted h-3.5 w-3.5" aria-hidden="true" />
       );
     if (doc.sourceType === "approval")
       return (
         <ClipboardCheck
-          className="h-3.5 w-3.5 text-text-muted"
+          className="text-text-muted h-3.5 w-3.5"
           aria-hidden="true"
         />
       );
-    return <Type className="h-3.5 w-3.5 text-text-muted" aria-hidden="true" />;
+    return <Type className="text-text-muted h-3.5 w-3.5" aria-hidden="true" />;
   }
 
   const addContentValid =
     addTab === "texto"
       ? text.trim() !== ""
       : picked.some((p) => p.status !== "done");
+
+  // Same switch in both dialogs. Worded for what it does to the agent, because that is the reason
+  // to turn it on: the footer of an article written for a website reads, inside an agent, as an
+  // order to hand the customer off.
+  const contactFooterSwitch = (
+    <SwitchField
+      checked={stripContactFooters}
+      onCheckedChange={setStripContactFooters}
+      label={t(
+        "knowledge.stripContactFooters",
+        "Remove contact footers from passages",
+      )}
+      help={t(
+        "knowledge.stripContactFootersHelp",
+        'When a document ends with a short "contact us" paragraph (an e-mail, a phone number, an invitation to get in touch), the agent receives the passage without it.\n\nArticles written for a website often end like this, and the agent reads the line as an instruction to hand the customer off, even when the answer was in the article.\n\nThe documents are not changed, and turning this off gives the paragraph back without re-indexing.',
+      )}
+    />
+  );
 
   const modals = (
     <>
@@ -811,35 +1133,49 @@ export function useKnowledgeManager(opts: {
         footer={
           <div className="flex justify-end gap-2">
             <ModalCancelButton disabled={busy} />
-            <Button onClick={create} loading={busy} disabled={!name.trim()}>
+            <Button
+              onClick={create}
+              loading={busy}
+              disabled={!name.trim()}
+              holdOnRange
+            >
               {t("common.create", "Create")}
             </Button>
           </div>
         }
       >
         <div className="flex flex-col gap-4">
-          <FormField label={t("knowledge.name", "Name")} required>
+          <FormField
+            label={t("knowledge.name", "Name")}
+            required
+            error={baseRefusal.at("name", name.trim())}
+          >
             <Input value={name} onChange={(e) => setName(e.target.value)} />
           </FormField>
-          <FormField label={t("knowledge.description", "Description")}>
+          <FormField
+            label={t("knowledge.description", "Description")}
+            error={baseRefusal.at("description", description.trim())}
+          >
             <Textarea
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               rows={2}
             />
           </FormField>
+          {/* `||` and not `??`: these two hold "" when there is nothing wrong, so a nullish fallback
+              never reaches the refusal behind it. The local check tests BOUNDS only, and the schema
+              is `t.Integer`, so a chunk size of 100.5 passes here and is refused there by name.
+              Local first because it is about what the box holds now. */}
           <FormField
             label={t("knowledge.chunkSize", "Chunk size (chars)")}
             hint={t(
               "knowledge.chunkSizeHint",
               "Controls how large each indexed text chunk is. Smaller chunks give more precision; larger chunks preserve more context.",
             )}
-            error={chunkSizeError}
+            error={chunkSizeError || baseRefusal.at("chunkSize", chunkSize)}
           >
-            <Input
-              type="number"
-              min={100}
-              max={8000}
+            <NumberInput
+              range={CHUNK_SIZE_RANGE}
               value={chunkSize}
               onChange={(e) => setChunkSize(Number(e.target.value))}
             />
@@ -850,16 +1186,17 @@ export function useKnowledgeManager(opts: {
               "knowledge.chunkOverlapHint",
               "Number of characters shared between consecutive chunks. Helps preserve context across chunk boundaries.",
             )}
-            error={chunkOverlapError}
+            error={
+              chunkOverlapError || baseRefusal.at("chunkOverlap", chunkOverlap)
+            }
           >
-            <Input
-              type="number"
-              min={0}
-              max={Math.floor(chunkSize / 2)}
+            <NumberInput
+              range={chunkOverlapRange(chunkSize)}
               value={chunkOverlap}
               onChange={(e) => setChunkOverlap(Number(e.target.value))}
             />
           </FormField>
+          {contactFooterSwitch}
         </div>
       </Modal>
 
@@ -871,17 +1208,29 @@ export function useKnowledgeManager(opts: {
         footer={
           <div className="flex justify-end gap-2">
             <ModalCancelButton disabled={busy} />
-            <Button onClick={saveEdit} loading={busy} disabled={!name.trim()}>
+            <Button
+              onClick={saveEdit}
+              loading={busy}
+              disabled={!name.trim()}
+              holdOnRange
+            >
               {t("common.save", "Save")}
             </Button>
           </div>
         }
       >
         <div className="flex flex-col gap-4">
-          <FormField label={t("knowledge.name", "Name")} required>
+          <FormField
+            label={t("knowledge.name", "Name")}
+            required
+            error={baseRefusal.at("name", name.trim())}
+          >
             <Input value={name} onChange={(e) => setName(e.target.value)} />
           </FormField>
-          <FormField label={t("knowledge.description", "Description")}>
+          <FormField
+            label={t("knowledge.description", "Description")}
+            error={baseRefusal.at("description", description.trim())}
+          >
             <Textarea
               value={description}
               onChange={(e) => setDescription(e.target.value)}
@@ -894,12 +1243,10 @@ export function useKnowledgeManager(opts: {
               "knowledge.chunkSizeHint",
               "Controls how large each indexed text chunk is. Smaller chunks give more precision; larger chunks preserve more context.",
             )}
-            error={chunkSizeError}
+            error={chunkSizeError || baseRefusal.at("chunkSize", chunkSize)}
           >
-            <Input
-              type="number"
-              min={100}
-              max={8000}
+            <NumberInput
+              range={CHUNK_SIZE_RANGE}
               value={chunkSize}
               onChange={(e) => setChunkSize(Number(e.target.value))}
             />
@@ -910,16 +1257,17 @@ export function useKnowledgeManager(opts: {
               "knowledge.chunkOverlapHint",
               "Number of characters shared between consecutive chunks. Helps preserve context across chunk boundaries.",
             )}
-            error={chunkOverlapError}
+            error={
+              chunkOverlapError || baseRefusal.at("chunkOverlap", chunkOverlap)
+            }
           >
-            <Input
-              type="number"
-              min={0}
-              max={Math.floor(chunkSize / 2)}
+            <NumberInput
+              range={chunkOverlapRange(chunkSize)}
               value={chunkOverlap}
               onChange={(e) => setChunkOverlap(Number(e.target.value))}
             />
           </FormField>
+          {contactFooterSwitch}
         </div>
       </Modal>
 
@@ -928,13 +1276,9 @@ export function useKnowledgeManager(opts: {
         modal={addContentModal}
         size="lg"
         unsavedChanges={addContentDirty}
-        title={t(
-          "knowledge.addContentTitle",
-          "Adicionar conteúdo em {{name}}",
-          {
-            name: addContentModal.payload?.name ?? "",
-          },
-        )}
+        title={t("knowledge.addContentTitle", "Add content to {{name}}", {
+          name: addContentModal.payload?.name ?? "",
+        })}
         footer={
           <div className="flex justify-end gap-2">
             <ModalCancelButton disabled={busy} />
@@ -943,7 +1287,7 @@ export function useKnowledgeManager(opts: {
               loading={busy}
               disabled={!addContentValid}
             >
-              {t("knowledge.addContentAction", "Adicionar")}
+              {t("knowledge.addContentAction", "Add")}
             </Button>
           </div>
         }
@@ -953,17 +1297,24 @@ export function useKnowledgeManager(opts: {
             items={ADD_TABS}
             value={addTab}
             onChange={setAddTab}
-            aria-label={t("knowledge.addContent", "Adicionar conteúdo")}
+            aria-label={t("knowledge.addContent", "Add content")}
           />
           {addTab === "texto" && (
             <div className="flex flex-col gap-4">
-              <FormField label={t("knowledge.docTitle", "Title")}>
+              <FormField
+                label={t("knowledge.docTitle", "Title")}
+                error={addDocRefusal.at("title", docTitle.trim())}
+              >
                 <Input
                   value={docTitle}
                   onChange={(e) => setDocTitle(e.target.value)}
                 />
               </FormField>
-              <FormField label={t("knowledge.text", "Text")} required>
+              <FormField
+                label={t("knowledge.text", "Text")}
+                required
+                error={addDocRefusal.at("text", text.trim())}
+              >
                 <Textarea
                   value={text}
                   onChange={(e) => setText(e.target.value)}
@@ -1020,7 +1371,7 @@ export function useKnowledgeManager(opts: {
                   className={cn(
                     "flex w-full flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed py-8 text-center transition-colors",
                     {
-                      "border-accent bg-accent/10": dragOver,
+                      "border-accent bg-accent-soft": dragOver,
                       "border-border bg-bg-secondary hover:bg-bg-tertiary":
                         !dragOver,
                     },
@@ -1035,14 +1386,14 @@ export function useKnowledgeManager(opts: {
                     aria-hidden="true"
                   />
                   <span
-                    className={cn("font-medium text-sm", {
+                    className={cn("text-sm font-medium", {
                       "text-accent": dragOver,
                       "text-text-primary": !dragOver,
                     })}
                   >
                     {t(
                       "knowledge.dropHint",
-                      "Arraste e solte arquivos aqui, ou clique para escolher",
+                      "Drag and drop files here, or click to choose",
                     )}
                   </span>
                   <span className="text-text-muted text-xs">
@@ -1056,13 +1407,13 @@ export function useKnowledgeManager(opts: {
                   {picked.map((p) => (
                     <li
                       key={p.id}
-                      className="flex items-center gap-2 rounded-lg border border-border bg-bg-tertiary px-3 py-2 text-sm"
+                      className="border-border bg-bg-tertiary flex items-center gap-2 rounded-lg border px-3 py-2 text-sm"
                     >
                       <FileText
-                        className="h-4 w-4 shrink-0 text-text-muted"
+                        className="text-text-muted h-4 w-4 shrink-0"
                         aria-hidden="true"
                       />
-                      <span className="min-w-0 flex-1 truncate text-text-primary">
+                      <span className="text-text-primary min-w-0 flex-1 truncate">
                         {p.file.name}{" "}
                         <span className="text-text-muted text-xs">
                           {t("knowledge.fileSize", "({{kb}} KB)", {
@@ -1072,22 +1423,25 @@ export function useKnowledgeManager(opts: {
                       </span>
                       {p.status === "uploading" && (
                         <Loader2
-                          className="h-4 w-4 shrink-0 animate-spin text-text-muted"
+                          className="text-text-muted h-4 w-4 shrink-0 animate-spin"
                           aria-label={t("knowledge.uploading", "Uploading…")}
                         />
                       )}
                       {p.status === "done" && (
                         <Check
-                          className="h-4 w-4 shrink-0 text-success"
+                          className="text-success h-4 w-4 shrink-0"
                           aria-label={t("knowledge.uploadQueued", "Queued")}
                         />
                       )}
                       {p.status === "error" && (
                         <Tooltip
-                          content={uploadErrorMessage(p.errorStatus)}
+                          content={uploadErrorMessage(
+                            p.errorStatus,
+                            p.errorMessage,
+                          )}
                           side="top"
                         >
-                          <span className="shrink-0 cursor-help rounded-full bg-error/10 px-2 py-0.5 text-error text-xs">
+                          <span className="bg-error/10 text-error shrink-0 cursor-help rounded-full px-2 py-0.5 text-xs">
                             {t("knowledge.uploadFailed", "Failed")}
                           </span>
                         </Tooltip>
@@ -1095,12 +1449,9 @@ export function useKnowledgeManager(opts: {
                       {(p.status === "idle" || p.status === "error") && (
                         <button
                           type="button"
-                          aria-label={t(
-                            "knowledge.clearFile",
-                            "Limpar arquivo",
-                          )}
+                          aria-label={t("knowledge.clearFile", "Clear file")}
                           onClick={() => removeFile(p.id)}
-                          className="shrink-0 rounded p-0.5 text-text-muted transition-colors hover:text-text-primary"
+                          className="text-text-muted hover:text-text-primary shrink-0 rounded p-0.5 transition-colors"
                         >
                           <X className="h-4 w-4" aria-hidden="true" />
                         </button>
@@ -1150,6 +1501,28 @@ export function useKnowledgeManager(opts: {
         }
       >
         <div className="flex flex-col gap-3">
+          {docsModal.payload && (
+            <KnowledgeSourceSection
+              baseId={docsModal.payload.id}
+              canManage={opts.allowDocumentEdits === true}
+              onSourceChange={(has, ran) => {
+                const before = docsSourceKnown.current;
+                docsSourceKnown.current = { has, ran };
+                setDocsHaveSource(has);
+                // Removing the source turns the synced documents back into ordinary ones, setting it
+                // may adopt some, and a run adds and removes them: the list's own answer is stale.
+                if (
+                  before !== null &&
+                  (before.has !== has || before.ran !== ran) &&
+                  docsModal.payload
+                ) {
+                  void reloadDocs(docsModal.payload.id);
+                  // The page behind the modal counts documents per base, too.
+                  void onChanged();
+                }
+              }}
+            />
+          )}
           <div className="flex justify-end">
             <Button
               size="sm"
@@ -1159,7 +1532,7 @@ export function useKnowledgeManager(opts: {
               }}
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
-              {t("knowledge.addContentAction", "Adicionar")}
+              {t("knowledge.addContentAction", "Add")}
             </Button>
           </div>
           {docs === null ? (
@@ -1170,18 +1543,19 @@ export function useKnowledgeManager(opts: {
               ))}
             </div>
           ) : docs.length === 0 ? (
-            <p className="text-sm text-text-muted">
+            <p className="text-text-muted text-sm">
               {t("knowledge.noDocs", "No documents yet.")}
             </p>
           ) : (
             <div className="flex flex-col gap-2">
               {docs.some((d) => d.status === "UNINDEXED") && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-warning bg-warning-soft px-3 py-2">
+                <div className="border-warning bg-warning-soft flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3 py-2">
                   <span className="text-text-secondary text-xs">
-                    {t(
-                      "knowledge.unindexedNote",
-                      "Some documents aren't indexed yet and won't be searchable until you index them.",
-                    )}
+                    {embeddingBlockText() ??
+                      t(
+                        "knowledge.unindexedNote",
+                        "Some documents aren't indexed yet and won't be searchable until you index them.",
+                      )}
                   </span>
                   <Button
                     size="sm"
@@ -1199,99 +1573,115 @@ export function useKnowledgeManager(opts: {
                 </div>
               )}
               <ul className="flex max-h-[55vh] flex-col gap-2 overflow-y-auto">
-                {docs.map((d) => (
-                  <li
-                    key={d.id}
-                    className="rounded-lg border border-border bg-bg-tertiary px-3 py-2 text-sm"
-                  >
-                    <div className="flex items-start gap-2">
-                      <div className="min-w-0 flex-1">
-                        <span className="block truncate font-medium text-text-primary">
-                          {d.title}
-                        </span>
-                        {d.fileName && (
-                          <span className="break-all text-text-muted text-xs">
-                            {d.fileName}
+                {docs.map((d) => {
+                  const synced = docsHaveSource && d.externalId != null;
+                  return (
+                    <li
+                      key={d.id}
+                      className="border-border bg-bg-tertiary rounded-lg border px-3 py-2 text-sm"
+                    >
+                      <div className="flex items-start gap-2">
+                        <div className="min-w-0 flex-1">
+                          <span className="text-text-primary block truncate font-medium">
+                            {d.title}
                           </span>
-                        )}
-                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          <span className="flex shrink-0 items-center gap-1 text-text-muted text-xs">
-                            {sourceIcon(d)}
-                          </span>
-                          {d.contentChars != null && (
-                            <span className="text-text-muted text-xs">
-                              {t("knowledge.charCount", "{{n}} characters", {
-                                n: new Intl.NumberFormat(i18n.language).format(
-                                  Number(d.contentChars),
-                                ),
-                              })}
+                          {d.fileName && (
+                            <span className="text-text-muted text-xs break-all">
+                              {d.fileName}
                             </span>
                           )}
-                          {docStatusBadge(d)}
-                        </div>
-                      </div>
-                      <div className="flex shrink-0 gap-1">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() =>
-                            docPreviewModal.open({ id: d.id, title: d.title })
-                          }
-                          aria-label={t(
-                            "knowledge.viewContent",
-                            "View content",
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="text-text-muted flex shrink-0 items-center gap-1 text-xs">
+                              {sourceIcon(d)}
+                            </span>
+                            {d.contentChars != null && (
+                              <span className="text-text-muted text-xs">
+                                {t("knowledge.charCount", "{{n}} characters", {
+                                  count: Number(d.contentChars),
+                                  n: new Intl.NumberFormat(
+                                    i18n.language,
+                                  ).format(Number(d.contentChars)),
+                                })}
+                              </span>
+                            )}
+                            {docStatusBadge(d)}
+                            {synced && (
+                              <SyncedDocNote sourceUrl={d.sourceUrl} />
+                            )}
+                          </div>
+                          {synced && opts.allowDocumentEdits && (
+                            <p className="text-text-muted mt-0.5 text-xs">
+                              {syncedRefusal}
+                            </p>
                           )}
-                        >
-                          <Eye className="h-4 w-4" aria-hidden="true" />
-                        </Button>
-                        {opts.allowDocumentEdits && (
+                        </div>
+                        <div className="flex shrink-0 gap-1">
                           <Button
                             variant="secondary"
                             size="sm"
                             onClick={() =>
-                              docEditModal.open({ id: d.id, title: d.title })
+                              docPreviewModal.open({ id: d.id, title: d.title })
                             }
-                            aria-label={t("common.edit", "Edit")}
-                          >
-                            <Pencil className="h-4 w-4" aria-hidden="true" />
-                          </Button>
-                        )}
-                        {(d.status === "FAILED" ||
-                          d.status === "UNINDEXED") && (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => retryDoc(d)}
-                            aria-label={
-                              d.status === "UNINDEXED"
-                                ? t("knowledge.index", "Index")
-                                : t("knowledge.retry", "Retry")
-                            }
-                          >
-                            {d.status === "UNINDEXED" ? (
-                              <Play className="h-4 w-4" aria-hidden="true" />
-                            ) : (
-                              <RefreshCw
-                                className="h-4 w-4"
-                                aria-hidden="true"
-                              />
+                            aria-label={t(
+                              "knowledge.viewContent",
+                              "View content",
                             )}
-                          </Button>
-                        )}
-                        {opts.allowDocumentEdits && (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => askDeleteDoc(d)}
-                            aria-label={t("common.delete", "Delete")}
                           >
-                            <Trash2 className="h-4 w-4" aria-hidden="true" />
+                            <Eye className="h-4 w-4" aria-hidden="true" />
                           </Button>
-                        )}
+                          {opts.allowDocumentEdits && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() =>
+                                docEditModal.open({ id: d.id, title: d.title })
+                              }
+                              disabled={synced}
+                              title={synced ? syncedRefusal : undefined}
+                              aria-label={t("common.edit", "Edit")}
+                            >
+                              <Pencil className="h-4 w-4" aria-hidden="true" />
+                            </Button>
+                          )}
+                          {(d.status === "FAILED" ||
+                            d.status === "UNINDEXED") && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => retryDoc(d)}
+                              aria-label={
+                                d.status === "UNINDEXED"
+                                  ? t("knowledge.index", "Index")
+                                  : t("knowledge.retry", "Retry")
+                              }
+                            >
+                              {d.status === "UNINDEXED" ? (
+                                <Play className="h-4 w-4" aria-hidden="true" />
+                              ) : (
+                                <RefreshCw
+                                  className="h-4 w-4"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </Button>
+                          )}
+                          {opts.allowDocumentEdits && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => askDeleteDoc(d)}
+                              disabled={synced}
+                              title={synced ? syncedRefusal : undefined}
+                              aria-label={t("common.delete", "Delete")}
+                            >
+                              <Trash2 className="h-4 w-4" aria-hidden="true" />
+                            </Button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  </li>
-                ))}
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )}
@@ -1316,15 +1706,16 @@ export function useKnowledgeManager(opts: {
         ) : (
           <>
             {docPreview != null && (
-              <p className="mb-2 text-text-muted text-xs">
+              <p className="text-text-muted mb-2 text-xs">
                 {t("knowledge.charCount", "{{n}} characters", {
+                  count: docPreview.length,
                   n: new Intl.NumberFormat(i18n.language).format(
                     docPreview.length,
                   ),
                 })}
               </p>
             )}
-            <pre className="max-h-[60vh] overflow-y-auto whitespace-pre-wrap text-sm text-text-secondary">
+            <pre className="text-text-secondary max-h-[60vh] overflow-y-auto text-sm whitespace-pre-wrap">
               {docPreview ?? ""}
             </pre>
           </>
@@ -1365,7 +1756,11 @@ export function useKnowledgeManager(opts: {
           </div>
         ) : (
           <div className="flex flex-col gap-4">
-            <FormField label={t("knowledge.docTitleLabel", "Title")} required>
+            <FormField
+              label={t("knowledge.docTitleLabel", "Title")}
+              required
+              error={editDocRefusal.at("title", editDocTitle.trim())}
+            >
               <Input
                 value={editDocTitle}
                 onChange={(e) => setEditDocTitle(e.target.value)}
@@ -1376,8 +1771,9 @@ export function useKnowledgeManager(opts: {
               required
               hint={t(
                 "knowledge.docEditHint",
-                "Editing the content re-indexes the document (it is re-embedded).",
+                "Editing the title or the content re-indexes the document (it is re-embedded).",
               )}
+              error={editDocRefusal.at("text", editDocText)}
             >
               <Textarea
                 value={editDocText}

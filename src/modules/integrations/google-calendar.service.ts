@@ -1,10 +1,11 @@
 import type { PrismaClient } from "@/../generated/prisma/client";
 import basePrisma from "@/api/lib/prisma";
 import { AppError, NotFoundError } from "@/lib/errors";
+import { fetchBounded } from "@/lib/outbound";
 import { assertSafeOutboundUrl } from "@/lib/ssrf";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { ensureFreshGoogleAccessToken } from "@/modules/vault/google-oauth";
-import { tryResolveVaultEntry } from "@/modules/vault/service";
+import { readVaultRefId, tryResolveVaultEntry } from "@/modules/vault/service";
 
 // Lists the calendars a connected google_oauth credential can see, so the integration modal lets the
 // operator PICK which agendas the agent may operate on (instead of typing opaque calendar ids) and
@@ -74,25 +75,26 @@ export async function listCredentialCalendars(
   const resolveEntry =
     deps.resolveEntry ??
     ((ref: string) =>
-      runScopedOn(base, ctx, (db) => tryResolveVaultEntry<unknown>(db, ref)));
+      runScopedOn(base, ctx, (db) => tryResolveVaultEntry(db, ref)));
   const entry = await resolveEntry(credentialRef);
   if (!entry)
-    throw new NotFoundError("Credential not found.", "errors.notFound");
+    throw new NotFoundError(
+      "Credential not found.",
+      "errors.googleCredentialNotFound",
+    );
   if (entry.kind !== "google_oauth") {
     throw new AppError(
       "Credential is not a connected Google account.",
       400,
-      "errors.badRequest",
+      "errors.googleCredentialNotConnected",
     );
   }
-  const entryId = credentialRef.startsWith("vault:")
-    ? BigInt(credentialRef.slice("vault:".length))
-    : null;
+  const entryId = readVaultRefId(credentialRef);
   if (entryId === null) {
     throw new AppError(
       "Invalid credential reference.",
       400,
-      "errors.badRequest",
+      "errors.invalidCredentialRef",
     );
   }
   const token = deps.resolveToken
@@ -102,35 +104,33 @@ export async function listCredentialCalendars(
   const assertSafe = deps.assertSafe ?? assertSafeOutboundUrl;
   await assertSafe(GCAL_CALENDAR_LIST_URL);
   const doFetch = deps.fetchImpl ?? fetch;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
-  let status: number;
-  let json: unknown = null;
-  try {
-    const res = await doFetch(GCAL_CALENDAR_LIST_URL, {
+  // The cap is on what is READ, not a slice of what was already read: `.text()` buffers the
+  // whole body before any limit applies.
+  const { res, body } = await fetchBounded(
+    GCAL_CALENDAR_LIST_URL,
+    {
       method: "GET",
       headers: {
         Authorization: `Bearer ${token}`,
         "User-Agent": "agents",
       },
       redirect: "error",
-      signal: ctrl.signal,
-    });
-    status = res.status;
-    const text = (await res.text()).slice(0, MAX_RESPONSE_CHARS);
-    try {
-      json = JSON.parse(text);
-    } catch {
-      // non-JSON → handled below
-    }
-  } finally {
-    clearTimeout(timer);
+    },
+    { timeoutMs: TIMEOUT_MS, cap: MAX_RESPONSE_CHARS, fetchImpl: doFetch },
+  );
+  const status = res.status;
+  let json: unknown = null;
+  try {
+    json = JSON.parse(body.text);
+  } catch {
+    // non-JSON → handled below
   }
   if (status < 200 || status >= 300) {
     throw new AppError(
       `Google Calendar returned HTTP ${status}.`,
       502,
-      "errors.upstream",
+      "errors.integrationHttpError",
+      { provider: "Google Calendar", status },
     );
   }
   return mapCalendarListResponse(json);

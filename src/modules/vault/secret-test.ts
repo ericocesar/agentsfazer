@@ -23,7 +23,10 @@ export type SecretTestFailCode =
   | "unreachable"
   | "timeout"
   | "blocked_url"
-  | "missing_base_url";
+  | "missing_base_url"
+  // Not a connectivity outcome: the write would refuse this value, so the probe says so instead of
+  // reporting "Connection OK" for a header kind (fetch strips the padding on the way out).
+  | "surrounding_whitespace";
 
 export type SecretTestResult =
   | { testable: false }
@@ -139,7 +142,10 @@ export async function runSecretTest(
     if (!base) return { testable: true, ok: false, code: "missing_base_url" };
     bases = [base];
   } else {
-    bases = spec.bases ?? [];
+    const entryBase = spec.entryBaseFirst ? (input.baseURL ?? "").trim() : "";
+    bases = entryBase
+      ? [entryBase]
+      : (spec.basesForValue?.(input.value) ?? spec.bases ?? []);
   }
 
   let lastFailure: Extract<SecretTestResult, { testable: true; ok: false }> = {

@@ -6,6 +6,7 @@ Exemplos de agentes no schema de export **`fazer-ai.agent` v1** (o mesmo formato
 | Arquivo | Persona |
 | --- | --- |
 | `maria-clinica-moreira.json` | "Maria", recepção de uma clínica fictícia (Clínica Moreira): agendamento, FAQ, voz, KB. |
+| `rui-transportadora-http.json` | "Rui", atendimento de uma transportadora fictícia. **O menor bundle com ferramenta HTTP declarativa**: `urlTemplate`, `allowedHosts`, contrato de entrada, `expectedStatuses` e template de resposta. É a forma que uma migração de v3 produz para o `toolWorkflow` que faz **uma chamada HTTP**. Os outros formatos não viram isto: consulta a banco, nó de código, integração nativa e subfluxo de vários passos ou vão para ferramenta nativa da V4, ou são mapeamento manual. Sem credencial: a API é pública. |
 
 ## Credenciais são por NOME, não por valor
 
@@ -13,7 +14,7 @@ O export **não carrega segredos**: cada credencial é referenciada por **nome**
 num tenant novo, os refs não resolvem automaticamente: crie entradas no vault com os mesmos nomes (ou
 re-aponte via `PATCH /v1/agents/:id`). Os nomes neste sample são genéricos de propósito:
 
-- `OpenAI`: modelo (`gpt-5.4-mini`) + STT + visão.
+- `OpenAI`: modelo (`gpt-6-luna`) + STT (`gpt-4o-transcribe`) + visão (`gpt-4o`, o padrão do servidor).
 - `ElevenLabs`: TTS.
 - `Google OAuth2`: integrações Google Calendar + Drive.
 - `Asaas`: integração de cobrança.

@@ -1,10 +1,29 @@
 import type { BaseCallbackHandler } from "@langchain/core/callbacks/base";
 import type { StructuredToolInterface } from "@langchain/core/tools";
 import { convertToOpenAITool } from "@langchain/core/utils/function_calling";
-import { CallbackHandler, Langfuse } from "langfuse-langchain";
+import { CallbackHandler } from "@langfuse/langchain";
+import {
+  LangfuseOtelSpanAttributes,
+  propagateAttributes,
+  startObservation,
+} from "@langfuse/tracing";
+import type { Span } from "@opentelemetry/api";
 import { z } from "zod";
 import logger from "@/api/lib/logger";
 import config from "@/config";
+import {
+  drainLangfuseTracing,
+  markSensitiveSpan,
+  registerTurnTrace,
+  startInTurnRoute,
+  startInTurnTrace,
+  type TurnTrace,
+  traceIdForTurn,
+} from "@/graph/langfuse-otel";
+import {
+  carriesSensitiveTool,
+  sensitiveToolNames,
+} from "@/graph/tools/sensitive";
 import type { UsageSource } from "@/graph/usage";
 import type { ScopedDb } from "@/lib/tenancy";
 import { readLangfuseSettings } from "@/modules/tenant-settings/service";
@@ -32,6 +51,8 @@ export interface LangfuseConfig {
   baseUrl?: string;
   // Opt-in to sending raw prompt/completion content. Default redacts it.
   sendContent?: boolean;
+  // Share of turns traced, 0 to 1: the tenant's own rate, else LANGFUSE_SAMPLE_RATE.
+  sampleRate?: number;
   // Debug mode: also attach the FULL tool schemas (the OpenAI tool definitions the model was given)
   // to the trace metadata. Off by default — the tool NAMES always travel; the schemas are heavy and
   // would bloat every trace. See buildToolTraceMetadata.
@@ -67,35 +88,29 @@ export async function resolveLangfuseConfig(
     secretKey: keys.data.secretKey,
     baseUrl: entry.baseUrl ?? undefined,
     sendContent: settings.sendContent,
+    sampleRate: settings.sampleRate ?? config.langfuse.sampleRate,
     debug: settings.debug,
     tenantSlug: tenant?.slug ?? undefined,
   };
 }
 
-const REDACTED = "[redacted by secv4 PII policy]";
+export {
+  LANGFUSE_DELIVERY_RETRY,
+  setLangfuseDeliveryRetryForTest,
+} from "@/graph/langfuse-otel";
 
-// When content must not leave the process, replace every I/O payload with a marker. The trace
-// keeps its shape (spans, timings, usage); only the text is gone.
-export function makeMask(sendContent: boolean | undefined) {
-  if (sendContent) return undefined;
-  return () => REDACTED;
+/**
+ * Delivers every queued span of every tenant and forgets the destinations, so nothing is still owed
+ * delivery afterwards. Delivery runs on a background batch timer through `globalThis.fetch`, so a
+ * caller that builds handlers and then ends (a test file, a worker shutting down) has to settle them
+ * rather than leave them to a timer that would POST through whatever `fetch` is installed by then.
+ * Settled, never rejected: an unreachable Langfuse is a normal case and must not fail the caller.
+ */
+export async function shutdownLangfuseClients(): Promise<void> {
+  await drainLangfuseTracing();
 }
 
-interface ClientHolder {
-  clients: Map<string, Langfuse>;
-}
-
-const CACHE_KEY = Symbol.for("secv4.langfuse.clients");
-
-function clientCache(): Map<string, Langfuse> {
-  const g = globalThis as unknown as Record<symbol, ClientHolder>;
-  g[CACHE_KEY] ??= { clients: new Map() };
-  return g[CACHE_KEY].clients;
-}
-
-// djb2 over the config so a rotated secret/url yields a fresh cache entry (old client is left to
-// its flush timer and GC; not awaited). environment is NOT folded in here — it is appended to the
-// cache key separately below, since it is a closed, low-cardinality set per tenant (one per source).
+// djb2 over the config so a rotated secret or URL gets a fresh destination.
 function configHash(cfg: LangfuseConfig): string {
   const s = `${cfg.publicKey}|${cfg.secretKey}|${cfg.baseUrl ?? ""}|${cfg.sendContent ? 1 : 0}`;
   let h = 5381;
@@ -103,81 +118,50 @@ function configHash(cfg: LangfuseConfig): string {
   return (h >>> 0).toString(36);
 }
 
-// The Langfuse SDK delivers on a background flush and SWALLOWS delivery failures: a failed ingestion
-// POST is emitted as a "warning" event that has NO default listener (HTTP errors are at most
-// console.error'd), so a broken/misconfigured Langfuse instance is indistinguishable from a healthy
-// one on our side — traces simply never appear, with nothing in our logs. Route those events to our
-// structured logger so an operator SEES "traces aren't landing" instead of guessing. Deduped per
-// client (clients are cached per tenant+config) so a persistently-broken instance logs once per
-// distinct message, not once per turn. `log` is injectable for tests.
-const loggedDeliveryIssues = new WeakMap<object, Set<string>>();
-
-export function attachLangfuseDeliveryLogging(
-  client: { on(event: string, cb: (payload: unknown) => void): unknown },
-  ctx: { tenantId: bigint; environment: string; baseUrl?: string },
-  log: Pick<typeof logger, "warn"> = logger,
-): void {
-  const handle = (kind: "error" | "warning") => (payload: unknown) => {
-    const message =
-      payload instanceof Error ? payload.message : String(payload);
-    const seen = loggedDeliveryIssues.get(client) ?? new Set<string>();
-    loggedDeliveryIssues.set(client, seen);
-    const dedupKey = `${kind}:${message}`;
-    if (seen.has(dedupKey)) return;
-    seen.add(dedupKey);
-    log.warn(
-      {
-        err: payload instanceof Error ? payload : undefined,
-        langfuseEvent: kind,
-        detail: message,
-        tenantId: String(ctx.tenantId),
-        environment: ctx.environment,
-        baseUrl: ctx.baseUrl,
-      },
-      "langfuse trace delivery failed; traces will be missing — check the Langfuse instance (blob storage / credentials)",
-    );
-  };
-  client.on("error", handle("error"));
-  client.on("warning", handle("warning"));
-}
-
-// environment is pinned at the CLIENT level (constructor), NOT per-trace: with updateRoot:true the
-// LangChain handler emits a trace-update that does NOT carry environment, so traceStateless would
-// reinject the client default and the server's per-id merge would clobber a per-trace override.
-// Pinning it on the client keeps create + update consistent. At most a couple of clients per tenant
-// (one environment per UsageSource), so a separate cache entry per environment is cheap.
-function getClient(
-  tenantId: bigint,
+function turnTraceFor(
   cfg: LangfuseConfig,
-  environment: string,
-): Langfuse {
-  const cache = clientCache();
-  const key = `${tenantId}:${configHash(cfg)}:${environment}`;
-  let client = cache.get(key);
-  if (!client) {
-    client = new Langfuse({
+  tenantId: bigint,
+  turnId: string | undefined,
+): TurnTrace {
+  return registerTurnTrace(
+    traceIdForTurn(turnId ?? crypto.randomUUID()),
+    `${tenantId}:${configHash(cfg)}`,
+    {
       publicKey: cfg.publicKey,
       secretKey: cfg.secretKey,
       baseUrl: cfg.baseUrl,
-      mask: makeMask(cfg.sendContent),
-      environment,
-    });
-    attachLangfuseDeliveryLogging(client, {
+      sendContent: cfg.sendContent,
+      sampleRate: cfg.sampleRate,
       tenantId,
-      environment,
-      baseUrl: cfg.baseUrl,
-    });
-    cache.set(key, client);
-  }
-  return client;
+    },
+  );
 }
 
-// The Langfuse environment for a turn: real traffic tracks the deployment tier (config.env); operator
-// playground turns go to a sibling `<tier>-playground` environment so the UI's environment selector
-// (which filters Traces, Sessions AND Dashboards) cleanly separates test traffic from real, instead
-// of relying on the fragile `:playground` sessionId prefix.
+/** Trace metadata carried on every span: identifiers only, each a short string. */
+function traceIdMetadata(ctx: {
+  tenantId: bigint;
+  conversationId?: bigint | null;
+  agentId?: bigint | null;
+  turnId?: string;
+  source?: UsageSource;
+}): Record<string, string> {
+  const out: Record<string, string> = { tenantId: String(ctx.tenantId) };
+  if (ctx.conversationId != null)
+    out.conversationId = String(ctx.conversationId);
+  if (ctx.agentId != null) out.agentId = String(ctx.agentId);
+  if (ctx.turnId) out.turnId = ctx.turnId;
+  if (ctx.source) out.source = ctx.source;
+  return out;
+}
+
+// The Langfuse environment for a turn: inbox traffic tracks the deployment tier (config.env); the
+// playground and the client channel go to sibling `<tier>-playground` and `<tier>-client`
+// environments, so the UI's environment selector (which filters Traces, Sessions AND Dashboards)
+// separates them instead of relying on a sessionId prefix.
 export function environmentForSource(source: UsageSource | undefined): string {
-  return source === "playground" ? `${config.env}-playground` : config.env;
+  return source === undefined || source === "inbox"
+    ? config.env
+    : `${config.env}-${source}`;
 }
 
 export interface TraceContext {
@@ -199,6 +183,20 @@ export interface TraceContext {
   // The full OpenAI tool definitions (name + description + JSON-Schema params) — only set when the
   // tenant turns on Langfuse debug mode, since they are heavy.
   availableToolSchemas?: unknown[];
+  // The names of the bound tools marked sensitive. A span of the turn that carries a
+  // call to one of them or its result, in its input or its output, is sent without content, and so
+  // is every later span of the turn except a plain tool's (langfuse-otel.ts, markSensitiveSpan). Read
+  // whatever `sendContent` says: with it off every span is redacted anyway.
+  sensitiveTools?: string[];
+  // Every span this handler starts is sent without content, whatever `sendContent` says: a secondary
+  // call whose prompt was cut from a thread that holds a sensitive call or result, as flattened text
+  // that no longer carries the mark (an input screening's context window).
+  redactAll?: boolean;
+  // Lift this run's name/input/output onto the ROOT trace (default true; see buildLangfuseHandler).
+  // A SECONDARY model call that shares the turn's trace id must pass false: with true it would
+  // overwrite the root's IO with its own, so the trace list would show the speech normalizer's
+  // rewrite where the turn's actual question and answer belong.
+  updateRoot?: boolean;
 }
 
 // Shapes the bound toolset for the trace metadata: names always, full schemas only in debug mode.
@@ -208,10 +206,16 @@ export interface TraceContext {
 export function buildToolTraceMetadata(
   tools: StructuredToolInterface[] | undefined,
   debug: boolean | undefined,
-): { availableTools?: string[]; availableToolSchemas?: unknown[] } {
+): {
+  availableTools?: string[];
+  availableToolSchemas?: unknown[];
+  sensitiveTools?: string[];
+} {
   if (!tools || tools.length === 0) return {};
   const availableTools = tools.map((t) => t.name);
-  if (!debug) return { availableTools };
+  const sensitive = [...sensitiveToolNames(tools)];
+  const sensitiveTools = sensitive.length > 0 ? sensitive : undefined;
+  if (!debug) return { availableTools, sensitiveTools };
   const availableToolSchemas = tools.map((t) => {
     try {
       return convertToOpenAITool(t);
@@ -222,56 +226,275 @@ export function buildToolTraceMetadata(
       };
     }
   });
-  return { availableTools, availableToolSchemas };
+  return { availableTools, availableToolSchemas, sensitiveTools };
 }
 
-// Builds a per-invocation callback handler bound to a cached client and a trace rooted on the
-// conversation. Trace identity: id = turnId (1 trace per turn, correlates with ExecutionLog),
-// sessionId = threadId (groups all turns of a conversation in Langfuse's Sessions view), userId =
-// tenant slug. Returns null on any failure — tracing must never break a reply.
+// The handler's own span bookkeeping, which the turn wiring below hooks into. These members are not
+// part of the SDK's typed surface, so the version is pinned in package.json and the tests in
+// tests/graph/langfuse-otel-export.test.ts exercise every hook through a real run.
+interface HandlerInternals {
+  startAndRegisterOtelSpan(params: {
+    type?: string;
+    runId: string;
+    parentRunId?: string;
+    runName: string;
+    attributes?: Record<string, unknown>;
+    metadata?: Record<string, unknown>;
+  }): { id: string; otelSpan: Span };
+  handleOtelSpanEnd(params: {
+    runId: string;
+    attributes?: Record<string, unknown>;
+  }): void;
+  traceAttributesMap: Map<string, unknown>;
+  runMap: Map<string, { otelSpan: Span }>;
+}
+
+const TRACE_METADATA_PREFIX = `${LangfuseOtelSpanAttributes.TRACE_METADATA}.`;
+const HANDLER_METADATA_KEYS = new Set([
+  "langfusePrompt",
+  "langfuseUserId",
+  "langfuseSessionId",
+]);
+
+/** A run's LangChain metadata (provider, model type, graph node) lifted onto the trace's metadata. */
+function liftRunMetadata(
+  span: Span,
+  metadata: Record<string, unknown> | undefined,
+): void {
+  for (const [key, value] of Object.entries(metadata ?? {})) {
+    if (HANDLER_METADATA_KEYS.has(key) || value === undefined) continue;
+    span.setAttribute(`${TRACE_METADATA_PREFIX}${key}`, JSON.stringify(value));
+  }
+}
+
+/**
+ * A per-invocation callback handler whose runs land in the turn's trace (identity rules in
+ * docs/graph.md, Langfuse tracing). With `updateRoot` (the default) the top-level run is the trace's
+ * root and carries its name and input/output; a secondary call (`updateRoot: false`) joins under that
+ * root without touching them. Returns null on any failure, since tracing must never break a reply.
+ */
 export function buildLangfuseHandler(
   cfg: LangfuseConfig | null,
   ctx: TraceContext,
 ): BaseCallbackHandler | null {
   if (!cfg) return null;
   try {
-    const client = getClient(
-      ctx.tenantId,
-      cfg,
-      environmentForSource(ctx.source),
-    );
-    const metadata = {
-      tenantId: String(ctx.tenantId),
-      conversationId:
-        ctx.conversationId != null ? String(ctx.conversationId) : undefined,
-      agentId: ctx.agentId != null ? String(ctx.agentId) : undefined,
-      turnId: ctx.turnId,
-      source: ctx.source,
-      availableTools: ctx.availableTools,
-      availableToolSchemas: ctx.availableToolSchemas,
-    };
-    const trace = client.trace({
-      id: ctx.turnId,
-      sessionId: ctx.threadId,
+    const turn = turnTraceFor(cfg, ctx.tenantId, ctx.turnId);
+    const updateRoot = ctx.updateRoot ?? true;
+    const rootAttributes = {
       userId: ctx.userId,
-      metadata,
+      sessionId: ctx.threadId || undefined,
+      metadata: traceIdMetadata(ctx),
+      environment: environmentForSource(ctx.source),
+    };
+    const handler = new CallbackHandler({
+      userId: ctx.userId,
+      sessionId: ctx.threadId || undefined,
     });
-    // updateRoot: true so the LangChain handler lifts the run's name / input / output onto the ROOT
-    // trace (otherwise IO lives only deep in the nested generations and the trace-list top level shows
-    // blank name/input/output). The trace was created with id/sessionId/userId/metadata above; the
-    // handler's update events omit userId/sessionId (undefined → dropped on serialize), so Langfuse's
-    // per-id merge keeps the values we set here. Passing `metadata` keeps our keys through the merge.
-    // Content is still gated by the client `mask` (sendContent=false redacts the surfaced IO too).
-    return new CallbackHandler({
-      root: trace,
-      updateRoot: true,
-      metadata,
-    }) as unknown as BaseCallbackHandler;
+    const internals = handler as unknown as HandlerInternals;
+    const start = internals.startAndRegisterOtelSpan.bind(handler);
+    const end = internals.handleOtelSpanEnd.bind(handler);
+    const rootRuns = new Set<string>();
+    const sensitive = new Set(ctx.sensitiveTools ?? []);
+    // A span is sensitive when it IS a sensitive tool's run, or when what it was handed carries a
+    // call to one or its result (the generation that reads the result, a later turn's history).
+    // What a run was handed, read BEFORE the handler flattens it: the flattened assistant message
+    // keeps its calls and arguments but drops `additional_kwargs`, and with it the mark of a call
+    // whose tool this turn no longer has. Keyed by run, consumed when its span starts.
+    const handedSensitive = new Set<string>();
+    const readRaw = (runId: string, raw: unknown) => {
+      if (carriesSensitiveTool(raw, sensitive)) handedSensitive.add(runId);
+    };
+    const raw = handler as unknown as {
+      handleChatModelStart: (...a: unknown[]) => Promise<void>;
+      handleChainStart: (...a: unknown[]) => Promise<void>;
+    };
+    const chatStart = raw.handleChatModelStart.bind(handler);
+    raw.handleChatModelStart = (...a: unknown[]) => {
+      readRaw(String(a[2]), a[1]);
+      return chatStart(...a);
+    };
+    // And what a generation answered, before `handleLLMEnd` flattens it: a call left only in
+    // `invalid_tool_calls` or a provider's response items is gone from the flattened output.
+    const rawEnd = handler as unknown as {
+      handleLLMEnd: (...a: unknown[]) => Promise<void>;
+    };
+    const llmEnd = rawEnd.handleLLMEnd.bind(handler);
+    rawEnd.handleLLMEnd = (...a: unknown[]) => {
+      if (carriesSensitiveTool(a[0], sensitive)) {
+        const span = internals.runMap.get(String(a[1]))?.otelSpan;
+        if (span) markSensitiveSpan(turn, span);
+      }
+      return llmEnd(...a);
+    };
+    const chainStart = raw.handleChainStart.bind(handler);
+    raw.handleChainStart = (...a: unknown[]) => {
+      readRaw(String(a[2]), a[1]);
+      return chainStart(...a);
+    };
+    const watchStart = (
+      observation: { otelSpan: Span },
+      params: {
+        type?: string;
+        runId: string;
+        runName: string;
+        attributes?: { input?: unknown };
+      },
+    ) => {
+      const handed =
+        handedSensitive.delete(params.runId) || ctx.redactAll === true;
+      // Asked with no sensitive tool bound too: a history can replay a result marked sensitive by a
+      // tool this turn no longer has (sensitive.ts, SENSITIVE_KWARG).
+      if (
+        handed ||
+        (params.type === "tool" && sensitive.has(params.runName)) ||
+        carriesSensitiveTool(params.attributes?.input, sensitive)
+      ) {
+        markSensitiveSpan(turn, observation.otelSpan);
+      }
+    };
+    internals.startAndRegisterOtelSpan = (params) => {
+      if (params.parentRunId) {
+        const child = startInTurnRoute(turn, () => start(params));
+        if (updateRoot) liftRunMetadata(child.otelSpan, params.metadata);
+        watchStart(child, params);
+        return child;
+      }
+      internals.traceAttributesMap.set(params.runId, rootAttributes);
+      const observation = startInTurnTrace(turn, updateRoot, () =>
+        start(params),
+      );
+      watchStart(observation, params);
+      if (updateRoot) {
+        rootRuns.add(params.runId);
+        const span = observation.otelSpan;
+        liftRunMetadata(span, params.metadata);
+        span.setAttribute(
+          LangfuseOtelSpanAttributes.TRACE_NAME,
+          params.runName,
+        );
+        const input = params.attributes?.input;
+        if (input !== undefined) {
+          span.setAttribute(
+            LangfuseOtelSpanAttributes.TRACE_INPUT,
+            JSON.stringify(input),
+          );
+        }
+        if (ctx.availableTools) {
+          span.setAttribute(
+            `${TRACE_METADATA_PREFIX}availableTools`,
+            JSON.stringify(ctx.availableTools),
+          );
+        }
+        if (ctx.availableToolSchemas) {
+          span.setAttribute(
+            `${TRACE_METADATA_PREFIX}availableToolSchemas`,
+            JSON.stringify(ctx.availableToolSchemas),
+          );
+        }
+      }
+      return observation;
+    };
+    internals.handleOtelSpanEnd = (params) => {
+      // The generation that asks for a sensitive tool carries its arguments in its OUTPUT, and it
+      // ends before the tool starts: marked here, before the end reads the span's content.
+      // Asked with no sensitive tool bound too: the state a span returns can replay a marked result.
+      if (carriesSensitiveTool(params.attributes?.output, sensitive)) {
+        const span = internals.runMap.get(params.runId)?.otelSpan;
+        if (span) markSensitiveSpan(turn, span);
+      }
+      if (rootRuns.delete(params.runId)) {
+        const output = params.attributes?.output;
+        const span = internals.runMap.get(params.runId)?.otelSpan;
+        if (span && output !== undefined) {
+          span.setAttribute(
+            LangfuseOtelSpanAttributes.TRACE_OUTPUT,
+            JSON.stringify(output),
+          );
+        }
+      }
+      end(params);
+    };
+    return handler as unknown as BaseCallbackHandler;
   } catch (err) {
     logger.warn(
       { err, threadId: ctx.threadId },
       "langfuse handler build failed",
     );
     return null;
+  }
+}
+
+export interface DirectGenerationContext {
+  tenantId: bigint;
+  turnId: string;
+  threadId?: string | null;
+  conversationId?: bigint | null;
+  agentId?: bigint | null;
+  source?: UsageSource;
+}
+
+export interface DirectGeneration {
+  // The ledger `node`, which is also the generation's name.
+  name: string;
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  // Discounted SUBSETS of promptTokens, never additive (same contract as `TokenUsage`).
+  cachedReadTokens?: number;
+  cacheCreationTokens?: number;
+  at?: Date;
+}
+
+// A billed call no callback saw, written to Langfuse by hand: vision reaches its provider by raw
+// fetch, so without this the turn's trace would miss the call. It joins the turn's trace like a
+// secondary call, and `usageDetails` uses the LangChain handler's keys so one model definition prices
+// both paths. Best-effort: never throws, and returns whether it queued anything so the caller can log
+// a miss.
+export function recordDirectGeneration(
+  cfg: LangfuseConfig | null,
+  ctx: DirectGenerationContext,
+  gen: DirectGeneration,
+): boolean {
+  if (!cfg) return false;
+  try {
+    const turn = turnTraceFor(cfg, ctx.tenantId, ctx.turnId);
+    const cachedRead = gen.cachedReadTokens ?? 0;
+    const cacheCreation = gen.cacheCreationTokens ?? 0;
+    const usageDetails: Record<string, number> = {
+      input: Math.max(0, gen.promptTokens - cachedRead - cacheCreation),
+      output: gen.completionTokens,
+      total: gen.promptTokens + gen.completionTokens,
+    };
+    if (cachedRead > 0) usageDetails.input_cache_read = cachedRead;
+    if (cacheCreation > 0) usageDetails.input_cache_creation = cacheCreation;
+    const at = gen.at ?? new Date();
+    propagateAttributes(
+      {
+        userId: cfg.tenantSlug,
+        sessionId: ctx.threadId ?? undefined,
+        metadata: traceIdMetadata(ctx),
+        environment: environmentForSource(ctx.source),
+      },
+      () =>
+        startInTurnTrace(turn, false, () =>
+          startObservation(
+            gen.name,
+            {
+              model: gen.model,
+              usageDetails,
+              metadata: { node: gen.name },
+            },
+            { asType: "generation", startTime: at },
+          ),
+        ).end(at),
+    );
+    return true;
+  } catch (err) {
+    logger.warn(
+      { err, turnId: ctx.turnId, node: gen.name },
+      "langfuse direct generation failed",
+    );
+    return false;
   }
 }

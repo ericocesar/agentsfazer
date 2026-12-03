@@ -1,11 +1,13 @@
 import { Elysia, t } from "elysia";
+import type { UserRole } from "@/../generated/prisma/client";
 import { authPlugin } from "@/api/lib/auth";
-import { decryptJson, encryptJson } from "@/api/lib/crypto";
+import { decryptJson } from "@/api/lib/crypto";
 import logger from "@/api/lib/logger";
-import { doc, errors } from "@/api/lib/openapi";
+import { doc, errors, htmlResponse } from "@/api/lib/openapi";
 import basePrisma from "@/api/lib/prisma";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import config from "@/config";
+import { parseDbId, requireDbId } from "@/lib/db-id";
 import { ForbiddenError, NotFoundError } from "@/lib/errors";
 import { instanceIdentity } from "@/lib/instance";
 import {
@@ -14,6 +16,7 @@ import {
   runScopedOn,
   type TenantContext,
 } from "@/lib/tenancy";
+import { roleInTenant } from "@/lib/tenancy/membership";
 import {
   buildMcpAuthorizeUrl,
   buildMcpState,
@@ -31,7 +34,11 @@ import {
   computeCodeChallenge,
   generateCodeVerifier,
 } from "@/modules/vault/oauth-core";
-import { vaultRefWhere } from "@/modules/vault/service";
+import {
+  dialableBaseUrl,
+  replaceVaultSecret,
+  vaultRefWhere,
+} from "@/modules/vault/service";
 
 // Generic MCP OAuth 2.1 *consumer* flow for the `mcp_oauth` vault kind (this app acting as an OAuth
 // client of an external MCP server — distinct from the PROVIDER-side mcpOAuthController under
@@ -44,17 +51,23 @@ import { vaultRefWhere } from "@/modules/vault/service";
 
 // NOTE: these AppError translationKeys are localized centrally in `onError`; declared here for the
 // i18n extractor (keepRemoved: false). Keep in sync with src/api/locales/*.json.
-// translate('errors.mcpOAuthDiscoveryFailed', 'Could not discover the MCP server OAuth configuration')
+// translate('errors.mcpOAuthDiscoveryFailed', 'Could not read the MCP server OAuth configuration: {{url}} answered {{status}}')
+// translate('errors.mcpOAuthNoAuthorizationServer', 'The MCP server metadata names no authorization server, so there is nothing to connect to')
+// translate('errors.mcpOAuthMetadataIncomplete', 'The MCP authorization server metadata is missing the authorization or token endpoint')
+// translate('errors.mcpOAuthPkceUnsupported', 'The MCP authorization server does not support PKCE (S256), which is required to connect')
 // translate('errors.mcpOAuthDcrDisabled', 'The MCP server does not support dynamic client registration')
-// translate('errors.mcpOAuthDcrFailed', 'Dynamic client registration with the MCP server failed')
+// translate('errors.mcpOAuthDcrFailed', 'Dynamic client registration with the MCP server failed: {{reason}}')
 // translate('errors.mcpOAuthTokenExchangeFailed', 'Failed to exchange the MCP authorization code')
 // translate('errors.mcpOAuthNotConnected', 'This MCP credential is not connected')
+// translate('errors.mcpOAuthNoServerUrl', 'This MCP credential has no server URL, so there is nothing to authorize')
+// translate('errors.mcpOAuthCredentialNotFound', 'This MCP credential no longer exists')
+// translate('errors.mcpOAuthTokenEndpointError', 'The MCP server refused the token request: {{reason}}')
+// translate('errors.mcpOAuthRefreshFailed', 'Could not refresh the MCP credential: the answer carried no access token. Reconnect it.')
 // translate('errors.mcpOAuthInvalidState', 'Invalid MCP OAuth state')
 // translate('errors.mcpOAuthWrongKind', 'This credential is not an MCP OAuth credential')
 
 const idParams = t.Object({
   id: t.String({
-    pattern: "^\\d+$",
     description: "Vault entry id (BigInt serialized as a decimal string).",
   }),
 });
@@ -103,7 +116,7 @@ async function loadMcpCredential(
     }
     return {
       cred: decryptJson<McpOAuthCredential>(entry.secret),
-      baseUrl: entry.baseUrl,
+      baseUrl: dialableBaseUrl(entry.kind, entry.baseUrl),
     };
   });
 }
@@ -119,12 +132,12 @@ export const oauthMcpVaultController = new Elysia({
     "/:id/oauth/mcp/authorize",
     async ({ tenantContext, params }) => {
       const ctx = ctxOrThrow(tenantContext);
-      const id = BigInt(params.id);
+      const id = requireDbId(params.id);
       const { cred, baseUrl } = await loadMcpCredential(ctx, id);
       if (!baseUrl) {
         throw new NotFoundError(
           "mcp_oauth credential has no MCP server URL (baseUrl)",
-          "errors.mcpOAuthNotConnected",
+          "errors.mcpOAuthNoServerUrl",
         );
       }
 
@@ -166,12 +179,7 @@ export const oauthMcpVaultController = new Elysia({
         clientSecret,
         scopes: requestedScopes,
       };
-      await runScopedOn(basePrisma, ctx, async (db) => {
-        await db.vaultEntry.updateMany({
-          where: { id },
-          data: { secret: encryptJson(persisted) },
-        });
-      });
+      await replaceVaultSecret(ctx, id, persisted);
 
       const codeVerifier = generateCodeVerifier();
       const codeChallenge = computeCodeChallenge(codeVerifier);
@@ -216,7 +224,7 @@ export const oauthMcpVaultController = new Elysia({
     "/:id/oauth/mcp/status",
     async ({ tenantContext, params }) => {
       const ctx = ctxOrThrow(tenantContext);
-      const { cred } = await loadMcpCredential(ctx, BigInt(params.id));
+      const { cred } = await loadMcpCredential(ctx, requireDbId(params.id));
       return { instance: instanceIdentity, ...projectMcpStatus(cred) };
     },
     {
@@ -235,7 +243,7 @@ export const oauthMcpVaultController = new Elysia({
     "/:id/oauth/mcp/disconnect",
     async ({ tenantContext, params }) => {
       const ctx = ctxOrThrow(tenantContext);
-      const id = BigInt(params.id);
+      const id = requireDbId(params.id);
       const { cred } = await loadMcpCredential(ctx, id);
       const stripped: McpOAuthCredential = {
         resource: cred.resource,
@@ -247,12 +255,7 @@ export const oauthMcpVaultController = new Elysia({
         clientSecret: cred.clientSecret,
         scopes: cred.scopes,
       };
-      await runScopedOn(basePrisma, ctx, async (db) => {
-        await db.vaultEntry.updateMany({
-          where: { id },
-          data: { secret: encryptJson(stripped) },
-        });
-      });
+      await replaceVaultSecret(ctx, id, stripped);
       return { instance: instanceIdentity, ...projectMcpStatus(stripped) };
     },
     {
@@ -332,11 +335,14 @@ export const oauthMcpCallbackController = new Elysia({
         if (state.userId !== String(user.id)) {
           return htmlError(401, "state_user_mismatch", origin);
         }
-        const sameTenant =
-          user.tenantId !== null && String(user.tenantId) === state.tenantId;
+        // The role held in the STATE's tenant, not the callback request's: this navigation carries no
+        // tenant selector, so the session runs under the person's default membership, which need not
+        // be the tenant the flow was started from.
+        const stateTenantId = parseDbId(state.tenantId);
+        const roleThere =
+          stateTenantId === null ? null : roleInTenant(user, stateTenantId);
         const authorized =
-          user.role === "SUPER_ADMIN" ||
-          (sameTenant && roleAtLeast(user.role, "TENANT_ADMIN"));
+          roleThere !== null && roleAtLeast(roleThere, "TENANT_ADMIN");
         if (!authorized) {
           return htmlError(401, "not_authorized", origin);
         }
@@ -357,6 +363,7 @@ export const oauthMcpCallbackController = new Elysia({
           opts: defaultNetOpts(),
         });
 
+        // biome-ignore lint/plugin/no-bigint-cast: an id out of OAuth state this server signed and has already verified, minted from a row's own id.
         const entryId = BigInt(state.entryId);
         // Load by id directly (we have the exact id from signed state). asSuperAdmin so the read is
         // tenant-agnostic; the cred is rebound to the state's tenant on write below.
@@ -389,12 +396,17 @@ export const oauthMcpCallbackController = new Elysia({
           refreshToken: tokens.refreshToken ?? cred.refreshToken,
           expiresAt: Date.now() + tokens.expiresIn * 1000,
         };
-        await asSuperAdmin(async (db) => {
-          await db.vaultEntry.updateMany({
-            where: vaultRefWhere(`vault:${entryId}`),
-            data: { secret: encryptJson(merged) },
-          });
-        });
+        // NOTE: Same seam as the Google callback: the consent returned to the operator who
+        // started it, so this write is theirs and reaches the trail as a credential edit.
+        await replaceVaultSecret(
+          {
+            tenantId: requireDbId(state.tenantId),
+            userId: user.id,
+            role: roleThere as UserRole,
+          },
+          entryId,
+          merged,
+        );
 
         return htmlSuccess(origin);
       } catch (err) {
@@ -409,6 +421,17 @@ export const oauthMcpCallbackController = new Elysia({
           "Public popup redirect target for the MCP consent flow; cookie-authenticated in-handler and bound by the signed state, it always returns HTML so the popup can postMessage the result to its opener and self-close.",
         ),
         security: [],
+        responses: {
+          200: htmlResponse(
+            "HTML page that posts the successful result to the opener window and self-closes.",
+          ),
+          400: htmlResponse(
+            "HTML page reporting a failed flow (provider error, missing or expired state, token exchange failure) without leaking internals.",
+          ),
+          401: htmlResponse(
+            "HTML page reporting an unauthenticated caller or a state/user mismatch.",
+          ),
+        },
       },
       query: t.Object({
         code: t.Optional(

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  isNonInjectableSecret,
   isSecretTypeId,
   resolveSecretInjection,
 } from "@/modules/vault/secret-types";
@@ -9,6 +10,16 @@ describe("secret-types catalog", () => {
     expect(isSecretTypeId("chatwoot_api_token")).toBe(true);
     expect(isSecretTypeId("generic")).toBe(true);
     expect(isSecretTypeId("nope")).toBe(false);
+  });
+
+  test("typesafe is a kind of its own, sent as a bearer token like the decisions engine sends it", () => {
+    expect(isSecretTypeId("typesafe")).toBe(true);
+    expect(resolveSecretInjection("typesafe", "ts-key")).toEqual({
+      target: "header",
+      name: "Authorization",
+      value: "Bearer ts-key",
+    });
+    expect(isNonInjectableSecret("typesafe")).toBe(false);
   });
 
   test("header kind with paramName injects a custom header", () => {
@@ -69,5 +80,20 @@ describe("secret-types catalog", () => {
     expect(resolveSecretInjection("nope", "x")).toBeNull();
     expect(resolveSecretInjection(null, "x")).toBeNull();
     expect(resolveSecretInjection("bearer_token", "")).toBeNull();
+  });
+
+  // `resolveSecretInjection` returns null for two opposite reasons, and a caller that falls back to
+  // a Bearer has to tell them apart: `generic` means "no rule, use your default" — that fallback IS
+  // its purpose — while mcp_env and langfuse mean "there is a rule and it says never". Deriving the
+  // answer from `injection: "none"` swept in `generic` and fail-closed every contact of an operator
+  // using one.
+  test("never-outbound is a rule of its own, not `injection: none`", () => {
+    expect(isNonInjectableSecret("mcp_env")).toBe(true);
+    expect(isNonInjectableSecret("langfuse")).toBe(true);
+    expect(isNonInjectableSecret("generic")).toBe(false);
+    expect(resolveSecretInjection("generic", "x")).toBeNull();
+    expect(isNonInjectableSecret("bearer_token")).toBe(false);
+    expect(isNonInjectableSecret("nope")).toBe(false);
+    expect(isNonInjectableSecret(null)).toBe(false);
   });
 });

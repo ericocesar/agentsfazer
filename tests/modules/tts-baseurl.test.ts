@@ -3,7 +3,8 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@/../generated/prisma/client";
 import { encryptJson } from "@/api/lib/crypto";
 import { synthesizeReply } from "@/modules/tts/service";
-import type { TtsConfig } from "@/modules/tts/settings";
+import { TTS_DEFAULTS, type TtsConfig } from "@/modules/tts/settings";
+import { dbProbeFailed } from "@/tests/db-gate";
 
 // Verifies that the vault entry's baseUrl takes precedence over cfg.baseURL when calling the provider.
 
@@ -23,8 +24,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -43,8 +44,10 @@ describe.skipIf(!dbUp)("tts: vault entry baseUrl precedence", () => {
     const e1 = await suDb.vaultEntry.create({
       data: {
         tenantId,
+        // NOTE: `openai_compatible`, not `openai`: a base URL is only dialled for a kind whose catalog
+        // entry declares one, so an `openai` row with a base URL resolves to `null`.
         name: "tts-with-base",
-        kind: "openai",
+        kind: "openai_compatible",
         secret: encryptJson("sk-tts"),
         baseUrl: "https://custom.tts-proxy.com/v1",
       },
@@ -87,6 +90,7 @@ describe.skipIf(!dbUp)("tts: vault entry baseUrl precedence", () => {
     }) as unknown as typeof fetch;
 
     const cfg: TtsConfig = {
+      ...TTS_DEFAULTS,
       mode: "mirror",
       provider: "openai",
       model: "tts-1",
@@ -117,6 +121,7 @@ describe.skipIf(!dbUp)("tts: vault entry baseUrl precedence", () => {
     }) as unknown as typeof fetch;
 
     const cfg: TtsConfig = {
+      ...TTS_DEFAULTS,
       mode: "mirror",
       provider: "openai",
       model: "tts-1",

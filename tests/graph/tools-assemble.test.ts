@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { encryptJson } from "@/api/lib/crypto";
-import { buildHttpTools, loadToolSelections } from "@/graph/tools/assemble";
+import {
+  buildHttpTools,
+  type HttpToolBuildDeps,
+  loadToolSelections,
+} from "@/graph/tools/assemble";
 import type { ScopedDb } from "@/lib/tenancy";
 import { VAULT_REF_PREFIX } from "@/modules/vault/service";
 
@@ -119,8 +123,7 @@ describe("loadToolSelections — credential kind + paramName batch resolution", 
 
 describe("buildHttpTools — credentialParamName propagation", () => {
   test("passes credentialParamName into the built tool (header kind injects the named header)", async () => {
-    // buildHttpTools wraps buildHttpTool; inject the fetch at the HttpToolBuildDeps resolveCredential
-    // level and capture the outbound request via the credential path.
+    const sent: (string | null)[] = [];
     const tools = buildHttpTools(
       [
         {
@@ -131,6 +134,13 @@ describe("buildHttpTools — credentialParamName propagation", () => {
           allowedHosts: ["8.8.8.8"],
           headers: {},
           inputSchema: {},
+          expectedStatuses: [],
+          maxResponseChars: null,
+          silenceTruncationAlert: false,
+          sensitive: false,
+          appointment: null,
+          conversationRefIntegrationId: null,
+          outputSchema: {},
           credentialRef: "vault:1",
           credentialKind: "header",
           credentialParamName: "X-Token",
@@ -143,13 +153,112 @@ describe("buildHttpTools — credentialParamName propagation", () => {
       ],
       {
         resolveCredential: async () => "tok",
-        // NOTE: fetchImpl is not part of HttpToolBuildDeps; we use globalThis.fetch override here.
-        // The actual injection test lives in tools-http.test.ts; this test only verifies that
-        // buildHttpTools correctly threads credentialParamName into the tool definition shape.
-      },
+        // buildHttpTools hands its deps to every tool whole, so the tool's own fetchImpl seam reaches it.
+        fetchImpl: (async (_url: string | URL, init?: RequestInit) => {
+          sent.push(new Headers(init?.headers).get("X-Token"));
+          return new Response("{}", {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }) as unknown as typeof fetch,
+      } as HttpToolBuildDeps & { fetchImpl: typeof fetch },
     );
-    // Verify that the tool was built (not just skipped due to missing credentialParamName).
-    expect(tools).toHaveLength(1);
-    expect(tools[0]?.name).toBe("test_tool");
+    expect(tools.map((t) => t.name)).toEqual(["test_tool"]);
+    await tools[0]?.invoke({});
+    // NOTE: the secret went out under the header the definition named.
+    expect(sent).toEqual(["tok"]);
+  });
+});
+
+// Document grants are FAIL-CLOSED, like HTTP/MCP/integration/RAG and unlike NATIVE. NATIVE defaults
+// to everything when there is no row, and a document tool inheriting that default would hand every
+// existing agent, on upgrade, a tool that issues priced paperwork nobody granted.
+function documentDb(rows: unknown[]): ScopedDb {
+  return {
+    agentToolSelection: { findMany: async () => rows },
+    vaultEntry: { findMany: async () => [] },
+    knowledgeBase: { findMany: async () => [] },
+  } as unknown as ScopedDb;
+}
+
+const TEMPLATE = {
+  id: 7n,
+  name: "Orçamento",
+  slug: "orcamento",
+  description: null,
+  blocks: [{ id: "t", type: "text", text: "Olá {{cliente}}" }],
+  fields: [{ name: "cliente", label: "Cliente", type: "text" }],
+  enabled: true,
+};
+
+describe("loadToolSelections: DOCUMENT grants", () => {
+  test("an agent with no document grant gets no document tool", async () => {
+    const sel = await loadToolSelections(documentDb([]), 1n);
+    expect(sel.documentSelections).toEqual([]);
+  });
+
+  test("a granted template becomes one selection", async () => {
+    const sel = await loadToolSelections(
+      documentDb([
+        {
+          source: "DOCUMENT",
+          enabledTools: [],
+          knowledgeBaseIds: [],
+          toolDefinition: null,
+          mcpServerConnection: null,
+          integrationInstance: null,
+          documentTemplate: TEMPLATE,
+        },
+      ]),
+      1n,
+    );
+    expect(sel.documentSelections).toHaveLength(1);
+    expect(sel.documentSelections[0]).toMatchObject({
+      templateId: 7n,
+      slug: "orcamento",
+    });
+    expect(sel.documentSelections[0]?.fields).toHaveLength(1);
+  });
+
+  test("a disabled template is skipped, like a disabled tool or connection", async () => {
+    const sel = await loadToolSelections(
+      documentDb([
+        {
+          source: "DOCUMENT",
+          enabledTools: [],
+          knowledgeBaseIds: [],
+          toolDefinition: null,
+          mcpServerConnection: null,
+          integrationInstance: null,
+          documentTemplate: { ...TEMPLATE, enabled: false },
+        },
+      ]),
+      1n,
+    );
+    expect(sel.documentSelections).toEqual([]);
+  });
+
+  // A template written by a newer build can carry a block this one cannot render. Exposing it with
+  // an empty argument list would give the model a tool that produces a blank document — worse for
+  // the customer than a tool the agent does not have.
+  test("a template whose content no longer parses is skipped, not exposed empty", async () => {
+    const sel = await loadToolSelections(
+      documentDb([
+        {
+          source: "DOCUMENT",
+          enabledTools: [],
+          knowledgeBaseIds: [],
+          toolDefinition: null,
+          mcpServerConnection: null,
+          integrationInstance: null,
+          documentTemplate: {
+            ...TEMPLATE,
+            blocks: [{ id: "x", type: "signature" }],
+          },
+        },
+      ]),
+      1n,
+    );
+    expect(sel.documentSelections).toEqual([]);
   });
 });

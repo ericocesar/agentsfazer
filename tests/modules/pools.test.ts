@@ -27,6 +27,15 @@ import {
   listVaultEntries,
   vaultReferences,
 } from "@/modules/vault/service";
+import { dbProbeFailed } from "@/tests/db-gate";
+
+// The context these calls take: the tenant id came from a row this test created, so it carries
+// TENANT_ADMIN, the role that tells `runScopedOn` the id never came from outside.
+const ctxOf = (tenantId: bigint): TenantContext => ({
+  tenantId,
+  userId: null,
+  role: "TENANT_ADMIN",
+});
 
 const appUrl = process.env.TEST_APP_DATABASE_URL;
 const suUrl = process.env.MIGRATION_DATABASE_URL;
@@ -44,8 +53,8 @@ if (appUrl && suUrl) {
     });
     await app.$queryRaw`SELECT 1`;
     dbUp = true;
-  } catch {
-    dbUp = false;
+  } catch (err) {
+    dbUp = dbProbeFailed(err);
   }
 }
 const appDb = app as PrismaClient;
@@ -166,6 +175,41 @@ describe.skipIf(!dbUp)("tier-1 pools CRUD", () => {
     expect(await listToolDefinitions(ctx(tenant), appDb)).toHaveLength(0);
   });
 
+  test("tool definitions: programmatic authoring shapes are stored canonical", async () => {
+    // JSON-Schema input + OpenAPI-style single-brace path param (what an API/MCP author writes).
+    const td = await createToolDefinition(
+      ctx(tenant),
+      {
+        name: "consultar_cnpj",
+        label: "Consultar CNPJ",
+        urlTemplate: "https://api.example.com/v1/cnpj/{cnpj}",
+        allowedHosts: ["api.example.com"],
+        method: "GET",
+        inputSchema: {
+          required: ["cnpj"],
+          properties: { cnpj: { type: "string", description: "CNPJ digits" } },
+        },
+      },
+      appDb,
+    );
+    expect(td.inputSchema).toEqual({
+      cnpj: { type: "string", description: "CNPJ digits", required: true },
+    });
+    expect(td.urlTemplate).toBe("https://api.example.com/v1/cnpj/{{cnpj}}");
+
+    // A partial update normalizes against the row's existing field set.
+    const updated = await updateToolDefinition(
+      ctx(tenant),
+      BigInt(td.id),
+      { urlTemplate: "https://api.example.com/v2/cnpj/{cnpj}" },
+      appDb,
+    );
+    expect(updated.urlTemplate).toBe(
+      "https://api.example.com/v2/cnpj/{{cnpj}}",
+    );
+    await deleteToolDefinition(ctx(tenant), BigInt(td.id), appDb);
+  });
+
   test("vault: write-only secret, list names, references, delete", async () => {
     const { id: openaiId } = await createVaultEntry(
       ctx(tenant),
@@ -238,13 +282,13 @@ describe.skipIf(!dbUp)("tier-1 pools CRUD", () => {
   test("integrations: routeToken once, unknown catalogType rejected, CRUD", async () => {
     expect(
       createIntegrationInstance(
-        tenant,
+        ctxOf(tenant),
         { catalogType: "NOPE", name: "x" },
         appDb,
       ),
     ).rejects.toThrow();
     const created = await createIntegrationInstance(
-      tenant,
+      ctxOf(tenant),
       {
         catalogType: "ASAAS",
         name: "Payments",
