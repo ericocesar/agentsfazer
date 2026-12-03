@@ -418,6 +418,9 @@ const BARE_SLICES: Record<
   // `clipText` like every other cap.
   "src/client/pages/AuditPage.tsx": [1, "array"],
   "src/client/pages/LogsPage.tsx": [1, "array"],
+  // The slug's 100-character cap, taken AFTER `[^a-z0-9]+` collapses every other rune to a hyphen,
+  // so the string being cut holds ASCII only and no cut can land inside a surrogate pair.
+  "src/client/pages/admin/AdminTenantsPage.tsx": [1, "ascii"],
   // The first 25 tables of the screen's list, before "show all".
   "src/client/pages/admin/database/TablesPanel.tsx": [1, "array"],
   // The worst tenants listed on the follow-up sweep card: an array of rows, never a string.

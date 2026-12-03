@@ -124,7 +124,7 @@ function fakeChatwoot(
       liveReads += 1;
       return jsonResponse({
         id: CONV_ID,
-        kanban_task: { id: KANBAN_TASK_ID },
+        card: { id: KANBAN_TASK_ID },
         ...(takeoverAfterToggle
           ? {
               status: "pending",
@@ -207,10 +207,7 @@ function fakeChatwoot(
     }
     // NOTE: a card that already carries attributes, so a clear that merged into what it read would
     // write them back instead of emptying the card.
-    if (
-      method === "GET" &&
-      url.pathname.endsWith(`/kanban/tasks/${KANBAN_TASK_ID}`)
-    ) {
+    if (method === "GET" && url.pathname.endsWith(`/cards/${KANBAN_TASK_ID}`)) {
       return jsonResponse({
         id: KANBAN_TASK_ID,
         custom_attributes: { faturamento_mensal: "15 mil" },
@@ -966,8 +963,7 @@ describe.skipIf(!dbUp)(
       expect(
         cw.calls.some(
           (c) =>
-            c.method === "PATCH" &&
-            c.path.endsWith(`/kanban/tasks/${KANBAN_TASK_ID}`),
+            c.method === "PATCH" && c.path.endsWith(`/cards/${KANBAN_TASK_ID}`),
         ),
       ).toBe(true);
     });
@@ -990,7 +986,7 @@ describe.skipIf(!dbUp)(
           lastRepliedAt: new Date(),
         },
       });
-      const cw = fakeChatwoot(/\/kanban\/tasks\//);
+      const cw = fakeChatwoot(/\/cards\//);
       globalThis.fetch = cw.impl;
       await sendReset();
 
@@ -1017,7 +1013,7 @@ describe.skipIf(!dbUp)(
       expect(acks).toHaveLength(1);
       expect(
         String((acks[0]?.body as { content?: unknown } | null)?.content ?? ""),
-      ).toMatch(/kanban/i);
+      ).toMatch(/card/i);
     });
 
     // NOTE: building the persona client reads the DB and resolves DNS through the SSRF guard, so it
@@ -1418,7 +1414,7 @@ describe.skipIf(!dbUp)(
       const inner = cw.impl;
       let tookOver = false;
       globalThis.fetch = (async (input, init) => {
-        if (!tookOver && String(input).includes("/kanban/tasks/")) {
+        if (!tookOver && String(input).includes("/cards/")) {
           tookOver = true;
           await suDb.conversation.updateMany({
             where: { tenantId, chatwootConversationId: CONV_ID },
@@ -1491,7 +1487,7 @@ describe.skipIf(!dbUp)(
           if (!passthrough.ok) return passthrough;
           return jsonResponse({
             id: CONV_ID,
-            kanban_task: { id: KANBAN_TASK_ID },
+            card: { id: KANBAN_TASK_ID },
             status: "open",
             // Ahead of the mirror's stored activity, or the reconcile's freshness guard refuses the
             // snapshot and the refresh silently buys nothing.
@@ -1511,7 +1507,7 @@ describe.skipIf(!dbUp)(
       let tookOver = false;
       const base = liveHolder(cw, () => (tookOver ? 222 : 111));
       globalThis.fetch = (async (input, init) => {
-        if (!tookOver && String(input).includes("/kanban/tasks/")) {
+        if (!tookOver && String(input).includes("/cards/")) {
           tookOver = true;
         }
         return base(input, init);
@@ -1621,15 +1617,14 @@ describe.skipIf(!dbUp)(
       ).toEqual([{ assignee_id: 9, assignee_type: "AgentBot" }]);
     });
 
-    // NOTE: the card's dates and its attributes are independent endpoints, so a failure on the
-    // first must not silently end the card cleanup.
-    test("the card's attributes are cleared even when its dates fail", async () => {
+    // bChat cards carry no attribute bag of their own (docs/integrations/bchat/pipeline.md): the
+    // conversation's is cleared above, and the card is only asked to drop its scheduled datetime.
+    // A failure on that one card write must still leave the conversation-side cleanup done.
+    test("a failed card write does not undo the conversation's cleared attributes", async () => {
       const cw = fakeChatwoot();
       const inner = cw.impl;
-      let firstCardCall = true;
       globalThis.fetch = (async (input, init) => {
-        if (firstCardCall && String(input).includes("/kanban/tasks/")) {
-          firstCardCall = false;
+        if (String(input).includes("/cards/")) {
           return new Response("{}", { status: 500 });
         }
         return inner(input, init);
@@ -1637,14 +1632,22 @@ describe.skipIf(!dbUp)(
       try {
         await sendReset();
 
-        const card = cw.calls.find(
+        const clear = cw.calls.find(
           (c) =>
-            c.method === "PATCH" &&
-            c.path.endsWith(`/kanban/tasks/${KANBAN_TASK_ID}`) &&
-            (c.body as { task?: { custom_attributes?: unknown } })?.task
+            c.method === "POST" &&
+            c.path.endsWith(`/conversations/${CONV_ID}/custom_attributes`) &&
+            (c.body as { custom_attributes?: unknown } | null)
               ?.custom_attributes !== undefined,
         );
-        expect(card?.body).toEqual({ task: { custom_attributes: {} } });
+        expect(clear?.body).toEqual({ custom_attributes: {} });
+        expect(
+          cw.calls.filter(
+            (c) =>
+              c.method === "PATCH" &&
+              (c.body as { task?: { custom_attributes?: unknown } } | null)
+                ?.task?.custom_attributes !== undefined,
+          ),
+        ).toEqual([]);
       } finally {
         globalThis.fetch = originalFetch;
       }
@@ -1662,7 +1665,7 @@ describe.skipIf(!dbUp)(
       const inner = cw.impl;
       let swapped = false;
       globalThis.fetch = (async (input, init) => {
-        if (!swapped && String(input).includes("/kanban/tasks/")) {
+        if (!swapped && String(input).includes("/cards/")) {
           swapped = true;
           await suDb.conversation.updateMany({
             where: { tenantId, chatwootConversationId: CONV_ID },
@@ -1735,7 +1738,7 @@ describe.skipIf(!dbUp)(
           ([c]) =>
             c.path.endsWith("/custom_attributes") ||
             c.path.endsWith("/labels") ||
-            c.path.includes("/kanban/tasks/") ||
+            c.path.includes("/cards/") ||
             (c.method === "PUT" && c.path.includes("/contacts/")),
         )
         .map(([, i]) => i);
@@ -2362,7 +2365,7 @@ describe.skipIf(!dbUp)(
       const inner = cw.impl;
       let rearmed = false;
       globalThis.fetch = (async (input, init) => {
-        if (!rearmed && String(input).includes("/kanban/tasks/")) {
+        if (!rearmed && String(input).includes("/cards/")) {
           rearmed = true;
           await enqueueJob({
             rearm: "same-work",
@@ -2413,7 +2416,7 @@ describe.skipIf(!dbUp)(
       const inner = cw.impl;
       let rearmed = false;
       globalThis.fetch = (async (input, init) => {
-        if (!rearmed && String(input).includes("/kanban/tasks/")) {
+        if (!rearmed && String(input).includes("/cards/")) {
           rearmed = true;
           await enqueueJob({
             rearm: "same-work",
@@ -2699,15 +2702,13 @@ describe.skipIf(!dbUp)(
       });
       expect(contact.voiceReply).toBeNull();
 
-      // And the card's attributes, which have no such tension: the card belongs to this conversation.
-      const card = cw.calls.find(
+      // And the card's own cleanup: bChat cards expose the conversation's attributes read-only, so
+      // what the command writes on the card is its scheduled datetime, never an attribute bag.
+      const card = cw.calls.filter(
         (c) =>
-          c.method === "PATCH" &&
-          c.path.endsWith(`/kanban/tasks/${KANBAN_TASK_ID}`) &&
-          (c.body as { task?: { custom_attributes?: unknown } })?.task
-            ?.custom_attributes !== undefined,
+          c.method === "PATCH" && c.path.endsWith(`/cards/${KANBAN_TASK_ID}`),
       );
-      expect(card?.body).toEqual({ task: { custom_attributes: {} } });
+      expect(card.length).toBeGreaterThan(0);
     });
 
     // NOTE: /teste opens a clean episode like /reset does, and the silence fence reads the LATER of the
@@ -3016,7 +3017,7 @@ describe.skipIf(!dbUp)(
       globalThis.fetch = (async (input, init) => {
         const url = new URL(String(input));
         const method = (init?.method ?? "GET").toUpperCase();
-        if (!released && url.pathname.includes("/kanban/tasks/")) {
+        if (!released && url.pathname.includes("/cards/")) {
           released = true;
           await suDb.conversation.updateMany({
             where: { tenantId, chatwootConversationId: CONV_ID },
@@ -3030,7 +3031,7 @@ describe.skipIf(!dbUp)(
           return new Response(
             JSON.stringify({
               id: CONV_ID,
-              kanban_task: { id: KANBAN_TASK_ID },
+              card: { id: KANBAN_TASK_ID },
               status: "open",
               // Before the release a person is holding it; after it, nobody is — which the fork
               // renders by omitting `assignee_type` entirely.
@@ -3109,7 +3110,7 @@ describe.skipIf(!dbUp)(
       const inner = cw.impl;
       let flipped = false;
       globalThis.fetch = (async (input, init) => {
-        if (!flipped && String(input).includes("/kanban/tasks/")) {
+        if (!flipped && String(input).includes("/cards/")) {
           flipped = true;
           await suDb.agent.update({
             where: { id: agentId },
