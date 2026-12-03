@@ -48,10 +48,9 @@ function parseHead(): void {
   }
 }
 
-const DECLARED = [
-  { href: "./favicon-light.png", media: "(prefers-color-scheme: light)" },
-  { href: "./favicon-dark.png", media: "(prefers-color-scheme: dark)" },
-];
+// This fork ships one bundled icon for both themes (`assets/logobchat.png`), declared without a
+// `media` attribute: the per-theme pair the upstream template ships was replaced by the bChat mark.
+const DECLARED = [{ href: "./assets/logobchat.png", media: null }];
 
 const CACHED = { version: "v7", logo: { dark: false, light: false } };
 

@@ -30,7 +30,7 @@ const client = (over: Record<string, unknown> = {}) =>
     getLatestIncomingMessage: async () => ({ id: 1, isReaction: true }),
     addMessageReaction: async () => ({}),
     moveKanbanTask: async () => ({}),
-    getKanbanTask: async () => ({ board_step_id: 1 }),
+    getKanbanTask: async () => ({ stage_id: 1 }),
     updateKanbanTask: async () => ({}),
     sendPrivateNote: async () => ({}),
     ...over,
@@ -121,7 +121,7 @@ describe("native tools say whether the call acted", () => {
           {
             ...everything(),
             client: client({
-              getKanbanTask: async () => ({ board_step_id: liveStep }),
+              getKanbanTask: async () => ({ stage_id: liveStep }),
               moveKanbanTask: async (_task: number, step: number) => {
                 moved.push(step);
                 return {};
@@ -141,7 +141,7 @@ describe("native tools say whether the call acted", () => {
           ...everything(),
           stillWanted: async () => false,
           client: client({
-            getKanbanTask: async () => ({ board_step_id: 2 }),
+            getKanbanTask: async () => ({ stage_id: 2 }),
             moveKanbanTask: async () => {
               moved.push(-1);
               return {};
@@ -258,7 +258,9 @@ describe("native tools say whether the call acted", () => {
     const acted = [
       await run(named(ctx, "kanban_move_card"), { targetStep: "Fechado" }),
       await run(named(ctx, "kanban_move_card"), { targetStep: "Novo" }),
-      await run(named(ctx, "update_kanban_task"), { title: "Novo título" }),
+      await run(named(ctx, "update_kanban_task"), {
+        customName: "Novo título",
+      }),
       await run(named(ctx, "set_labels"), { add: ["urgente"] }),
       await run(named(ctx, "set_labels"), { add: ["financeiro"] }),
       await run(named(ctx, "private_note"), { content: "nota" }),

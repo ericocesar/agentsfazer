@@ -114,26 +114,17 @@ describe("Sidebar", () => {
   });
 
   describe("footer", () => {
-    test("renders secondary links with target=_blank and rel=noopener", () => {
+    // This fork ships without the upstream set of external links: `SUPPORT_LINK` is null and
+    // `SECONDARY_LINKS` is empty, so the footer block does not render at all.
+    test("renders no external links or support button", () => {
       renderSidebar();
-      const github = screen.getByRole("link", { name: /github/i });
-      expect(github).toHaveAttribute("target", "_blank");
-      expect(github).toHaveAttribute("rel", "noopener noreferrer");
-      expect(github.getAttribute("href")).toMatch(/^https:\/\//);
-    });
-
-    test("clicking support button opens a dialog with the email", () => {
-      renderSidebar();
-      const btn = screen.getByRole("button", { name: /^support$/i });
-      act(() => {
-        fireEvent.click(btn);
-      });
-      expect(screen.getByRole("dialog")).toBeInTheDocument();
-      // The mailto anchor inside the dialog carries the support email.
-      const mailto = screen
-        .getAllByRole("link")
-        .find((a) => a.getAttribute("href")?.startsWith("mailto:"));
-      expect(mailto?.getAttribute("href")).toMatch(/^mailto:.+@.+/);
+      expect(screen.queryByRole("link", { name: /github/i })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^support$/i })).toBeNull();
+      expect(
+        screen
+          .getAllByRole("link")
+          .some((a) => a.getAttribute("href")?.startsWith("mailto:")),
+      ).toBe(false);
     });
   });
 

@@ -1,10 +1,14 @@
 import type { PrismaClient } from "@/../generated/prisma/client";
 import basePrisma from "@/api/lib/prisma";
-import { ConflictError, ForbiddenError, ProEditionError } from "@/lib/errors";
+import { ForbiddenError, ProEditionError } from "@/lib/errors";
 import type { TenantContext } from "@/lib/tenancy";
 import { asSuperAdminOn } from "@/lib/tenancy/multi-tenant";
 import type { TenantCreate, TenantDto, TenantUpdate } from "./tenants.service";
-import { TENANT_SELECT, toDto } from "./tenants.service";
+import {
+  assertTenantSlugAvailable,
+  TENANT_SELECT,
+  toDto,
+} from "./tenants.service";
 
 // Tenant mutation: create is available in the Free edition (multi-tenant management and the
 // destructive operations require Pro). updateTenant and deleteTenant remain Pro-gated since they
@@ -29,13 +33,8 @@ export async function createTenant(
   if (ctx.role !== "SUPER_ADMIN") {
     throw new ForbiddenError();
   }
-  // Check slug uniqueness before attempting the write.
-  const existing = await asSuperAdminOn(base, (db) =>
-    db.tenant.findUnique({ where: { slug: input.slug }, select: { id: true } }),
-  );
-  if (existing) {
-    throw new ConflictError("Slug already in use", "errors.tenantSlugInUse");
-  }
+  // The same pre-check the update path uses: the row is refused before the INSERT collides.
+  await assertTenantSlugAvailable(input.slug, base);
 
   const row = await asSuperAdminOn(base, (db) =>
     db.tenant.create({

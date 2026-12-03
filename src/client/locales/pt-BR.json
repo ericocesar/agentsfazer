@@ -22,7 +22,7 @@
   "admin": {
     "actions": "Ações",
     "adminEmail": "E-mail do admin",
-    "adminEmailPlaceholder": "admin@example.com",
+    "adminEmailPlaceholder": "admin@suaempresa.com",
     "admins": "Administradores",
     "allTenants": "Todos os tenants",
     "allTenantsShort": "Todos",

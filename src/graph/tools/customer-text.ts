@@ -41,11 +41,11 @@ export const TOOL_ARG_AUDIENCE: Record<string, Record<string, ArgAudience>> = {
   resolve_conversation: {},
   kanban_move_card: { targetStep: "internal" },
   update_kanban_task: {
-    title: "internal",
-    description: "internal",
-    priority: "internal",
-    dueDate: "internal",
-    startDate: "internal",
+    customName: "internal",
+    notes: "internal",
+    leadStatus: "internal",
+    scheduledAt: "internal",
+    assignedUserId: "internal",
   },
   set_voice_preference: { preference: "internal" },
   // Posted on the customer's own message.
