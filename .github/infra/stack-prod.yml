@@ -5,15 +5,15 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
-      - PUBLIC_URL=${PUBLIC_URL}
+      - PUBLIC_URL=${PUBLIC_URL:?PUBLIC_URL is required}
       - CDN_URL=${PUBLIC_URL}
-      - CORS_ORIGIN=${CORS_ORIGIN:-${PUBLIC_URL}}
+      - CORS_ORIGIN=${CORS_ORIGIN:?CORS_ORIGIN is required}
       # First-run: disable the /setup token in this trusted, TLS-fronted onboarding window (the
       # advisory lock still caps /setup at one admin). Set to `true` to require it.
       - SETUP_TOKEN_REQUIRED=${SETUP_TOKEN_REQUIRED:-false}
       - LOG_LEVEL=${LOG_LEVEL:-info}
-      - JWT_SECRET=${JWT_SECRET}
-      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:?ENCRYPTION_KEY is required}
       # Superuser/owner connection — migrations + bootstrap only. Matches the postgres container creds below.
       - MIGRATION_DATABASE_URL=postgres://postgres:${POSTGRES_PASSWORD}@postgres_agents:5432/${POSTGRES_DB:-agents}?sslmode=disable
       # Runtime role — NON-superuser, NON-bypassrls (db-bootstrap creates it from this URL). RLS holds.
@@ -61,12 +61,12 @@ services:
         - "traefik.http.routers.agents-insecure.middlewares=redirect-to-https"
         - "traefik.http.middlewares.redirect-to-https.redirectscheme.scheme=https"
   postgres_agents:
-    image: "pgvector/pgvector:pg17"
+    image: "pgvector/pgvector:pg17@sha256:7ae6051efd0e60444282c27c7e141af07f322ce033300e727a49c3dd11075e38"
     restart: always
     environment:
       - POSTGRES_DB=agents
-      - POSTGRES_USER=${POSTGRES_USER}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_USER=${POSTGRES_USER:?POSTGRES_USER is required}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
     volumes:
       - "postgres_agents:/var/lib/postgresql/data"
     networks:
@@ -78,6 +78,11 @@ services:
       interval: 20s
       timeout: 20s
       retries: 10
+    deploy:
+      placement:
+        constraints:
+          # The production volume is local to this node.
+          - node.hostname == swbolt-man
 
 volumes:
   storage:

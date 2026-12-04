@@ -9,12 +9,13 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 usage() {
   cat <<EOF
 Uso:
-  ./scripts/deployportainer.sh <IMAGE_TAG> <AMBIENTE> [STACK_NAME]
+  ./scripts/deployportainer.sh prod [STACK_NAME]
+  ./scripts/deployportainer.sh <IMAGE_TAG> dev [STACK_NAME]
 
 Exemplos:
   ./scripts/deployportainer.sh sha-1bdc343 dev
-  ./scripts/deployportainer.sh sha-1bdc343 prod
-  ./scripts/deployportainer.sh sha-1bdc343 prod consigcrm
+  ./scripts/deployportainer.sh prod
+  ./scripts/deployportainer.sh prod consigcrm
 
 Arquivos obrigatórios:
   dev:
@@ -24,8 +25,8 @@ Arquivos obrigatórios:
 
   prod:
     $REPO_ROOT/.github/infra/stack-prod.yml
-    $REPO_ROOT/.github/infra/portainer.prod.env
-    $REPO_ROOT/.github/infra/stack-prod.env (opcional — envs do app)
+    $REPO_ROOT/.github/infra/.env.deploy.prod (conexão e variáveis da stack)
+    $REPO_ROOT/.github/infra/.last-ghcr-image (gerado pelo build-and-push-ghcr.sh)
 
 Formato do arquivo portainer.*.env:
   PORTAINER_URL=https://portainer.exemplo.com
@@ -66,11 +67,11 @@ http_json() {
   local payload="${3:-}"
 
   if [ -n "$payload" ]; then
-    curl -sS -w '\n%{http_code}' \
+    printf '%s' "$payload" | curl -sS -w '\n%{http_code}' \
       -X "$method" \
       -H "X-API-Key: $PORTAINER_API_KEY" \
       -H "Content-Type: application/json" \
-      -d "$payload" \
+      --data-binary @- \
       "$url"
   else
     curl -sS -w '\n%{http_code}' \
@@ -97,8 +98,8 @@ select_environment() {
       ;;
     prod)
       STACK_FILE="$REPO_ROOT/.github/infra/stack-prod.yml"
-      ENV_FILE="$REPO_ROOT/.github/infra/portainer.prod.env"
-      STACK_ENV_FILE="$REPO_ROOT/.github/infra/stack-prod.env"
+      ENV_FILE="$REPO_ROOT/.github/infra/.env.deploy.prod"
+      STACK_ENV_FILE="$ENV_FILE"
       ;;
     *)
       fail "ambiente inválido: '$env_name'. Use 'dev' ou 'prod'"
@@ -140,34 +141,14 @@ EOF
 load_env_file() {
   [ -f "$ENV_FILE" ] || fail "arquivo .env não encontrado: $ENV_FILE"
 
-  while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%$'\r'}"
-
-    case "$line" in
-      ''|'#'*)
-        continue
-        ;;
-    esac
-
-    if [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
-      continue
-    fi
-
-    local key="${line%%=*}"
-    local value="${line#*=}"
-
-    if [[ "$value" =~ ^\".*\"$ ]]; then
-      value="${value:1:${#value}-2}"
-    elif [[ "$value" =~ ^\'.*\'$ ]]; then
-      value="${value:1:${#value}-2}"
-    fi
-
-    export "$key=$value"
-  done < "$ENV_FILE"
+  local env_json="$1"
+  PORTAINER_URL="$(jq -r '.[] | select(.name == "PORTAINER_URL").value' <<< "$env_json")"
+  PORTAINER_API_KEY="$(jq -r '.[] | select(.name == "PORTAINER_API_KEY").value' <<< "$env_json")"
+  PORTAINER_ENDPOINT_ID="$(jq -r '.[] | select(.name == "PORTAINER_ENDPOINT_ID").value' <<< "$env_json")"
 
   [ -n "${PORTAINER_URL:-}" ] || fail "PORTAINER_URL não definido em $ENV_FILE"
   [ -n "${PORTAINER_API_KEY:-}" ] || fail "PORTAINER_API_KEY não definido em $ENV_FILE"
-  [ -n "${PORTAINER_ENDPOINT_ID:-}" ] || fail "PORTAINER_ENDPOINT_ID não definido em $ENV_FILE"
+  [[ "$PORTAINER_ENDPOINT_ID" =~ ^[1-9][0-9]*$ ]] || fail "PORTAINER_ENDPOINT_ID inválido em $ENV_FILE"
 }
 
 validate_image_tag() {
@@ -240,7 +221,6 @@ get_swarm_id() {
   parse_http_response "$raw"
 
   [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ] || {
-    echo "$RESPONSE_BODY" >&2
     fail "falha ao consultar Swarm no endpoint $PORTAINER_ENDPOINT_ID (HTTP $HTTP_CODE)"
   }
 
@@ -266,16 +246,32 @@ find_stack_id() {
   parse_http_response "$raw"
 
   [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ] || {
-    echo "$RESPONSE_BODY" >&2
     fail "falha ao listar stacks (HTTP $HTTP_CODE)"
   }
 
-  printf '%s' "$RESPONSE_BODY" | jq -e 'type == "array"' >/dev/null 2>&1 || {
-    echo "$RESPONSE_BODY" >&2
-    fail "resposta inesperada ao listar stacks"
-  }
+  jq -r --arg name "$stack_name" --arg endpoint "$PORTAINER_ENDPOINT_ID" '
+    if type == "array" then
+      [.[] | select(.Name == $name and (.EndpointId | tostring) == $endpoint)]
+      | if length == 0 then empty
+        elif length == 1 and (.[0].Id | type == "number") then .[0].Id
+        else error("invalid stack match") end
+    else error("invalid stack list") end
+  ' <<< "$RESPONSE_BODY" 2>/dev/null || fail "resposta inesperada ao listar stacks"
+}
 
-  printf '%s' "$RESPONSE_BODY" | jq -r --arg name "$stack_name" '.[] | select(.Name == $name) | .Id' | head -n1
+read_saved_stack_envs() {
+  local stack_id="$1"
+  local stack_name="$2"
+  local raw
+  raw="$(http_json GET "${PORTAINER_URL%/}/api/stacks/${stack_id}")" || fail "falha ao consultar a stack no Portainer"
+  parse_http_response "$raw"
+
+  [ "$HTTP_CODE" -eq 200 ] || fail "falha ao consultar a stack '$stack_name' no Portainer (HTTP $HTTP_CODE)"
+  # The update endpoint replaces the whole Env array, so read it from the target stack first.
+  jq -ce --arg id "$stack_id" --arg name "$stack_name" --arg endpoint "$PORTAINER_ENDPOINT_ID" '
+    select((.Id | tostring) == $id and .Name == $name and (.EndpointId | tostring) == $endpoint)
+    | .Env | select(type == "array")
+  ' <<< "$RESPONSE_BODY" 2>/dev/null || fail "variáveis da stack '$stack_name' indisponíveis no Portainer"
 }
 
 load_stack_envs_json() {
@@ -287,12 +283,14 @@ load_stack_envs_json() {
     return
   fi
 
-  python3 -c "
-import json, re
+  python3 - "$env_file" <<'PY' || fail "falha ao ler o arquivo $env_file"
+import json
+import re
+import sys
 from pathlib import Path
 
 envs = []
-for line in Path('${env_file}').read_text(encoding='utf-8').splitlines():
+for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines():
     line = line.strip()
     if not line or line.startswith('#'):
         continue
@@ -306,7 +304,33 @@ for line in Path('${env_file}').read_text(encoding='utf-8').splitlines():
     envs.append({'name': key, 'value': val})
 
 print(json.dumps(envs, ensure_ascii=False))
-" 2>/dev/null || printf '[]'
+PY
+}
+
+prepare_production_envs() {
+  local stack_envs_json="$1"
+  local source="$2"
+  local missing
+  missing="$(jq -r '
+    if type != "array"
+       or any(.[]; (.name | type != "string" or length == 0) or (.value | type != "string"))
+       or (map(.name) | unique | length) != length
+    then error("invalid environment") else . end
+    | (map({key: .name, value: .value}) | from_entries) as $env
+    | ["PUBLIC_URL", "JWT_SECRET", "ENCRYPTION_KEY", "POSTGRES_USER", "POSTGRES_PASSWORD"]
+    | map(select(($env[.] // "") | test("\\S") | not))
+    | join(", ")
+  ' <<< "$stack_envs_json" 2>/dev/null)" || fail "variáveis inválidas em $source"
+  [ -z "$missing" ] || fail "variáveis obrigatórias ausentes ou vazias em $source: $missing"
+
+  jq -c '
+    if any(.[]; .name == "CORS_ORIGIN" and .value != "") then .
+    else
+      (.[] | select(.name == "PUBLIC_URL").value) as $public_url
+      | map(select(.name != "CORS_ORIGIN"))
+      + [{name: "CORS_ORIGIN", value: $public_url}]
+    end
+  ' <<< "$stack_envs_json"
 }
 
 create_stack() {
@@ -317,18 +341,17 @@ create_stack() {
 
   local payload
   payload="$(
-    jq -n \
+    jq \
       --arg name "$stack_name" \
       --arg content "$stack_content" \
       --arg swarm_id "$swarm_id" \
-      --argjson env "$stack_envs_json" \
       '{
         name: $name,
         stackFileContent: $content,
         swarmID: $swarm_id,
-        env: $env,
+        env: .,
         fromAppTemplate: false
-      }'
+      }' <<< "$stack_envs_json"
   )"
 
   local raw
@@ -338,12 +361,10 @@ create_stack() {
   parse_http_response "$raw"
 
   [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ] || {
-    echo "$RESPONSE_BODY" >&2
     fail "erro ao criar stack '$stack_name' (HTTP $HTTP_CODE)"
   }
 
   log "stack criada com sucesso: $stack_name"
-  echo "$RESPONSE_BODY"
 }
 
 update_stack() {
@@ -354,15 +375,14 @@ update_stack() {
 
   local payload
   payload="$(
-    jq -n \
+    jq \
       --arg content "$stack_content" \
-      --argjson env "$stack_envs_json" \
       '{
         stackFileContent: $content,
-        env: $env,
+        env: .,
         prune: true,
         pullImage: true
-      }'
+      }' <<< "$stack_envs_json"
   )"
 
   local raw
@@ -372,12 +392,10 @@ update_stack() {
   parse_http_response "$raw"
 
   [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ] || {
-    echo "$RESPONSE_BODY" >&2
     fail "erro ao atualizar stack '$stack_name' (HTTP $HTTP_CODE)"
   }
 
   log "stack atualizada com sucesso: $stack_name (ID ${stack_id})"
-  echo "$RESPONSE_BODY"
 }
 
 main() {
@@ -385,22 +403,29 @@ main() {
   require_cmd jq
   require_cmd python3
 
-  if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+  local image_tag stack_name published_image
+  if [ "${1:-}" = prod ] && [ $# -le 2 ]; then
+    ENVIRONMENT=prod
+    stack_name="${2:-}"
+    local image_file="$REPO_ROOT/.github/infra/.last-ghcr-image"
+    [ -s "$image_file" ] || fail "imagem publicada não encontrada em $image_file. Execute build-and-push-ghcr.sh."
+    published_image="$(cat "$image_file")"
+    image_tag="${published_image##*:}"
+  elif [ "${2:-}" = dev ] && [ $# -le 3 ]; then
+    ENVIRONMENT=dev
+    image_tag="$1"
+    stack_name="${3:-}"
+  else
     usage
     exit 1
   fi
 
-  local image_tag="$1"
-  ENVIRONMENT="$2"
-  local stack_name="${3:-}"
-
-  [ -n "$image_tag" ] || fail "parâmetro IMAGE_TAG é obrigatório"
-  [ -n "$ENVIRONMENT" ] || fail "parâmetro AMBIENTE é obrigatório"
-
   validate_image_tag "$image_tag"
   select_environment "$ENVIRONMENT"
   validate_required_files
-  load_env_file
+  local connection_env
+  connection_env="$(load_stack_envs_json "$ENV_FILE")"
+  load_env_file "$connection_env"
 
   if [ -z "$stack_name" ]; then
     stack_name="$(extract_stack_name_from_compose "$STACK_FILE")"
@@ -410,10 +435,11 @@ main() {
   local stack_content
   stack_content="$(render_stack_content "$STACK_FILE" "$image_tag")"
 
-  local stack_envs_json
-  stack_envs_json="$(load_stack_envs_json "$STACK_ENV_FILE")"
-  local stack_env_count
-  stack_env_count="$(printf '%s' "$stack_envs_json" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)))' 2>/dev/null || echo 0)"
+  if [ "$ENVIRONMENT" = prod ]; then
+    local stack_image
+    stack_image="$(awk '$1 == "image:" { print $2; exit }' <<< "$stack_content")"
+    [ "$published_image" = "$stack_image" ] || fail "a imagem publicada não corresponde à imagem da stack de produção"
+  fi
 
   log "repo root: $REPO_ROOT"
   log "ambiente: $ENVIRONMENT"
@@ -421,8 +447,6 @@ main() {
   log "image tag: $image_tag"
   log "arquivo stack: $STACK_FILE"
   log "arquivo portainer env: $ENV_FILE"
-  log "arquivo stack env: $STACK_ENV_FILE"
-  log "envs do app: $stack_env_count"
   log "portainer: $PORTAINER_URL"
   log "endpoint: $PORTAINER_ENDPOINT_ID"
 
@@ -430,6 +454,28 @@ main() {
 
   local stack_id
   stack_id="$(find_stack_id "$stack_name")"
+
+  local stack_envs_json
+  if [ "$ENVIRONMENT" = prod ]; then
+    local saved_env='[]'
+    stack_envs_json="$(jq -c 'map(select(.name | startswith("PORTAINER_") | not))' <<< "$connection_env")"
+    stack_envs_json="$(prepare_production_envs "$stack_envs_json" "$STACK_ENV_FILE")"
+    if [ -n "$stack_id" ]; then
+      saved_env="$(read_saved_stack_envs "$stack_id" "$stack_name")"
+    fi
+    # Portainer replaces its Env array on update. Keep entries the file does not manage.
+    stack_envs_json="$(jq -c --slurp '
+      (.[0] + .[1])
+      | reduce .[] as $entry ({}; .[$entry.name] = $entry)
+      | [.[] | select(.name | startswith("PORTAINER_") | not)]
+    ' <<< "$saved_env
+$stack_envs_json")"
+  else
+    stack_envs_json="$(load_stack_envs_json "$STACK_ENV_FILE")"
+  fi
+  log "origem das variáveis da stack: $STACK_ENV_FILE"
+
+  log "envs do app: $(jq 'length' <<< "$stack_envs_json")"
 
   if [ -n "$stack_id" ]; then
     log "stack encontrada, iniciando atualização"

@@ -3,13 +3,17 @@
 # Replicates the logic from publish_github_package.yml for local execution.
 set -euo pipefail
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+IMAGE_FILE="$REPO_ROOT/.github/infra/.last-ghcr-image"
+
 # -------------------------
 # Config
 # -------------------------
 REGISTRY="${REGISTRY:-ghcr.io}"
-IMAGE_NAMESPACE="${IMAGE_NAMESPACE:-}"
+IMAGE_NAMESPACE="${IMAGE_NAMESPACE:-ericocesar}"
 PROJECT_NAME="${PROJECT_NAME:-}"
-PLATFORMS="${PLATFORMS:-linux/amd64}"
+PLATFORM="linux/amd64"
 
 # Cloudflare (optional - skip if unset)
 R2_BUCKET_NAME="${R2_BUCKET_NAME:-}"
@@ -44,31 +48,11 @@ detect_project_name() {
   sanitize_component "${name}"
 }
 
-detect_namespace() {
-  local namespace=""
-  if [[ -n "${IMAGE_NAMESPACE}" ]]; then
-    namespace="${IMAGE_NAMESPACE}"
-  else
-    local remote_url
-    remote_url="$(git config --get remote.origin.url 2>/dev/null || true)"
-    if [[ -n "${remote_url}" ]]; then
-      # Extract owner from git@ or https:// remote
-      if echo "${remote_url}" | grep -q 'github.com'; then
-        namespace="$(echo "${remote_url}" | sed -E 's#.*github.com[:/]([^/]+)/.*#\1#')"
-      fi
-    fi
-  fi
-  if [[ -z "${namespace}" ]]; then
-    namespace="$(whoami)"
-  fi
-  sanitize_component "${namespace}"
-}
-
 # -------------------------
 # Resolve image identity
 # -------------------------
 PROJECT_NAME_RESOLVED="$(detect_project_name)"
-IMAGE_NAMESPACE_RESOLVED="$(detect_namespace)"
+IMAGE_NAMESPACE_RESOLVED="$(sanitize_component "$IMAGE_NAMESPACE")"
 IMAGE_NAME="${REGISTRY}/${IMAGE_NAMESPACE_RESOLVED}/${PROJECT_NAME_RESOLVED}"
 
 # Git info
@@ -95,7 +79,7 @@ echo "Registry:    ${REGISTRY}"
 echo "Image:       ${IMAGE_NAME}"
 echo "Project:     ${PROJECT_NAME_RESOLVED}"
 echo "Namespace:   ${IMAGE_NAMESPACE_RESOLVED}"
-echo "Platforms:   ${PLATFORMS}"
+echo "Platform:    ${PLATFORM}"
 echo "Branch:      ${BRANCH}"
 echo "Git SHA:     ${GIT_SHA_SHORT}"
 echo "Tags:"
@@ -191,40 +175,41 @@ fi
 # 8. Build and push with Docker Buildx
 # -------------------------
 echo ""
-echo ">>> Setting up Docker Buildx..."
-BUILDER_NAME="ghcr-multi"
-if ! docker buildx inspect "${BUILDER_NAME}" > /dev/null 2>&1; then
-  docker buildx create --name "${BUILDER_NAME}" --use
-else
-  docker buildx use "${BUILDER_NAME}"
-fi
-docker buildx inspect --bootstrap > /dev/null
-echo "    ✓ Builder ready"
-
-echo ""
-echo ">>> Building and pushing Docker image (${PLATFORMS})..."
+echo ">>> Building Docker image locally (${PLATFORM})..."
 
 BUILD_TAGS=(
-  -t "${IMAGE_NAME}:${TAG_LATEST}"
-  -t "${IMAGE_NAME}:${TAG_SHA}"
-  -t "${IMAGE_NAME}:${TAG_BRANCH}"
+  "${TAG_LATEST}"
+  "${TAG_SHA}"
+  "${TAG_BRANCH}"
 )
 if [[ "${IS_TAG}" == "true" ]]; then
-  BUILD_TAGS+=(-t "${IMAGE_NAME}:${TAG_VERSION}")
+  BUILD_TAGS+=("${TAG_VERSION}")
 fi
 
+IMAGE_ARGS=()
+for tag in "${BUILD_TAGS[@]}"; do
+  IMAGE_ARGS+=(-t "${IMAGE_NAME}:${tag}")
+done
 docker buildx build \
-  --platform "${PLATFORMS}" \
-  --push \
+  --platform "${PLATFORM}" \
+  --load \
   -f "./Dockerfile" \
-  "${BUILD_TAGS[@]}" \
+  "${IMAGE_ARGS[@]}" \
   --build-arg "BUN_PUBLIC_CDN_URL=${BUN_PUBLIC_CDN_URL}" \
   --build-arg "BUN_PUBLIC_EDITION=${BUN_PUBLIC_EDITION}" \
-  --cache-from "type=gha" \
-  --cache-to "type=gha,mode=max" \
   .
 
+for tag in "${BUILD_TAGS[@]}"; do
+  docker image push "${IMAGE_NAME}:${tag}"
+done
+
+image_file_tmp="$(mktemp "${IMAGE_FILE}.XXXXXX")"
+trap 'rm -f "$image_file_tmp"' EXIT
+printf '%s\n' "${IMAGE_NAME}:${TAG_SHA}" > "$image_file_tmp"
+mv -f "$image_file_tmp" "$IMAGE_FILE"
+trap - EXIT
 echo "    ✓ Image built and pushed"
+echo "    ✓ Published image recorded in $IMAGE_FILE"
 
 # -------------------------
 # 9. Build info
