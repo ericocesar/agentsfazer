@@ -1,7 +1,7 @@
-import { Loader, Users } from "lucide-react";
+import { Loader, Pencil, Trash2, Users } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link, Navigate } from "react-router";
+import { Link, Navigate, useSearchParams } from "react-router";
 import {
   Badge,
   Button,
@@ -10,19 +10,21 @@ import {
   Modal,
   type ModalController,
   Skeleton,
+  StrongConfirmModal,
+  type StrongConfirmPayload,
   useModalController,
+  useToast,
 } from "@/client/components";
 import { useAuth } from "@/client/contexts/AuthContext";
 import { api } from "@/client/lib/api";
 import { apiErrorMessage } from "@/client/lib/apiError";
 import { formatDate } from "@/client/lib/utils";
 
-// Single-tenant Tenants tab: lists the tenant created at /setup, read-only, with an upgrade gate
-// where multi-tenant management would be. Creating and managing multiple tenants requires Pro.
 type TenantsData = Awaited<
   ReturnType<typeof api.api.admin.tenants.get>
 >["data"];
 type TenantRow = NonNullable<TenantsData>["tenants"][number];
+type TenantEditPayload = Pick<TenantRow, "id" | "name">;
 
 const TENANT_SKELETON_KEYS = ["tenant-0", "tenant-1", "tenant-2"];
 
@@ -38,9 +40,13 @@ function slugify(name: string): string {
 export function AdminTenantsPage() {
   const { t } = useTranslation();
   const { user } = useAuth();
+  const { showToast } = useToast();
   const [tenants, setTenants] = useState<TenantRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [searchParams, setSearchParams] = useSearchParams();
   const createModal = useModalController();
+  const editModal = useModalController<TenantEditPayload>();
+  const deleteModal = useModalController<StrongConfirmPayload>();
 
   const fetchTenants = useCallback(async () => {
     setLoading(true);
@@ -55,6 +61,49 @@ export function AdminTenantsPage() {
   useEffect(() => {
     void fetchTenants();
   }, [fetchTenants]);
+
+  useEffect(() => {
+    if (searchParams.get("create") !== "1") return;
+    createModal.open();
+    const next = new URLSearchParams(searchParams);
+    next.delete("create");
+    setSearchParams(next, { replace: true });
+  }, [createModal, searchParams, setSearchParams]);
+
+  function openDeleteTenant(tenant: TenantRow) {
+    deleteModal.open({
+      title: t("admin.deleteTenant", "Delete workspace"),
+      warning: t(
+        "admin.deleteTenantWarning",
+        "This permanently deletes {{name}} and all of its data, including users, conversations, settings, and credentials. It cannot be undone.",
+        { name: tenant.name },
+      ),
+      backupNote: t(
+        "admin.deleteTenantBackupNote",
+        "Back up any data you need before continuing.",
+      ),
+      confirmPhrase: tenant.name,
+      confirmLabel: t("admin.deleteTenantConfirm", "Type {{name}} to confirm", {
+        name: tenant.name,
+      }),
+      actionLabel: t("admin.deleteTenant", "Delete workspace"),
+      onConfirm: async (password) => {
+        const { error } = await api.api.v1
+          .tenants({ id: tenant.id })
+          .delete({ confirmName: tenant.name, password });
+        if (error) {
+          showToast(
+            apiErrorMessage(error) ??
+              t("admin.deleteTenantError", "Could not delete the workspace."),
+            "error",
+          );
+          throw error;
+        }
+        showToast(t("admin.deleteTenantDone", "Workspace deleted."), "success");
+        await fetchTenants();
+      },
+    });
+  }
 
   // The Tenants tab is fleet-level; a tenant admin has no business here.
   if (user && user.role !== "SUPER_ADMIN") {
@@ -146,6 +195,27 @@ export function AdminTenantsPage() {
                           <Users className="h-3.5 w-3.5" aria-hidden="true" />
                           {t("admin.viewUsers", "View users")}
                         </Link>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() =>
+                            editModal.open({ id: tenant.id, name: tenant.name })
+                          }
+                          aria-label={t("admin.editTenant", "Edit workspace")}
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          onClick={() => openDeleteTenant(tenant)}
+                          aria-label={t(
+                            "admin.deleteTenant",
+                            "Delete workspace",
+                          )}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </Button>
                       </div>
                     </td>
                   </tr>
@@ -157,7 +227,110 @@ export function AdminTenantsPage() {
       </Card>
 
       <CreateTenantModal modal={createModal} onCreated={fetchTenants} />
+      <EditTenantModal modal={editModal} onUpdated={fetchTenants} />
+      <StrongConfirmModal modal={deleteModal} />
     </div>
+  );
+}
+
+function EditTenantModal({
+  modal,
+  onUpdated,
+}: {
+  modal: ModalController<TenantEditPayload>;
+  onUpdated: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const { showToast } = useToast();
+  const [name, setName] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const tenant = modal.payload;
+
+  useEffect(() => {
+    setName(tenant?.name ?? "");
+    setError(null);
+  }, [tenant]);
+
+  const handleSubmit = useCallback(
+    async (event: React.FormEvent) => {
+      event.preventDefault();
+      if (!tenant || !name.trim()) return;
+      setError(null);
+      setSubmitting(true);
+      try {
+        const { error: updateError } = await api.api.v1
+          .tenants({ id: tenant.id })
+          .patch({ name: name.trim() });
+        if (updateError) {
+          setError(
+            apiErrorMessage(updateError) ??
+              t("admin.editTenantError", "Could not update the workspace."),
+          );
+          return;
+        }
+        modal.close();
+        showToast(t("admin.editTenantDone", "Workspace updated."), "success");
+        await onUpdated();
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [tenant, name, modal, onUpdated, showToast, t],
+  );
+
+  return (
+    <Modal
+      modal={modal}
+      title={t("admin.editTenant", "Edit workspace")}
+      size="sm"
+      busy={submitting}
+      unsavedChanges={!!tenant && name !== tenant.name}
+    >
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <div className="space-y-1.5">
+          <label
+            htmlFor="edit-tenant-name"
+            className="text-text-primary text-sm font-medium"
+          >
+            {t("tenant.name", "Name")}
+          </label>
+          <Input
+            id="edit-tenant-name"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            required
+            maxLength={200}
+            autoFocus
+          />
+        </div>
+        {error && (
+          <p className="border-error bg-error-soft text-error rounded-lg border px-3 py-2 text-sm">
+            {error}
+          </p>
+        )}
+        <div className="flex justify-end gap-2 pt-2">
+          <Button
+            variant="secondary"
+            type="button"
+            onClick={() => modal.close()}
+            disabled={submitting}
+          >
+            {t("common.cancel", "Cancel")}
+          </Button>
+          <Button type="submit" loading={submitting} disabled={!name.trim()}>
+            {submitting ? (
+              <span className="inline-flex items-center gap-2">
+                <Loader className="h-4 w-4 animate-spin" aria-hidden="true" />
+                {t("common.saving", "Saving…")}
+              </span>
+            ) : (
+              t("common.save", "Save")
+            )}
+          </Button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 

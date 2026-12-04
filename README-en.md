@@ -119,11 +119,10 @@ Three skills cover the operation, from installation to day-to-day use:
 
 ## Editions
 
-The **Free** edition is open-source (Apache 2.0) and includes everything above.
+The **Free** edition is open-source (Apache 2.0), includes everything above, and lets you manage multiple workspaces in one deployment with RLS isolation.
 
 The **Pro** edition adds what operating at scale requires:
 
-- **Multi-tenant:** several customers or brands in a single deploy, isolated in the database by RLS.
 - **Your own branding:** the panel under your identity (white-label).
 
 Details at [app.fazer.ai/#/agents](https://app.fazer.ai/#/agents).

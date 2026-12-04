@@ -119,9 +119,8 @@ export async function getTenant(
   return toDto(row);
 }
 
-// Mutation schemas + inferred types. The schemas live here (present in every edition) so the type
-// surface callers import is stable; the mutation LOGIC that consumes them is Pro-only
-// (tenants.admin.service).
+// Mutation schemas and inferred types live beside the read API so route and MCP callers share one
+// input contract. The fleet-authorized mutation implementations live in tenants.admin.service.
 export const tenantUpdateSchema = z
   .object({
     name: z.string().min(1).max(200).optional(),
@@ -144,10 +143,8 @@ export const tenantCreateSchema = z
 
 export type TenantCreate = z.infer<typeof tenantCreateSchema>;
 
-// What `createTenant`/`updateTenant` decide about their INPUT, before any database is involved.
-// They live HERE rather than beside the mutations because the Free derivation swaps
-// tenants.admin.service for a stub, and the MCP preview has to ask the same question the apply asks
-// in both editions.
+// Validate mutation input before touching the database. Keeping the schemas here lets API and MCP
+// callers share the same contract as the implementations in tenants.admin.service.
 export function assertTenantCreatable(input: TenantCreate): TenantCreate {
   return parseInput(tenantCreateSchema, input);
 }

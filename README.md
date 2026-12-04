@@ -119,11 +119,10 @@ Três skills acompanham a operação, desde a instalação ao uso no dia a dia:
 
 ## Edições
 
-A edição **Free** é open-source (Apache 2.0) e traz tudo que está acima.
+A edição **Free** é open-source (Apache 2.0), traz tudo que está acima e permite administrar vários workspaces no mesmo deploy, com isolamento por RLS.
 
 A edição **Pro** acrescenta o que quem opera em escala precisa:
 
-- **Multi-tenant:** vários clientes ou marcas num único deploy, isolados no banco por RLS.
 - **Branding próprio:** painel com a sua identidade (white-label).
 
 Detalhes em [app.fazer.ai/#/agents](https://app.fazer.ai/#/agents).

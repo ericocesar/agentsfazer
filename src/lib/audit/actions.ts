@@ -120,6 +120,9 @@ export const AUDIT_ACTIONS = [
   "tenant_settings.proactive_breaker_set",
   // An admin reopening the proactive breaker after a trip.
   "proactive_breaker.resume",
+  "tenant.create",
+  "tenant.delete",
+  "tenant.update",
   "tool.create",
   "tool.delete",
   "tool.renamed_by_upgrade",
@@ -166,6 +169,8 @@ export const FLEET_LEVEL_ACTIONS: readonly AuditAction[] = [
   "mcp_client.delete",
   "mcp_client.update",
   "mcp_token.revoke",
+  "tenant.create",
+  "tenant.delete",
 ];
 
 export function isFleetLevelAction(action: string): boolean {
